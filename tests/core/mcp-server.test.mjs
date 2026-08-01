@@ -13,6 +13,40 @@ const fakeProvider = (provider) => ({
   list: async () => []
 });
 
+const closableProvider = (provider, calls) => ({
+  ...fakeProvider(provider),
+  close: async (request = null) => {
+    calls.push({provider, request});
+    return {closed: true};
+  }
+});
+
+const packet = (provider, operation, cwd = "/tmp/project") => ({
+  packet_version: 1,
+  task_id: `${provider}-${operation}`,
+  task_level: "L2",
+  mode: operation === "worker" ? "EXECUTE" : "SOLVE",
+  objective: "Challenge this design",
+  non_goals: [],
+  repository: {cwd, worktree: operation === "worker" ? cwd : null, base_ref: "main", base_sha: "a".repeat(40)},
+  ownership: {owned_paths: operation === "worker" ? ["src/provider"] : [], frozen_paths: [], forbidden_paths: [".git"], core_seams: []},
+  interfaces: {summary: "provider-v1", digest: "b".repeat(64)},
+  worker_grants: {
+    allow_read: true,
+    allow_file_edits: operation === "worker",
+    allow_local_commit: false,
+    allow_merge: false,
+    allow_push: false,
+    allow_publish: false,
+    allow_deploy: false
+  },
+  environment: {provider, model: "exact-model", operation, bootstrap_commands: [], network_required: true},
+  budget: {timeout_seconds: 60, continuation: "poll"},
+  acceptance: {commands: [], expected_behavior: ["evidence"], diff_constraints: []},
+  forbidden_actions: ["commit", "merge", "push", "publish", "deploy", "credential changes"],
+  output: {required_statuses: ["DONE", "NEEDS_CONTEXT"], require_verification_evidence: true}
+});
+
 test("MCP surface contains only the approved tools", async () => {
   const server = createMcpServer({
     claude: fakeProvider("claude-code"),
@@ -39,6 +73,9 @@ test("MCP surface contains only the approved tools", async () => {
     "grok_cancel",
     "grok_close"
   ]);
+  for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
+    assert.ok(tool.inputSchema.required.includes("packet"), `${tool.name} must require a frozen task packet`);
+  }
 });
 
 test("MCP routes typed operations without changing provider identity", async () => {
@@ -51,12 +88,29 @@ test("MCP routes typed operations without changing provider identity", async () 
     jsonrpc: "2.0",
     id: 2,
     method: "tools/call",
-    params: {name: "grok_challenge", arguments: {task: "challenge this", cwd: "/tmp/project"}}
+    params: {name: "grok_challenge", arguments: {packet: packet("grok-build", "challenge")}}
   });
   const payload = JSON.parse(response.result.content[0].text);
   assert.equal(payload.provider, "grok-build");
   assert.equal(payload.request.operation, "challenge");
-  assert.equal(payload.request.task, "challenge this");
+  assert.equal(payload.request.packet.objective, "Challenge this design");
+  assert.equal(payload.request.packet.environment.provider, "grok-build");
+});
+
+test("MCP shutdown closes both retained provider runtimes exactly once", async () => {
+  const calls = [];
+  const server = createMcpServer({
+    claude: closableProvider("claude-code", calls),
+    grok: closableProvider("grok-build", calls),
+    buildInfo: {version: "0.1.0", commit: "test", digest: "a".repeat(64)}
+  });
+
+  await Promise.all([server.close(), server.close()]);
+
+  assert.deepEqual(calls, [
+    {provider: "claude-code", request: null},
+    {provider: "grok-build", request: null}
+  ]);
 });
 
 test("MCP returns sanitized typed errors", async () => {
@@ -77,7 +131,7 @@ test("MCP returns sanitized typed errors", async () => {
     jsonrpc: "2.0",
     id: 3,
     method: "tools/call",
-    params: {name: "grok_spawn_readonly", arguments: {task: "inspect", cwd: "/tmp/project"}}
+    params: {name: "grok_spawn_readonly", arguments: {packet: packet("grok-build", "readonly")}}
   });
   assert.equal(response.result.isError, true);
   const payload = JSON.parse(response.result.content[0].text);
@@ -85,4 +139,60 @@ test("MCP returns sanitized typed errors", async () => {
   assert.equal(payload.error.code, -32602);
   assert.equal(payload.error.method, "session/new");
   assert.doesNotMatch(JSON.stringify(payload), /secret-value/);
+});
+
+test("MCP preserves the Claude typed error contract without exposing raw payloads", async () => {
+  const claude = fakeProvider("claude-code");
+  claude.spawn = async () => {
+    const error = new Error("The native session failed.");
+    error.class = "authentication";
+    error.payload = {
+      class: "authentication",
+      provider: "claude-code",
+      operation: "readonly",
+      method: "spawn",
+      provider_error_code: "login_required",
+      safe_parameter_keys: ["packet.environment.model"],
+      remediation: "Authenticate the official Claude Code CLI.",
+      message: "The native session failed."
+    };
+    throw error;
+  };
+  const server = createMcpServer({
+    claude,
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.1.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: {name: "claude_spawn_readonly", arguments: {packet: packet("claude-code", "readonly")}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+  assert.equal(payload.error.kind, "authentication");
+  assert.equal(payload.error.code, "login_required");
+  assert.equal(payload.error.method, "spawn");
+  assert.deepEqual(payload.error.parameter_keys, ["packet.environment.model"]);
+});
+
+test("MCP rejects route, provider, and packet-operation mismatches before dispatch", async () => {
+  let spawnCalls = 0;
+  const grok = fakeProvider("grok-build");
+  grok.spawn = async () => { spawnCalls += 1; };
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok,
+    buildInfo: {version: "0.1.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const wrongProvider = packet("claude-code", "readonly");
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {name: "grok_spawn_readonly", arguments: {packet: wrongProvider}}
+  });
+  assert.equal(response.result.isError, true);
+  assert.equal(spawnCalls, 0);
+  assert.match(response.result.content[0].text, /provider/i);
 });

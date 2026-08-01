@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "A Codex-led, contract-driven team runtime for Claude Code and Grok.",
+  "license": "MIT",
+  "repository": "https://github.com/zhaogewudi666/codex-agent-team",
+  "homepage": "https://github.com/zhaogewudi666/codex-agent-team#readme",
   "engines": {
     "node": ">=20"
   },
@@ -12,6 +15,8 @@
     "test:unit": "node --test tests/unit",
     "test:integration": "node --test tests/integration",
     "doctor": "node scripts/agent-team.mjs doctor",
-    "validate:plugin": "node scripts/validate-plugin.mjs"
+    "validate:plugin": "node scripts/validate-plugin.mjs",
+    "build:release": "node scripts/build-release.mjs",
+    "verify:release-tag": "node scripts/verify-release-tag.mjs"
   }
 }

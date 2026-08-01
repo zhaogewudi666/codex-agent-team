@@ -8,7 +8,8 @@
 // recorded on the session and surface in the next snapshot as a terminal
 // failed status carrying the same sanitized payload.
 
-import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 
 import { baseToolName, STATUS } from "./constants.mjs";
 import { buildErrorPayload, looksLikeAuthenticationFailure, redact, REMEDIATION, safeToken } from "./errors.mjs";
@@ -16,6 +17,37 @@ import { buildUserMessage } from "./invocation.mjs";
 
 const MAX_LINE_LENGTH = 1_048_576;
 const MAX_DIAGNOSTIC_LENGTH = 16_384;
+const WRITE_PATH_KEYS = Object.freeze({
+  Write: ["file_path"],
+  Edit: ["file_path"],
+  NotebookEdit: ["notebook_path"]
+});
+const READ_PATH_KEYS = Object.freeze({
+  Read: ["file_path"],
+  Glob: ["path"],
+  Grep: ["path"]
+});
+
+function canonicalizePathSync(path) {
+  const tail = [];
+  let cursor = resolve(path);
+  while (true) {
+    try {
+      return resolve(realpathSync(cursor), ...tail.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const parent = dirname(cursor);
+      if (parent === cursor) return resolve(path);
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function pathIsWithin(root, candidate) {
+  const boundary = relative(root, candidate);
+  return boundary === "" || (!boundary.startsWith("..") && !isAbsolute(boundary));
+}
 
 export class ClaudeSession {
   #child;
@@ -24,9 +56,14 @@ export class ClaudeSession {
   #stdinClosed = false;
   #exitHandled = false;
   #timer = null;
+  #killTimer = null;
+  #terminationStarted = false;
   #allowedTools;
+  #ownedRoots;
+  #readRoot;
+  #requiredAgentName;
 
-  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds }) {
+  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, killGraceMs }) {
     this.id = id;
     this.operation = operation;
     this.attestation = Object.freeze({ ...attestation });
@@ -38,6 +75,12 @@ export class ClaudeSession {
 
     this.#child = child;
     this.#allowedTools = new Set(allowedTools.map(baseToolName).filter((name) => name.length > 0));
+    this.#ownedRoots = worktree
+      ? ownedPaths.map((ownedPath) => canonicalizePathSync(resolve(worktree, ownedPath)))
+      : [];
+    this.#readRoot = canonicalizePathSync(attestation.cwd);
+    this.#requiredAgentName = requiredAgentName;
+    this.killGraceMs = killGraceMs;
     this.#attach();
     this.#armBudget(timeoutSeconds);
   }
@@ -158,12 +201,22 @@ export class ClaudeSession {
       this.#timer = null;
     }
     this.#endStdin();
-    if (kill && !this.#exitHandled) {
+    if (kill && !this.#exitHandled && !this.#terminationStarted) {
+      this.#terminationStarted = true;
       try {
         this.#child.kill?.("SIGTERM");
       } catch {
         // The child is already gone.
       }
+      this.#killTimer = setTimeout(() => {
+        if (this.#exitHandled) return;
+        try {
+          this.#child.kill?.("SIGKILL");
+        } catch {
+          // The child exited during escalation.
+        }
+      }, this.killGraceMs);
+      this.#killTimer.unref?.();
     }
   }
 
@@ -196,7 +249,7 @@ export class ClaudeSession {
     this.status = STATUS.COMPLETED;
     this.terminal = true;
     this.continuable = false;
-    this.#stop({ kill: false });
+    this.#stop({ kill: true });
   }
 
   // -- stream handling ---------------------------------------------------
@@ -312,6 +365,20 @@ export class ClaudeSession {
       return;
     }
 
+    const reportedAgents = Array.isArray(event.agents)
+      ? event.agents.map((agent) => typeof agent === "string" ? agent : agent?.name).filter(Boolean)
+      : [];
+    if (!reportedAgents.includes(this.#requiredAgentName)) {
+      this.#fail({
+        errorClass: "configuration",
+        providerErrorCode: "scoped_agent_missing",
+        safeParameterKeys: ["packet.environment.operation"],
+        remediation: "Use a Claude Code invocation that preserves the explicit packet-bound --agents definition.",
+        message: "The CLI session did not register the required packet-bound native subagent."
+      });
+      return;
+    }
+
     const reportedCwd = typeof event.cwd === "string" ? event.cwd : null;
     if (reportedCwd !== null && resolve(reportedCwd) !== resolve(this.attestation.cwd)) {
       this.#fail({
@@ -354,6 +421,36 @@ export class ClaudeSession {
       return;
     }
 
+    if (!this.#writeRequestStaysOwned(toolName, request.input)) {
+      this.#respondToPermission(requestId, {
+        behavior: "deny",
+        message: "This write request is outside the frozen owned paths."
+      });
+      this.#fail({
+        errorClass: "path_boundary",
+        providerErrorCode: "tool_input_escapes_owned_paths",
+        safeParameterKeys: ["packet.ownership.owned_paths"],
+        remediation: REMEDIATION.path_escape,
+        message: "The CLI requested a write outside the frozen owned paths."
+      });
+      return;
+    }
+
+    if (!this.#readRequestStaysInCwd(toolName, request.input)) {
+      this.#respondToPermission(requestId, {
+        behavior: "deny",
+        message: "This read request is outside the frozen repository cwd."
+      });
+      this.#fail({
+        errorClass: "path_boundary",
+        providerErrorCode: "tool_input_escapes_cwd",
+        safeParameterKeys: ["packet.repository.cwd"],
+        remediation: REMEDIATION.path_escape,
+        message: "The CLI requested a file read outside the frozen repository cwd."
+      });
+      return;
+    }
+
     this.#respondToPermission(requestId, {
       behavior: "allow",
       updatedInput: typeof request.input === "object" && request.input !== null ? request.input : {}
@@ -361,6 +458,31 @@ export class ClaudeSession {
     if (!this.terminal) {
       this.status = STATUS.WAITING_PERMISSION;
     }
+  }
+
+  #writeRequestStaysOwned(toolName, input) {
+    const pathKeys = WRITE_PATH_KEYS[toolName];
+    if (!pathKeys) return true;
+    if (!input || typeof input !== "object") return false;
+    const candidates = pathKeys.map((key) => input[key]).filter((value) => typeof value === "string" && value.length > 0);
+    if (candidates.length === 0 || this.#ownedRoots.length === 0) return false;
+    return candidates.every((candidate) => {
+      const absolute = isAbsolute(candidate) ? candidate : resolve(this.attestation.cwd, candidate);
+      const canonical = canonicalizePathSync(absolute);
+      return this.#ownedRoots.some((root) => pathIsWithin(root, canonical));
+    });
+  }
+
+  #readRequestStaysInCwd(toolName, input) {
+    const pathKeys = READ_PATH_KEYS[toolName];
+    if (!pathKeys) return true;
+    if (!input || typeof input !== "object") return toolName !== "Read";
+    const candidates = pathKeys.map((key) => input[key]).filter((value) => typeof value === "string" && value.length > 0);
+    if (candidates.length === 0) return toolName !== "Read";
+    return candidates.every((candidate) => {
+      const absolute = isAbsolute(candidate) ? candidate : resolve(this.attestation.cwd, candidate);
+      return pathIsWithin(this.#readRoot, canonicalizePathSync(absolute));
+    });
   }
 
   #respondToPermission(requestId, response) {
@@ -415,6 +537,11 @@ export class ClaudeSession {
       return;
     }
     this.#exitHandled = true;
+
+    if (this.#killTimer !== null) {
+      clearTimeout(this.#killTimer);
+      this.#killTimer = null;
+    }
 
     this.#drain();
 

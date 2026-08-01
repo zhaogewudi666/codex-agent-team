@@ -4,8 +4,8 @@
 // worktree, a plain directory, a submodule, or any path escaping the confirmed
 // worktree is a hard path_boundary failure.
 
-import { readFile, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep, basename } from "node:path";
 
 export async function directoryExists(path) {
   try {
@@ -29,6 +29,27 @@ export function isInside(root, candidate) {
 /** Resolves an owned path declaration against the confirmed worktree root. */
 export const resolveOwnedPath = (worktree, ownedPath) =>
   isAbsolute(ownedPath) ? resolve(ownedPath) : resolve(worktree, ownedPath);
+
+/** Resolves existing symlinks while preserving a not-yet-created path tail. */
+export async function canonicalizePath(path) {
+  const tail = [];
+  let cursor = resolve(path);
+  while (true) {
+    try {
+      return resolve(await realpath(cursor), ...tail.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return resolve(path);
+      }
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
 
 /** Worktree-relative POSIX form used when scoping tool grants. */
 export function toWorktreeRelativePosix(worktree, absolutePath) {

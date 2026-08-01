@@ -43,3 +43,20 @@ test("doctor requires exact provider health and no inherited MCP", async () => {
   assert.equal(report.healthy, true);
   assert.ok(report.checks.every((check) => check.ok));
 });
+
+test("standalone doctor reports source identity without fabricating active-process proof", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-doctor-"));
+  await mkdir(join(root, ".codex-plugin"), {recursive: true});
+  await writeFile(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({name: "codex-agent-team", version: "0.1.0"}));
+  await writeFile(join(root, ".mcp.json"), JSON.stringify({mcpServers: {team: {command: "node", args: ["./src/mcp/server.mjs"]}}}));
+  const build = {version: "0.1.0", commit: "source", digest: "a".repeat(64)};
+  const doctor = createDoctor({
+    root,
+    expectedBuild: build,
+    runCommand: async () => ({exitCode: 0, stdout: "ok", stderr: ""})
+  });
+  const report = await doctor.run();
+  assert.equal(report.activation_verified, false);
+  assert.ok(report.checks.some((check) => check.id === "source-build" && check.ok));
+  assert.ok(!report.checks.some((check) => check.id === "active-build"));
+});

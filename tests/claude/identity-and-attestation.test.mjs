@@ -152,3 +152,18 @@ test("a CLI that reports inherited MCP servers fails instead of attesting zero",
   );
   assert.equal(snapshot.attestation.inherited_mcp_count, 0);
 });
+
+test("a CLI that drops the packet-bound native agent fails closed", async (t) => {
+  const { provider, spawned, child, workspace, packet } = await startSession(t, { emitInit: false });
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    mcpServers: [],
+    agents: ["Explore", "general-purpose"]
+  }));
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  await assertSnapshot(snapshot, {status: "failed", terminal: true, continuable: false});
+  assert.equal(snapshot.error.provider_error_code, "scoped_agent_missing");
+});

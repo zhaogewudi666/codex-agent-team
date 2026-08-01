@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import {mkdtempSync, mkdirSync, rmSync, symlinkSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import test from "node:test";
 
 import {
   ContractError,
   acquireLease,
+  assertPathWithin,
   buildWorkerPacket,
   computeInterfaceDigest,
   releaseLease,
@@ -151,4 +155,20 @@ test("worker result attestation must match the packet and include evidence", () 
   const wrong = structuredClone(result);
   wrong.attestation.provider = "grok-build";
   assert.throws(() => validateWorkerResult(packet, wrong), /provider/i);
+});
+
+test("path boundaries reject lexical traversal and symlink escapes", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-team-boundary-"));
+  const owned = join(root, "owned");
+  const outside = join(root, "outside");
+  mkdirSync(owned);
+  mkdirSync(outside);
+  symlinkSync(outside, join(owned, "escape"), "dir");
+  try {
+    assert.equal(assertPathWithin(owned, join(owned, "file.mjs")), join(owned, "file.mjs"));
+    assert.throws(() => assertPathWithin(owned, join(owned, "..", "outside")), /escapes root/i);
+    assert.throws(() => assertPathWithin(owned, join(owned, "escape", "secret.txt")), /escapes root/i);
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
 });

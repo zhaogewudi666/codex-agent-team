@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+
+import {scanPublishableContent} from "../../scripts/validate-plugin.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const run = (script, args = []) => spawnSync(process.execPath, [script, ...args], {
@@ -22,4 +27,22 @@ test("agent-team CLI exposes doctor without adding dispatch commands", () => {
   assert.equal(completed.status, 0, completed.stderr);
   assert.match(completed.stdout, /doctor/);
   assert.doesNotMatch(completed.stdout, /\brun\b|\bdispatch\b|\bwatch\b/);
+});
+
+test("publishable content scan rejects host paths and credential-shaped values", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-scan-"));
+  t.after(() => rm(fixture, {recursive: true, force: true}));
+  await mkdir(join(fixture, "docs"), {recursive: true});
+  await writeFile(join(fixture, "docs", "leak.md"), [
+    `host=/${["home", "alice", "private", "project"].join("/")}`,
+    `windows=${["C:", "Users", "Alice", "private", "project"].join("/")}`,
+    `token=${["xai", "not", "a", "real", "token", "but", "long", "enough", "123456"].join("-")}`
+  ].join("\n"));
+
+  const report = await scanPublishableContent(fixture);
+
+  assert.equal(report.ok, false);
+  assert.match(report.detail, /Linux user path/);
+  assert.match(report.detail, /Windows user path/);
+  assert.match(report.detail, /credential-shaped token/);
 });

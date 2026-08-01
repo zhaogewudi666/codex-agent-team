@@ -7,12 +7,30 @@ import {pathToFileURL} from "node:url";
 
 const REQUIRED_MANIFEST_FIELDS = ["name", "version", "description", "license", "skills", "mcpServers"];
 const ACTIVE_ROOTS = ["src", "skills"];
+const EXCLUDED_PUBLISHABLE_DIRECTORIES = new Set([".git", "dist", "node_modules"]);
 const FORBIDDEN_RUNTIME_PATTERNS = [
   ["macOS user path", /\/Users\/[A-Za-z0-9._-]+\//],
   ["Windows user path", /[A-Za-z]:\\Users\\[^\\]+\\/],
   ["retired loopback", /127\.0\.0\.1:10100/],
   ["unfinished placeholder", /implementation pending|TODO\b|FIXME\b/]
 ];
+const FORBIDDEN_PUBLISHABLE_PATTERNS = [
+  ["macOS user path", /\/Users\/[A-Za-z0-9._-]+\//],
+  ["Linux user path", /\/home\/[A-Za-z0-9._-]+\//],
+  ["Windows user path", /[A-Za-z]:[\\/]Users[\\/][^\\/\s]+[\\/]/],
+  ["UNC user path", /(?:\\\\|\/\/)[^\\/\s]+[\\/](?:Users|Documents and Settings)[\\/][^\\/\s]+[\\/]/],
+  ["credential-shaped token", /\b(?:sk|xai)-[A-Za-z0-9._-]{16,}\b|\b(?:ghp|github_pat)_[A-Za-z0-9_]{16,}\b/],
+  ["private key", /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/]
+];
+const ALLOWED_RETIRED_REFERENCE_FILES = new Set([
+  "AGENTS.md",
+  "README.md",
+  "README.en.md",
+  "scripts/validate-plugin.mjs",
+  "tests/claude/README.md",
+  "tests/claude/health.test.mjs",
+  "tests/claude/spawn-invocation.test.mjs"
+]);
 
 const check = (id, ok, detail) => ({id, ok: Boolean(ok), detail});
 
@@ -29,15 +47,63 @@ async function fileExists(path) {
   }
 }
 
-async function walkFiles(root) {
+async function walkFiles(root, {excludeDirectories = new Set()} = {}) {
   const files = [];
   if (!(await fileExists(root))) return files;
   for (const entry of await readdir(root, {withFileTypes: true})) {
+    if (excludeDirectories.has(entry.name)) continue;
     const path = join(root, entry.name);
-    if (entry.isDirectory()) files.push(...await walkFiles(path));
+    if (entry.isDirectory()) files.push(...await walkFiles(path, {excludeDirectories}));
     else if (entry.isFile()) files.push(path);
   }
   return files;
+}
+
+function isAllowedFixture(relativePath, line) {
+  if (!relativePath.startsWith("tests/")) return false;
+  return [
+    ["", "Users", "example", ""].join("/"),
+    ["", "home", "user", ""].join("/"),
+    ["sk", "ant", "api03", "TEST", "SECRET", "VALUE"].join("-")
+  ]
+    .some((sentinel) => line.includes(sentinel));
+}
+
+async function readPublishableFiles(projectRoot) {
+  const files = await walkFiles(projectRoot, {excludeDirectories: EXCLUDED_PUBLISHABLE_DIRECTORIES});
+  const readable = [];
+  for (const path of files) {
+    const bytes = await readFile(path);
+    if (!bytes.includes(0)) readable.push({path, text: bytes.toString("utf8")});
+  }
+  return readable;
+}
+
+export async function scanPublishableContent(root = ".") {
+  const projectRoot = resolve(root);
+  const files = await readPublishableFiles(projectRoot);
+  const violations = [];
+  const retiredRoutes = [];
+  for (const {path, text} of files) {
+    const relativePath = relative(projectRoot, path).replaceAll("\\", "/");
+    if (/\b(?:opencode|opencodex)\b/i.test(text) && !ALLOWED_RETIRED_REFERENCE_FILES.has(relativePath)) {
+      retiredRoutes.push(relativePath);
+    }
+    for (const [index, line] of text.split("\n").entries()) {
+      for (const [label, pattern] of FORBIDDEN_PUBLISHABLE_PATTERNS) {
+        if (pattern.test(line) && !isAllowedFixture(relativePath, line)) {
+          violations.push(`${relativePath}:${index + 1}: ${label}`);
+        }
+      }
+    }
+  }
+  return {
+    ok: violations.length === 0,
+    detail: violations.length
+      ? violations.join("; ")
+      : "Publishable files contain no machine-specific user paths or credential-shaped values.",
+    retiredRoutes
+  };
 }
 
 function parseSkillFrontmatter(text) {
@@ -68,6 +134,23 @@ export async function validatePlugin(root = ".") {
     ));
   } catch (error) {
     checks.push(check("manifest", false, error.message));
+  }
+
+  try {
+    const marketplace = await readJson(join(projectRoot, ".agents", "plugins", "marketplace.json"));
+    const entry = marketplace.plugins?.find((plugin) => plugin.name === "codex-agent-team");
+    const valid = marketplace.name === "codex-agent-team"
+      && entry?.source?.source === "local"
+      && entry?.source?.path === "./"
+      && entry?.policy?.installation === "AVAILABLE"
+      && entry?.policy?.authentication === "ON_USE";
+    checks.push(check(
+      "marketplace",
+      valid,
+      valid ? "Repository root is a directly installable Git marketplace." : "Marketplace entry must bind codex-agent-team to the repository root."
+    ));
+  } catch (error) {
+    checks.push(check("marketplace", false, error.message));
   }
 
   try {
@@ -131,6 +214,16 @@ export async function validatePlugin(root = ".") {
     "portable-runtime",
     violations.length === 0,
     violations.length ? violations.join("; ") : "Active runtime is portable and contains no retired endpoint or placeholder."
+  ));
+
+  const publishableScan = await scanPublishableContent(projectRoot);
+  checks.push(check("publishable-content", publishableScan.ok, publishableScan.detail));
+
+  const retiredRoutes = publishableScan.retiredRoutes;
+  checks.push(check(
+    "retired-routes",
+    retiredRoutes.length === 0,
+    retiredRoutes.length ? `Unexpected retired route references remain: ${retiredRoutes.join(", ")}` : "Publishable files contain no unapproved retired route references."
   ));
 
   try {

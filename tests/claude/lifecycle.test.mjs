@@ -27,7 +27,7 @@ test("spawn reports starting before the CLI emits its first protocol event", asy
   assert.deepEqual(spawned.changed_paths, []);
   assert.deepEqual(spawned.verification_evidence, []);
 
-  await child.emitEvent(streamEvents.init({ model: packet.environment.model, cwd: workspace.main }));
+  await child.emitEvent(streamEvents.init({ model: packet.environment.model, cwd: workspace.main, agents: ["bounded-reader"] }));
   const running = await provider.poll({ sessionId: spawned.session_id });
   await assertSnapshot(running, { status: "running", terminal: false });
 });
@@ -43,15 +43,38 @@ test("assistant activity keeps the session running and non-terminal", async (t) 
   assert.notEqual(snapshot.status, "idle", "there is no ambiguous idle status");
 });
 
+test("session methods accept the public snake_case session identifier", async (t) => {
+  const { provider, spawned } = await startSession(t);
+  const snapshot = await provider.poll({ session_id: spawned.session_id });
+  assert.equal(snapshot.session_id, spawned.session_id);
+});
+
 test("an expected permission prompt surfaces as waiting_permission", async (t) => {
-  const { provider, spawned, child, cli } = await startSession(t);
+  const { provider, spawned, child, cli, workspace } = await startSession(t);
   const allowedTool = (toolNames(cli.argsOf(), "--allowedTools")[0] ?? "Read").replace(/\(.*$/, "");
 
-  await child.emitEvent(streamEvents.permissionRequest({ toolName: allowedTool }));
+  await child.emitEvent(streamEvents.permissionRequest({
+    toolName: allowedTool,
+    input: {file_path: `${workspace.main}/README.md`}
+  }));
   const snapshot = await provider.poll({ sessionId: spawned.session_id });
 
   await assertSnapshot(snapshot, { status: "waiting_permission", terminal: false });
   assert.equal(snapshot.continuable, false, "the initial release never advertises continuation");
+});
+
+test("a file read outside the packet cwd fails as a path boundary violation", async (t) => {
+  const { provider, spawned, child, workspace } = await startSession(t);
+
+  await child.emitEvent(streamEvents.permissionRequest({
+    toolName: "Read",
+    input: {file_path: `${workspace.outside}/secret.txt`}
+  }));
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  await assertSnapshot(snapshot, {status: "failed", terminal: true, continuable: false});
+  assert.equal(snapshot.error.class, "path_boundary");
 });
 
 test("an unexpected permission request fails immediately and stays observable", async (t) => {
@@ -63,6 +86,20 @@ test("an unexpected permission request fails immediately and stays observable", 
   const snapshot = await provider.poll({ sessionId: spawned.session_id });
   await assertSnapshot(snapshot, { status: "failed", terminal: true, continuable: false });
   assert.equal(snapshot.error.class, "permission");
+});
+
+test("a write permission request outside owned paths fails as a path boundary violation", async (t) => {
+  const { provider, spawned, child, workspace } = await startSession(t, {operation: "worker"});
+
+  await child.emitEvent(streamEvents.permissionRequest({
+    toolName: "Write",
+    input: {file_path: `${workspace.outside}/foreign.mjs`, content: "no"}
+  }));
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  await assertSnapshot(snapshot, {status: "failed", terminal: true, continuable: false});
+  assert.equal(snapshot.error.class, "path_boundary");
 });
 
 test("a successful result maps to completed, terminal, and non-continuable", async (t) => {
@@ -146,6 +183,41 @@ test("cancel is idempotent and terminal", async (t) => {
   assert.equal(polled.status, "cancelled");
 });
 
+test("cancel escalates to SIGKILL when the provider child ignores SIGTERM", async (t) => {
+  const { provider, spawned, child } = await startSession(t, {
+    packetOverrides: {},
+    providerOptions: {killGraceMs: 5}
+  });
+  child.kill = (signal = "SIGTERM") => {
+    child.killed = true;
+    child.signals.push(signal);
+    if (signal === "SIGKILL") void child.exit(null, signal);
+    return true;
+  };
+
+  await provider.cancel({session_id: spawned.session_id});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+});
+
+test("a completed result also reaps a child that does not exit", async (t) => {
+  const { provider, spawned, child } = await startSession(t, {
+    providerOptions: {killGraceMs: 5}
+  });
+  child.kill = (signal = "SIGTERM") => {
+    child.killed = true;
+    child.signals.push(signal);
+    if (signal === "SIGKILL") void child.exit(null, signal);
+    return true;
+  };
+
+  await child.emitEvent(streamEvents.resultSuccess({result: "done"}));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  assert.equal(snapshot.status, "completed");
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+});
+
 test("close is refused until the provider child reaches a terminal state", async (t) => {
   const { provider, spawned, child } = await startSession(t);
 
@@ -184,4 +256,11 @@ test("list reports retained sessions without leaking request material", async (t
   assert.equal(typeof entry.terminal, "boolean");
   assert.equal(typeof entry.continuable, "boolean");
   await assertSnapshot(entry, { session_id: spawned.session_id });
+});
+
+test("provider-wide close cancels live children and releases all retained state", async (t) => {
+  const { provider, child } = await startSession(t);
+  assert.deepEqual(await provider.close(), {closed: true});
+  assert.equal(child.killed, true);
+  assert.deepEqual(await provider.list(), []);
 });

@@ -24,14 +24,17 @@ export const SUPPORTED_OPERATIONS = Object.freeze([...READ_ONLY_OPERATIONS, ...W
 export const READ_TOOLS = Object.freeze(["Read", "Glob", "Grep"]);
 
 /** Tools only a confirmed worker operation may use, always scoped to owned paths. */
-export const WRITE_TOOLS = Object.freeze(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
+export const WRITE_TOOLS = Object.freeze(["Write", "Edit", "NotebookEdit"]);
+
+/** Claude Code 2.1.x may expose the native subagent tool as Task or Agent. */
+export const SUBAGENT_TOOL_ALIASES = Object.freeze(["Agent", "Task"]);
 
 /**
  * Tools that are hard-denied for every operation. Unscoped Bash would permit
  * commit, merge, push, publish, and deploy actions that external workers must
  * never perform.
  */
-export const DISALLOWED_TOOLS = Object.freeze(["Bash", "Task", "WebFetch", "WebSearch"]);
+export const DISALLOWED_TOOLS = Object.freeze(["Bash", "WebFetch", "WebSearch", "Skill", "AskUserQuestion"]);
 
 /**
  * The only environment variables forwarded to the provider child. An allowlist

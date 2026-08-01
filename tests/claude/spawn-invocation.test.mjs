@@ -79,6 +79,17 @@ test("spawn pins a strict empty MCP configuration", async (t) => {
   assert.equal(snapshot.attestation.inherited_mcp_count, 0);
 });
 
+test("spawn isolates host customizations without disabling packet-bound agents", async (t) => {
+  const { cli } = await spawnReadOnly(t);
+  const args = cli.argsOf();
+
+  assert.ok(!hasFlag(args, "--safe-mode"), "safe mode would silently discard explicit --agents definitions");
+  assert.equal(flagValue(args, "--setting-sources"), "", "ambient user, project, and local settings must be disabled");
+  assert.ok(hasFlag(args, "--disable-slash-commands"), "ambient skills and slash commands must be disabled");
+  assert.ok(hasFlag(args, "--no-session-persistence"), "external worker sessions must not enter Claude history");
+  assert.ok(hasFlag(args, "--no-chrome"), "browser integrations must not be inherited");
+});
+
 test("spawn does not forward ambient MCP or permission-bypass environment", async (t) => {
   const workspace = await createRepositoryFixture(t);
   const cli = new FakeClaudeCli();
@@ -120,6 +131,8 @@ test("read-only operations receive a read-only tool allowlist", async (t) => {
     const allowed = toolNames(args, "--allowedTools");
 
     assert.ok(allowed.length > 0, `${operation} must pass an explicit tool allowlist`);
+    assert.ok(allowed.some((tool) => tool.startsWith("Read(")), `${operation} must scope Read to the packet cwd`);
+    assert.ok(!allowed.includes("Read"), `${operation} must not pre-approve unscoped file reads`);
     for (const tool of allowed) {
       assert.ok(
         !WRITE_TOOLS.some((writeTool) => tool === writeTool || tool.startsWith(`${writeTool}(`)),
@@ -133,6 +146,27 @@ test("read-only operations receive a read-only tool allowlist", async (t) => {
     assert.equal(snapshot.attestation.worktree, null, `${operation} must not attest a worktree`);
     assert.ok(!hasFlag(args, "--add-dir"), `${operation} must not widen the writable directory set`);
   }
+});
+
+test("native subagents are explicit, packet-bound, empty-MCP, and non-nesting", async (t) => {
+  const { cli, packet } = await spawnReadOnly(t);
+  const args = cli.argsOf();
+  const definitions = JSON.parse(flagValue(args, "--agents"));
+  const [agentName] = Object.keys(definitions);
+  const agent = definitions[agentName];
+  const allowed = toolNames(args, "--allowedTools");
+
+  assert.equal(agentName, "bounded-reader");
+  assert.ok(allowed.includes("Agent(bounded-reader)"));
+  assert.ok(allowed.includes("Task(bounded-reader)"), "installed Claude Code builds may report the subagent tool as Task");
+  assert.deepEqual(agent.mcpServers, []);
+  assert.equal(agent.model, packet.environment.model);
+  assert.equal(agent.permissionMode, "dontAsk");
+  assert.match(agent.prompt, new RegExp(packet.task_id));
+  assert.match(agent.prompt, /same frozen task packet/i);
+  assert.ok(!agent.tools.includes("Agent"), "subagents cannot create a nested control plane");
+  assert.ok(!agent.tools.includes("Task"), "legacy Task aliases cannot create a nested control plane");
+  assert.ok(!agent.tools.includes("Bash"), "read-only subagents cannot execute shell commands");
 });
 
 test("worker operations receive write tools scoped to the linked worktree", async (t) => {

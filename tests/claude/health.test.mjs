@@ -4,8 +4,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FakeClaudeCli, flagValue, hasFlag } from "./helpers/fake-claude-cli.mjs";
+import { FakeClaudeCli, flagValue, hasFlag, streamEvents } from "./helpers/fake-claude-cli.mjs";
 import { assertSanitizedErrorPayload, createProviderUnderTest } from "./helpers/provider.mjs";
+import { CLAUDE_MODEL } from "./helpers/task-packet.mjs";
 
 test("health probes the official Claude Code CLI and reports zero inherited MCP servers", async () => {
   const cli = new FakeClaudeCli();
@@ -20,6 +21,7 @@ test("health probes the official Claude Code CLI and reports zero inherited MCP 
   assert.equal(cli.lastLaunch.shell ?? false, false, "the CLI must never be launched through a shell");
 
   assert.equal(health.provider, "claude-code");
+  assert.equal(health.healthy, true);
   assert.equal(health.available, true);
   assert.equal(health.provider_version, "1.2.3");
   assert.equal(health.protocol, "stream-json");
@@ -50,6 +52,7 @@ test("health reports a missing CLI as unavailable with a sanitized configuration
   const health = await provider.health();
 
   assert.equal(health.available, false, "health must stay diagnostic instead of throwing");
+  assert.equal(health.healthy, false);
   assert.equal(health.provider_version ?? null, null);
   assert.equal(health.inherited_mcp_count, 0);
   assertSanitizedErrorPayload(health.error, { method: "health", errorClass: "configuration" });
@@ -67,4 +70,66 @@ test("health never negotiates MCP servers", async () => {
     assert.deepEqual(JSON.parse(mcpConfig), { mcpServers: {} });
   }
   assert.doesNotMatch(cli.argsText(), /--dangerously-skip-permissions/);
+});
+
+test("native health runs a bounded authenticated canary with the exact model and empty MCP", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.220");
+  cli.onLaunch(async (child, launch) => {
+    await child.emitEvent(streamEvents.init({
+      model: flagValue(launch.args, "--model"),
+      cwd: launch.cwd,
+      mcpServers: [],
+      agents: ["bounded-reader"]
+    }));
+    await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
+    await child.exit(0);
+  });
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeModel: CLAUDE_MODEL,
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.native_canary.status, "completed");
+  assert.equal(health.native_canary.attestation.model, CLAUDE_MODEL);
+  assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
+  assert.equal(cli.launches.length, 2);
+  assert.deepEqual(await provider.list(), []);
+});
+
+test("provider maps release buildInfo into every Claude attestation", async () => {
+  const cli = new FakeClaudeCli();
+  const provider = await createProviderUnderTest({
+    cli,
+    identity: null,
+    buildInfo: {version: "9.8.7", commit: "c".repeat(40), digest: "d".repeat(64)}
+  });
+  const workspace = process.cwd();
+  const packet = {
+    packet_version: 1,
+    task_id: "build-info-attestation",
+    task_level: "L1",
+    mode: "SOLVE",
+    objective: "Inspect only",
+    non_goals: [],
+    repository: {cwd: workspace, worktree: null, base_ref: "main", base_sha: "a".repeat(40)},
+    ownership: {owned_paths: [], frozen_paths: [], forbidden_paths: [], core_seams: []},
+    interfaces: {summary: "test", digest: "b".repeat(64)},
+    worker_grants: {allow_read: true, allow_file_edits: false, allow_local_commit: false, allow_merge: false, allow_push: false, allow_publish: false, allow_deploy: false},
+    environment: {provider: "claude-code", model: CLAUDE_MODEL, operation: "readonly", bootstrap_commands: [], network_required: false},
+    budget: {timeout_seconds: 30, continuation: "poll"},
+    acceptance: {commands: [], expected_behavior: [], diff_constraints: []},
+    forbidden_actions: [],
+    output: {required_statuses: ["DONE"], require_verification_evidence: true}
+  };
+
+  const snapshot = await provider.spawn({packet, operation: "readonly"});
+  assert.equal(snapshot.attestation.plugin_version, "9.8.7");
+  assert.equal(snapshot.attestation.build_commit, "c".repeat(40));
+  assert.equal(snapshot.attestation.facade_digest, "d".repeat(64));
 });

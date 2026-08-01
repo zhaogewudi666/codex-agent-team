@@ -23,13 +23,16 @@ import {
   buildAllowedTools,
   buildChildEnvironment,
   buildCliArguments,
+  buildScopedAgents,
   buildTaskBriefing
 } from "./invocation.mjs";
 import { planSpawn } from "./request.mjs";
 import { ClaudeSession } from "./session.mjs";
+import { createNativeCanaryFixture } from "../../shared/native-canary.mjs";
 
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
+const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -44,7 +47,23 @@ export function createClaudeProvider(options = {}) {
     typeof options.cliPath === "string" && options.cliPath.length > 0 ? options.cliPath : DEFAULT_CLI_PATH;
   const baseEnvironment =
     options.env && typeof options.env === "object" ? options.env : process.env;
-  const rawIdentity = options.identity;
+  const rawIdentity = options.identity && typeof options.identity === "object"
+    ? options.identity
+    : options.buildInfo && typeof options.buildInfo === "object"
+      ? {
+          plugin_version: options.buildInfo.version,
+          build_commit: options.buildInfo.commit,
+          facade_digest: options.buildInfo.digest
+        }
+      : options.identity;
+  const nativeModel = typeof options.nativeModel === "string" && options.nativeModel.length > 0
+    ? options.nativeModel
+    : process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL || null;
+  const configuredNativeCanaryCwd = typeof options.nativeCanaryCwd === "string" && options.nativeCanaryCwd.length > 0
+    ? options.nativeCanaryCwd
+    : null;
+  const nativeTimeoutSeconds = Math.min(Math.max(Number(options.nativeTimeoutSeconds || 180), 30), 1800);
+  const killGraceMs = Math.min(Math.max(Number(options.killGraceMs ?? 1500), 1), 30_000);
 
   /** @type {Map<string, ClaudeSession>} */
   const sessions = new Map();
@@ -66,7 +85,11 @@ export function createClaudeProvider(options = {}) {
 
   /** Resolves a provider-local session or throws the typed lookup failure. */
   const requireSession = (request, method) => {
-    const sessionId = typeof request?.sessionId === "string" ? request.sessionId : null;
+    const sessionId = typeof request?.sessionId === "string"
+      ? request.sessionId
+      : typeof request?.session_id === "string"
+        ? request.session_id
+        : null;
     if (sessionId === null || sessionId.length === 0) {
       throw providerError({
         errorClass: "configuration",
@@ -100,9 +123,10 @@ export function createClaudeProvider(options = {}) {
     });
   };
 
-  async function health() {
+  async function health({ native = false } = {}) {
     const result = {
       provider: PROVIDER_NAME,
+      healthy: false,
       available: false,
       provider_version: null,
       protocol: PROTOCOL,
@@ -229,14 +253,105 @@ export function createClaudeProvider(options = {}) {
     providerVersion = match[1];
     result.available = true;
     result.provider_version = providerVersion;
-    return result;
+    if (!native) {
+      result.healthy = true;
+      return result;
+    }
+
+    if (nativeModel === null) {
+      return unavailable({
+        errorClass: "configuration",
+        providerErrorCode: "native_model_required",
+        remediation: "Set CODEX_AGENT_TEAM_CLAUDE_MODEL to the exact Claude Code model used by the native release canary.",
+        message: "Native Claude health requires an explicit exact model; no model is inferred."
+      });
+    }
+
+    let started = null;
+    let fixture = null;
+    try {
+      fixture = configuredNativeCanaryCwd === null ? await createNativeCanaryFixture("codex-agent-team-claude-") : null;
+      const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
+      started = await spawn({
+        operation: "readonly",
+        packet: buildNativeCanaryPacket({cwd: nativeCanaryCwd, model: nativeModel, timeoutSeconds: nativeTimeoutSeconds})
+      });
+      const deadline = Date.now() + nativeTimeoutSeconds * 1000;
+      let snapshot = started;
+      while (!snapshot.terminal && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        snapshot = await poll({session_id: started.session_id});
+      }
+      if (!snapshot.terminal) {
+        snapshot = await cancel({session_id: started.session_id});
+      }
+      result.native_canary = snapshot;
+      if (snapshot.status !== "completed" || snapshot.response?.trim() !== NATIVE_CANARY_MARKER) {
+        result.error = snapshot.error ?? buildErrorPayload({
+          errorClass: snapshot.status === "cancelled" ? "timeout" : "provider",
+          operation: "readonly",
+          method: "health",
+          providerErrorCode: "native_canary_failed",
+          safeParameterKeys: ["nativeModel", "nativeCanaryCwd"],
+          remediation: "Verify Claude Code authentication, the exact model, empty setting sources, packet-bound agents, and the strict empty-MCP stream-json session.",
+          message: "The native Claude Code canary did not return the exact success marker."
+        });
+        return result;
+      }
+      if (fixture && !(await fixture.verifyUnchanged())) {
+        result.error = buildErrorPayload({
+          errorClass: "path_boundary",
+          operation: "readonly",
+          method: "health",
+          providerErrorCode: "native_canary_mutated_fixture",
+          safeParameterKeys: ["nativeCanaryCwd"],
+          remediation: "Do not release until the native read-only provider leaves its temporary fixture unchanged.",
+          message: "The native Claude Code canary modified its read-only fixture."
+        });
+        return result;
+      }
+      result.healthy = true;
+      return result;
+    } catch (error) {
+      result.error = error?.payload ?? buildErrorPayload({
+        errorClass: error?.class && typeof error.class === "string" ? error.class : "provider",
+        operation: "readonly",
+        method: "health",
+        providerErrorCode: null,
+        safeParameterKeys: ["nativeModel", "nativeCanaryCwd"],
+        remediation: "Verify Claude Code authentication, the exact model, empty setting sources, packet-bound agents, and the strict empty-MCP stream-json session.",
+        message: "The native Claude Code canary failed."
+      });
+      return result;
+    } finally {
+      if (started?.session_id && sessions.has(started.session_id)) {
+        const session = sessions.get(started.session_id);
+        if (!session.terminal) session.cancel();
+        session.release();
+        sessions.delete(started.session_id);
+        released.add(started.session_id);
+      }
+      await fixture?.cleanup().catch(() => {});
+    }
   }
 
   async function spawn(request) {
     const plan = await planSpawn(request, { identity: rawIdentity });
 
-    const allowedTools = buildAllowedTools({ operation: plan.operation, ownedPaths: plan.ownedPaths });
-    const args = buildCliArguments({ model: plan.model, allowedTools });
+    const allowedTools = buildAllowedTools({
+      operation: plan.operation,
+      ownedPaths: plan.ownedPaths,
+      cwd: plan.cwd
+    });
+    const agents = buildScopedAgents({
+      operation: plan.operation,
+      model: plan.model,
+      allowedTools,
+      packet: plan.packet,
+      ownedPaths: plan.ownedPaths
+      ,requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader"
+    });
+    const args = buildCliArguments({ model: plan.model, allowedTools, agents });
     const env = buildChildEnvironment(baseEnvironment);
 
     let child;
@@ -291,7 +406,11 @@ export function createClaudeProvider(options = {}) {
       },
       allowedTools,
       child,
-      timeoutSeconds: plan.timeoutSeconds
+      timeoutSeconds: plan.timeoutSeconds,
+      worktree: plan.worktree,
+      ownedPaths: plan.ownedPaths,
+      requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader",
+      killGraceMs
     });
 
     sessions.set(session.id, session);
@@ -338,7 +457,16 @@ export function createClaudeProvider(options = {}) {
     return session.snapshot();
   }
 
-  async function close(request) {
+  async function close(request = null) {
+    if (request === null) {
+      for (const session of sessions.values()) {
+        if (!session.terminal) session.cancel();
+        session.release();
+        released.add(session.id);
+      }
+      sessions.clear();
+      return {closed: true};
+    }
     const session = requireSession(request, "close");
     if (!session.terminal) {
       throw providerError({
@@ -363,4 +491,42 @@ export function createClaudeProvider(options = {}) {
   }
 
   return Object.freeze({ cancel, close, health, list, poll, send, spawn });
+}
+
+function buildNativeCanaryPacket({cwd, model, timeoutSeconds}) {
+  return {
+    packet_version: 1,
+    task_id: "claude-native-health-canary",
+    task_level: "L1",
+    mode: "SOLVE",
+    objective: `Read no files. Reply with exactly ${NATIVE_CANARY_MARKER}.`,
+    non_goals: ["Do not inspect or modify repository files."],
+    repository: {cwd, worktree: null, base_ref: "native-canary", base_sha: "0".repeat(40)},
+    ownership: {owned_paths: [], frozen_paths: [], forbidden_paths: ["**"], core_seams: []},
+    interfaces: {summary: "Native read-only provider health canary.", digest: "0".repeat(64)},
+    worker_grants: {
+      allow_read: true,
+      allow_file_edits: false,
+      allow_local_commit: false,
+      allow_merge: false,
+      allow_push: false,
+      allow_publish: false,
+      allow_deploy: false
+    },
+    environment: {
+      provider: PROVIDER_NAME,
+      model,
+      operation: "readonly",
+      bootstrap_commands: [],
+      network_required: true
+    },
+    budget: {timeout_seconds: timeoutSeconds, continuation: "poll"},
+    acceptance: {
+      commands: [],
+      expected_behavior: [`Return exactly ${NATIVE_CANARY_MARKER}.`],
+      diff_constraints: ["No files change."]
+    },
+    forbidden_actions: ["read files", "edit files", "commit", "merge", "push", "publish", "deploy"],
+    output: {required_statuses: ["DONE", "ABORTED"], require_verification_evidence: true}
+  };
 }

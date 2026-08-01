@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import {loadBuildInfo} from "../shared/build-info.mjs";
+import {buildWorkerPacket} from "../contract/index.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
@@ -15,35 +15,28 @@ const inputSchema = (properties, required = []) => ({
   required
 });
 const taskProperties = {
-  task: {type: "string", minLength: 1, maxLength: 20000},
-  cwd: {type: "string", minLength: 1},
-  model: {type: "string"},
-  effort: {type: "string"},
-  timeout_seconds: {type: "integer", minimum: 30, maximum: 1800}
+  packet: {type: "object", description: "A frozen task packet conforming to schemas/task-packet.schema.json."}
 };
 const workerProperties = {
   ...taskProperties,
-  worktree: {type: "string", minLength: 1},
-  owned_paths: {type: "array", items: {type: "string"}, minItems: 1},
-  acceptance_commands: {type: "array", items: {type: "string"}},
   confirm_write_scope: {const: true}
 };
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
 
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({})},
-  {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["task", "cwd"])},
-  {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["task", "cwd", "worktree", "owned_paths", "confirm_write_scope"])},
+  {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
   {name: "claude_poll", description: "Poll a Claude Code session.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer"}, wait_seconds: {type: "number"}}, ["session_id"])},
   {name: "claude_send", description: "Continue a continuable Claude Code session.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "claude_cancel", description: "Cancel a Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "claude_close", description: "Close a terminal Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
-  {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(taskProperties, ["task", "cwd"])},
-  {name: "grok_spawn_worker", description: "Start Grok Build ACP inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["task", "cwd", "worktree", "owned_paths", "confirm_write_scope"])},
-  {name: "grok_ask", description: "Ask Grok for an independent read-only answer.", inputSchema: inputSchema(taskProperties, ["task", "cwd"])},
-  {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["task", "cwd"])},
-  {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["task", "cwd"])},
-  {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["task", "cwd"])},
+  {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "grok_spawn_worker", description: "Start Grok Build ACP inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
+  {name: "grok_ask", description: "Ask Grok for an independent read-only answer.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
   {name: "grok_poll", description: "Poll a Grok Build ACP session.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer"}, wait_seconds: {type: "number"}}, ["session_id"])},
   {name: "grok_send", description: "Continue a continuable Grok Build ACP session.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
@@ -54,15 +47,26 @@ const secretPattern = /(authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ 
 const sanitizeText = (value) => String(value ?? "").replace(secretPattern, "$1$2[REDACTED]").slice(0, 8000);
 
 function sanitizeError(error) {
+  const payload = error?.payload && typeof error.payload === "object" ? error.payload : {};
+  const providerCode = Number.isInteger(error?.code)
+    ? error.code
+    : typeof payload.provider_error_code === "string"
+      ? sanitizeText(payload.provider_error_code)
+      : null;
+  const parameterKeys = Array.isArray(error?.parameterKeys)
+    ? error.parameterKeys
+    : Array.isArray(payload.safe_parameter_keys)
+      ? payload.safe_parameter_keys
+      : [];
   return {
-    kind: sanitizeText(error?.kind || "provider"),
-    message: sanitizeText(error?.message || error || "Unknown provider failure"),
-    code: Number.isInteger(error?.code) ? error.code : null,
-    method: error?.method ? sanitizeText(error.method) : null,
-    parameter_keys: Array.isArray(error?.parameterKeys)
-      ? error.parameterKeys.map(sanitizeText).slice(0, 40)
-      : [],
-    remediation: error?.remediation ? sanitizeText(error.remediation) : null
+    kind: sanitizeText(error?.kind || error?.class || payload.class || "provider"),
+    message: sanitizeText(error?.message || payload.message || error || "Unknown provider failure"),
+    code: providerCode,
+    method: error?.method || payload.method ? sanitizeText(error?.method || payload.method) : null,
+    parameter_keys: parameterKeys.map(sanitizeText).slice(0, 40),
+    remediation: error?.remediation || payload.remediation
+      ? sanitizeText(error?.remediation || payload.remediation)
+      : null
   };
 }
 
@@ -95,6 +99,7 @@ const route = (name) => {
 export function createMcpServer({claude, grok, buildInfo}) {
   if (!claude || !grok || !buildInfo) throw new Error("claude, grok, and buildInfo are required");
   const providers = {claude, grok};
+  let closePromise = null;
   const handleTool = async (name, args = {}) => {
     const target = route(name);
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
@@ -103,11 +108,38 @@ export function createMcpServer({claude, grok, buildInfo}) {
       return {build: buildInfo, providers: {claude: claudeHealth, grok: grokHealth}};
     }
     const provider = providers[target.provider];
-    const request = target.operation ? {...args, operation: target.operation} : args;
+    let request = args;
+    if (target.operation) {
+      const packet = buildWorkerPacket(args.packet);
+      const expectedProvider = target.provider === "claude" ? "claude-code" : "grok-build";
+      if (packet.environment.provider !== expectedProvider) {
+        throw Object.assign(new Error(`Task packet provider must be ${expectedProvider}.`), {kind: "configuration", parameterKeys: ["packet", "environment", "provider"]});
+      }
+      if (packet.environment.operation !== target.operation) {
+        throw Object.assign(new Error(`Task packet operation must be ${target.operation}.`), {kind: "configuration", parameterKeys: ["packet", "environment", "operation"]});
+      }
+      request = {
+        packet,
+        operation: target.operation,
+        ...(target.operation === "worker" ? {confirmWriteScope: args.confirm_write_scope} : {}),
+        ...(args.timezone ? {timezone: args.timezone} : {}),
+        ...(args.max_results ? {max_results: args.max_results} : {})
+      };
+    }
     return provider[target.method](request);
   };
 
   return {
+    async close() {
+      if (closePromise === null) {
+        closePromise = Promise.allSettled([claude.close(), grok.close()]).then((results) => {
+          const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason);
+          if (failures.length > 0) throw new AggregateError(failures, "One or more provider runtimes failed to close.");
+          return {closed: true};
+        });
+      }
+      return closePromise;
+    },
     async handle(request) {
       const id = Object.hasOwn(request || {}, "id") ? request.id : null;
       try {
@@ -138,16 +170,6 @@ export function createMcpServer({claude, grok, buildInfo}) {
   };
 }
 
-async function loadBuildInfo(rootUrl) {
-  const packageJson = JSON.parse(await readFile(new URL("../../package.json", rootUrl), "utf8"));
-  const source = await readFile(new URL("./server.mjs", rootUrl));
-  return {
-    version: packageJson.version,
-    commit: process.env.AGENT_TEAM_BUILD_COMMIT || "development",
-    digest: createHash("sha256").update(source).digest("hex")
-  };
-}
-
 export async function startDefaultServer() {
   const [{createClaudeProvider}, {createGrokProvider}] = await Promise.all([
     import("../providers/claude/index.mjs"),
@@ -160,6 +182,27 @@ export async function startDefaultServer() {
     buildInfo
   });
   const lines = createInterface({input: process.stdin});
+  let shutdownPromise = null;
+  const shutdown = () => {
+    if (shutdownPromise === null) {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      shutdownPromise = server.close().catch((error) => {
+        process.stderr.write(`${sanitizeText(error?.message || error)}\n`);
+        process.exitCode = 1;
+      });
+    }
+    return shutdownPromise;
+  };
+  const onSignal = () => {
+    lines.close();
+    void shutdown();
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  const closed = new Promise((resolve, reject) => {
+    lines.once("close", () => { shutdown().then(resolve, reject); });
+  });
   lines.on("line", async (line) => {
     let request;
     try {
@@ -172,11 +215,14 @@ export async function startDefaultServer() {
     const response = await server.handle(request);
     process.stdout.write(`${JSON.stringify(response)}\n`);
   });
+  return closed;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  startDefaultServer().catch((error) => {
+  try {
+    await startDefaultServer();
+  } catch (error) {
     process.stderr.write(`${sanitizeText(error?.message || error)}\n`);
     process.exitCode = 1;
-  });
+  }
 }

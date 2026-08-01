@@ -33,3 +33,14 @@ test("package scripts resolve to portable repository-owned entry points", async 
   await access(new URL("../../scripts/agent-team.mjs", import.meta.url));
   await access(new URL("../../scripts/validate-plugin.mjs", import.meta.url));
 });
+
+test("repository is directly installable as a Git marketplace", async () => {
+  const marketplace = await readJson(new URL("../../.agents/plugins/marketplace.json", import.meta.url));
+  assert.equal(marketplace.name, "codex-agent-team");
+  assert.deepEqual(marketplace.plugins, [{
+    name: "codex-agent-team",
+    source: {source: "local", path: "./"},
+    policy: {installation: "AVAILABLE", authentication: "ON_USE"},
+    category: "Developer Tools"
+  }]);
+});

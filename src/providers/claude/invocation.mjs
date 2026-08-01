@@ -6,11 +6,13 @@
 // strict MCP configuration.
 
 import {
+  baseToolName,
   DISALLOWED_TOOLS,
   EMPTY_MCP_CONFIG,
   ENVIRONMENT_ALLOWLIST,
   isWriteOperation,
   READ_TOOLS,
+  SUBAGENT_TOOL_ALIASES,
   WRITE_TOOLS
 } from "./constants.mjs";
 
@@ -20,8 +22,12 @@ import {
  * Read-only operations never receive a write tool, even when the task packet
  * grants file edits. Worker write tools are scoped to the declared owned paths.
  */
-export function buildAllowedTools({ operation, ownedPaths }) {
-  const allowed = [...READ_TOOLS];
+export function buildAllowedTools({ operation, ownedPaths, cwd }) {
+  const agentName = isWriteOperation(operation) ? "bounded-worker" : "bounded-reader";
+  const allowed = [
+    ...READ_TOOLS.map((tool) => `${tool}(${cwd}/**)`),
+    ...SUBAGENT_TOOL_ALIASES.map((tool) => `${tool}(${agentName})`)
+  ];
   if (!isWriteOperation(operation)) {
     return allowed;
   }
@@ -50,12 +56,14 @@ export function buildChildEnvironment(baseEnvironment) {
  * Argument vector for the official Claude Code CLI.
  *
  * The order is significant only for readability; every flag is passed with an
- * explicit value so nothing is inferred. `--safe-mode` must be verified
- * against the installed CLI version by the native authenticated canary before
- * release: an unknown flag would make the official binary fail immediately
- * rather than degrade silently, which is the intended failure mode.
+ * explicit value so nothing is inferred. Host setting sources, slash commands,
+ * persistence, browser integration, and
+ * MCP inheritance are disabled explicitly. `--safe-mode` is deliberately not
+ * used because current Claude Code releases also disable the packet-bound
+ * custom agents supplied through `--agents`.
  */
-export function buildCliArguments({ model, allowedTools }) {
+export function buildCliArguments({ model, allowedTools, agents }) {
+  const availableTools = [...new Set(allowedTools.map(baseToolName))];
   return [
     "--print",
     "--verbose",
@@ -66,16 +74,54 @@ export function buildCliArguments({ model, allowedTools }) {
     "--model",
     model,
     "--permission-mode",
-    "default",
-    "--safe-mode",
+    "dontAsk",
+    "--setting-sources",
+    "",
+    "--settings",
+    "{}",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--no-chrome",
     "--strict-mcp-config",
     "--mcp-config",
     EMPTY_MCP_CONFIG,
+    "--tools",
+    availableTools.join(","),
+    "--agents",
+    JSON.stringify(agents),
     "--allowedTools",
     allowedTools.join(","),
     "--disallowedTools",
     DISALLOWED_TOOLS.join(",")
   ];
+}
+
+export function buildScopedAgents({ operation, model, allowedTools, packet, ownedPaths }) {
+  const isWrite = isWriteOperation(operation);
+  const agentName = isWrite ? "bounded-worker" : "bounded-reader";
+  const tools = [...new Set(allowedTools.map(baseToolName).filter((tool) => !SUBAGENT_TOOL_ALIASES.includes(tool)))];
+  const boundary = isWrite
+    ? `Write only within these task-packet owned paths: ${ownedPaths.join(", ")}.`
+    : "Read only. Do not modify any file.";
+  return {
+    [agentName]: {
+      description: isWrite
+        ? "A packet-bound implementation specialist operating inside the parent's linked worktree boundary."
+        : "A packet-bound read-only specialist for bounded code analysis and review.",
+      prompt: [
+        "You are a native subagent operating under the same frozen task packet as the parent session.",
+        boundary,
+        "Do not commit, merge, push, publish, deploy, change credentials, or invoke another agent.",
+        `Frozen task packet: ${JSON.stringify(packet)}`
+      ].join("\n"),
+      tools,
+      disallowedTools: [...DISALLOWED_TOOLS, ...SUBAGENT_TOOL_ALIASES],
+      model,
+      permissionMode: "dontAsk",
+      mcpServers: [],
+      maxTurns: 8
+    }
+  };
 }
 
 const bulletList = (label, values) => {

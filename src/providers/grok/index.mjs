@@ -1,16 +1,34 @@
-import {spawn, spawnSync} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {stat, realpath} from "node:fs/promises";
-import {isAbsolute, relative, resolve} from "node:path";
+import {basename, dirname, isAbsolute, relative, resolve} from "node:path";
 import {createInterface} from "node:readline";
+import {promisify} from "node:util";
+import {createNativeCanaryFixture} from "../../shared/native-canary.mjs";
 
 const PROVIDER = "grok-build";
 const PROTOCOL = "acp";
 const READONLY_OPERATIONS = new Set(["readonly", "ask", "review", "challenge", "x-search"]);
 const SECRET_PATTERN = /(authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token)(\s*["']?\s*[:=]\s*["']?)[^\s,"';}]+/gi;
 const PUBLIC_STATUSES = new Set(["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]);
+const GROK_ENV_ALLOWLIST = Object.freeze([
+  "PATH", "HOME", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+  "TMPDIR", "TMP", "TEMP", "SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE",
+  "APPDATA", "LOCALAPPDATA", "ProgramData", "WINDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+  "http_proxy", "https_proxy", "no_proxy"
+]);
+const FORBIDDEN_COMMAND = /(?:^|\s)(?:git\s+(?:commit|merge|push|tag)|npm\s+publish|gh\s+(?:pr|release)|docker\s+push)(?:\s|$)/i;
 
 const clean = (value, limit = 8000) => String(value ?? "").replace(SECRET_PATTERN, "$1$2[REDACTED]").slice(0, limit);
+const execFileAsync = promisify(execFile);
+
+function buildChildEnvironment(source = process.env) {
+  const environment = {};
+  for (const key of GROK_ENV_ALLOWLIST) {
+    if (typeof source?.[key] === "string") environment[key] = source[key];
+  }
+  return environment;
+}
 
 export class GrokProviderError extends Error {
   constructor(message, {kind = "provider", code = null, method = null, parameterKeys = [], remediation = null} = {}) {
@@ -60,7 +78,23 @@ async function absoluteDirectory(path, name) {
   return realpath(path);
 }
 
-function assertOwnedPaths(worktree, ownedPaths) {
+async function canonicalizePath(path) {
+  const tail = [];
+  let cursor = resolve(path);
+  while (true) {
+    try {
+      return resolve(await realpath(cursor), ...tail.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const parent = dirname(cursor);
+      if (parent === cursor) return resolve(path);
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+async function assertOwnedPaths(worktree, ownedPaths) {
   if (!Array.isArray(ownedPaths) || ownedPaths.length === 0) {
     throw new GrokProviderError("owned_paths must contain at least one path.", {kind: "path_boundary", parameterKeys: ["owned_paths"]});
   }
@@ -71,55 +105,163 @@ function assertOwnedPaths(worktree, ownedPaths) {
     if (boundary.startsWith("..") || isAbsolute(boundary)) {
       throw new GrokProviderError("owned_paths must stay inside the linked worktree.", {kind: "path_boundary", parameterKeys: ["owned_paths"]});
     }
+    const canonicalCandidate = await canonicalizePath(candidate);
+    if (resolve(canonicalCandidate) === resolve(worktree)) {
+      throw new GrokProviderError("owned_paths must be narrower than the linked-worktree root.", {kind: "path_boundary", parameterKeys: ["owned_paths"]});
+    }
+    const canonicalBoundary = relative(worktree, canonicalCandidate);
+    if (canonicalBoundary.startsWith("..") || isAbsolute(canonicalBoundary)) {
+      throw new GrokProviderError("owned_paths must not escape through a symbolic link.", {kind: "path_boundary", parameterKeys: ["owned_paths"]});
+    }
   }
 }
 
+function normalizeOwnedPaths(ownedPaths) {
+  return ownedPaths.map((ownedPath) => ownedPath.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/$/, ""));
+}
+
+function changedPathIsOwned(changedPath, ownedPaths) {
+  const normalized = String(changedPath).replaceAll("\\", "/").replace(/^\.\//, "");
+  return ownedPaths.some((ownedPath) => normalized === ownedPath || normalized.startsWith(`${ownedPath}/`));
+}
+
+function lexicalPathIsInside(root, candidate) {
+  const boundary = relative(resolve(root), resolve(candidate));
+  return boundary === "" || (!boundary.startsWith("..") && !isAbsolute(boundary));
+}
+
+function permissionPaths(toolCall) {
+  const rawInput = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
+  const candidates = [rawInput.path, rawInput.file_path, rawInput.notebook_path, rawInput.cwd];
+  if (Array.isArray(toolCall?.locations)) {
+    for (const location of toolCall.locations) candidates.push(location?.path);
+  }
+  return candidates.filter((value) => typeof value === "string" && value.length > 0);
+}
+
+function decidePermission(session, params) {
+  if (!session || params?.sessionId !== session.nativeSessionId) {
+    return {allow: false, reason: "session_identity_mismatch"};
+  }
+  const toolCall = params?.toolCall;
+  if (!toolCall || typeof toolCall.toolCallId !== "string" || toolCall.toolCallId.length === 0) {
+    return {allow: false, reason: "missing_tool_call_identity"};
+  }
+  const kind = typeof toolCall.kind === "string" ? toolCall.kind : "other";
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
+  const command = typeof rawInput.command === "string" ? rawInput.command : "";
+  if (FORBIDDEN_COMMAND.test(command)) return {allow: false, reason: "forbidden_integration_command"};
+
+  const writeKind = ["edit", "delete", "move"].includes(kind);
+  if (session.operation !== "worker" && writeKind) return {allow: false, reason: "readonly_write_request"};
+  for (const path of permissionPaths(toolCall)) {
+    const absolute = isAbsolute(path) ? path : resolve(session.processCwd, path);
+    if (!lexicalPathIsInside(session.processCwd, absolute)) return {allow: false, reason: "path_outside_process_cwd"};
+    if (writeKind) {
+      const relativePath = relative(session.worktree, absolute).replaceAll("\\", "/");
+      if (!changedPathIsOwned(relativePath, session.ownedPaths)) return {allow: false, reason: "path_outside_owned_paths"};
+    }
+  }
+  return {allow: true, reason: "packet_bound_allow_once"};
+}
+
+function taskBriefing(validated, packet) {
+  const boundary = validated.operation === "worker"
+    ? `Write only inside the linked worktree and these owned paths: ${validated.ownedPaths.join(", ")}.`
+    : "Read only. Do not modify files.";
+  return [
+    "You are an external worker under a frozen Codex task packet.",
+    boundary,
+    "Do not commit, merge, push, tag, publish, deploy, change credentials, or modify active host configuration.",
+    "Native subagents may be used only when they inherit the same packet, sandbox, and ownership boundary.",
+    `Frozen task packet: ${JSON.stringify(packet || {})}`,
+    "Task:",
+    validated.task
+  ].join("\n");
+}
+
 async function defaultVerifyLinkedWorktree(path) {
-  const completed = spawnSync("git", ["-C", path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], {
-    encoding: "utf8",
-    timeout: 10_000
-  });
-  if (completed.status !== 0) return false;
-  const [topLevel, gitDir, commonDir] = completed.stdout.trim().split("\n");
-  return resolve(topLevel) === resolve(path) && resolve(gitDir) !== resolve(commonDir);
+  try {
+    const {stdout} = await execFileAsync("git", ["-C", path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024
+    });
+    const [topLevel, gitDir, commonDir] = stdout.trim().split("\n");
+    return resolve(topLevel) === resolve(path) && resolve(gitDir) !== resolve(commonDir);
+  } catch {
+    return false;
+  }
 }
 
 async function defaultCollectChangedPaths(worktree) {
   if (!worktree) return [];
-  const completed = spawnSync("git", ["-C", worktree, "status", "--porcelain=v1", "--untracked-files=all"], {
-    encoding: "utf8",
-    timeout: 10_000
-  });
-  if (completed.status !== 0) return [];
-  return completed.stdout.split("\n").filter(Boolean).map((line) => line.slice(3)).slice(0, 1000);
+  try {
+    const {stdout} = await execFileAsync("git", ["-C", worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+      encoding: "buffer",
+      timeout: 10_000,
+      maxBuffer: 16 * 1024 * 1024
+    });
+    const fields = stdout.toString("utf8").split("\0");
+    const paths = [];
+    for (let index = 0; index < fields.length; index += 1) {
+      const field = fields[index];
+      if (!field) continue;
+      const status = field.slice(0, 2);
+      paths.push(field.slice(3));
+      if (/[RC]/.test(status) && fields[index + 1]) paths.push(fields[++index]);
+    }
+    return [...new Set(paths)];
+  } catch (error) {
+    throw new GrokProviderError("Git could not enumerate the worker changed-path set.", {
+      kind: "provider",
+      method: "git/status",
+      remediation: "Restore Git worktree health before accepting or integrating this worker result."
+    });
+  }
 }
 
 async function defaultProbeBinary(binary) {
-  const completed = spawnSync(binary, ["--version"], {encoding: "utf8", timeout: 10_000});
-  if (completed.status !== 0) {
-    throw new GrokProviderError(completed.stderr || `Could not execute ${binary}.`, {
+  try {
+    const {stdout, stderr} = await execFileAsync(binary, ["--version"], {encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024});
+    return {version: clean((stdout || stderr).trim(), 500)};
+  } catch {
+    throw new GrokProviderError(`Could not execute ${binary}.`, {
       kind: "configuration",
       remediation: "Install and authenticate the official Grok CLI."
     });
   }
-  return {version: clean((completed.stdout || completed.stderr).trim(), 500)};
 }
 
-class AcpTransport {
-  constructor() {
+export class AcpTransport {
+  constructor({spawnProcess = spawn, permissionPolicy = () => ({allow: false, reason: "unexpected_permission_request"}), killGraceMs = 1500} = {}) {
+    this.spawnProcess = spawnProcess;
+    this.permissionPolicy = permissionPolicy;
+    this.killGraceMs = Math.min(Math.max(Number(killGraceMs), 1), 30_000);
     this.pending = new Map();
     this.requestId = 0;
     this.updateHandler = () => {};
     this.closed = false;
+    this.processExited = false;
+    this.exitPromise = new Promise((resolveExit) => { this.resolveExit = resolveExit; });
   }
 
-  async start({binary, args, cwd}) {
-    this.child = spawn(binary, args, {cwd, stdio: ["pipe", "pipe", "pipe"]});
+  async start({binary, args, cwd, env}) {
+    this.child = this.spawnProcess(binary, args, {cwd, env, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true});
     this.stderr = "";
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk) => { this.stderr = clean(`${this.stderr}${chunk}`, 8000); });
-    this.child.on("error", (error) => this.#failAll(error));
+    this.child.stdin.on("error", (error) => this.#failAll(error));
+    this.child.stdout.on("error", (error) => this.#failAll(error));
+    this.child.stderr.on("error", (error) => this.#failAll(error));
+    this.child.on("error", (error) => {
+      this.#failAll(error);
+      this.processExited = true;
+      this.resolveExit();
+    });
     this.child.on("exit", (code, signal) => {
+      this.processExited = true;
+      this.resolveExit();
       if (!this.closed) this.#failAll(new Error(`Grok process exited (${signal || code}).`));
     });
     const lines = createInterface({input: this.child.stdout});
@@ -158,7 +300,25 @@ class AcpTransport {
       pending.reject(new GrokProviderError("Grok ACP transport closed.", {kind: "cancelled", method: pending.method}));
     }
     this.pending.clear();
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGTERM");
+    if (this.child && !this.processExited) {
+      try { this.child.kill("SIGTERM"); } catch { this.processExited = true; this.resolveExit(); }
+      await this.#waitForExit();
+      if (!this.processExited) {
+        try { this.child.kill("SIGKILL"); } catch { this.processExited = true; this.resolveExit(); }
+        await this.#waitForExit();
+      }
+    }
+  }
+
+  #waitForExit() {
+    if (this.processExited) return Promise.resolve();
+    return new Promise((resolveWait) => {
+      const timer = setTimeout(resolveWait, this.killGraceMs);
+      this.exitPromise.then(() => {
+        clearTimeout(timer);
+        resolveWait();
+      });
+    });
   }
 
   #write(message) {
@@ -192,11 +352,23 @@ class AcpTransport {
       return;
     }
     if (Object.hasOwn(message, "id") && message.method) {
-      const options = message.params?.options || [];
-      const allowed = options.find((option) => ["allow_once", "allow", "approved"].includes(option.kind));
-      if (message.method.includes("permission") && allowed) {
-        this.updateHandler({sessionUpdate: "waiting_permission"});
-        this.#write({jsonrpc: "2.0", id: message.id, result: {outcome: {outcome: "selected", optionId: allowed.optionId}}});
+      if (message.method === "session/request_permission") {
+        const options = Array.isArray(message.params?.options) ? message.params.options : [];
+        const decision = this.permissionPolicy(message.params || {});
+        const selected = decision?.allow === true
+          ? options.find((option) => option.kind === "allow_once")
+          : options.find((option) => ["reject_once", "reject_always"].includes(option.kind));
+        const update = {
+          sessionUpdate: decision?.allow === true && selected ? "permission_allowed" : "permission_denied",
+          toolCallId: clean(message.params?.toolCall?.toolCallId || "unknown", 200),
+          reason: clean(decision?.reason || "unexpected_permission_request", 500)
+        };
+        this.updateHandler(update);
+        if (selected) {
+          this.#write({jsonrpc: "2.0", id: message.id, result: {outcome: {outcome: "selected", optionId: selected.optionId}}});
+        } else {
+          this.#write({jsonrpc: "2.0", id: message.id, result: {outcome: {outcome: "cancelled"}}});
+        }
       } else {
         this.#write({jsonrpc: "2.0", id: message.id, error: {code: -32601, message: "Unsupported client method"}});
       }
@@ -215,6 +387,24 @@ class AcpTransport {
 
 function terminalStatus(status) {
   return ["completed", "failed", "cancelled", "closed"].includes(status);
+}
+
+function xStatusTimestampEvidence(text) {
+  const evidence = [];
+  const seen = new Set();
+  for (const match of String(text || "").matchAll(/(?:x\.com|twitter\.com)\/[^\s/]+\/status\/(\d{15,22})/g)) {
+    const statusId = match[1];
+    if (seen.has(statusId)) continue;
+    seen.add(statusId);
+    try {
+      const timestamp = Number((BigInt(statusId) >> 22n) + 1288834974657n);
+      const timestampUtc = new Date(timestamp).toISOString();
+      evidence.push({kind: "x-status-timestamp", status_id: statusId, timestamp_utc: timestampUtc});
+    } catch {
+      // Invalid public status identifiers are ignored and never become evidence.
+    }
+  }
+  return evidence;
 }
 
 function createSnapshot(session) {
@@ -241,39 +431,85 @@ function createSnapshot(session) {
     changed_paths: [...session.changedPaths],
     verification_evidence: [...session.verificationEvidence],
     remaining_risks: [...session.remainingRisks],
-    error: session.error
+    error: serializeGrokError(session.error)
+  };
+}
+
+function serializeGrokError(error) {
+  if (!error) return null;
+  const typed = typedError(error);
+  return {
+    name: typed.name,
+    kind: typed.kind,
+    message: typed.message,
+    code: typed.code,
+    method: typed.method,
+    parameterKeys: [...typed.parameterKeys],
+    remediation: typed.remediation
   };
 }
 
 export function createGrokProvider(options = {}) {
-  const binary = options.binary || process.env.GROK_BINARY || "grok";
-  const configuredModel = options.model || process.env.GROK_MODEL || "grok-4.5";
+  const binary = options.binary || "grok";
+  const configuredModel = options.model || "grok-4.5";
+  const childEnvironment = buildChildEnvironment(options.env || process.env);
   const buildInfo = options.buildInfo || {version: "0.0.0", commit: "development", digest: "0".repeat(64)};
-  const createTransport = options.createTransport || (() => new AcpTransport());
+  const createTransport = options.createTransport || ((transportOptions) => new AcpTransport(transportOptions));
   const probeBinary = options.probeBinary || defaultProbeBinary;
   const verifyLinkedWorktree = options.verifyLinkedWorktree || defaultVerifyLinkedWorktree;
   const collectChangedPaths = options.collectChangedPaths || defaultCollectChangedPaths;
   const randomId = options.randomId || randomUUID;
+  const configuredNativeCanaryCwd = options.nativeCanaryCwd || null;
+  const nativeTimeoutSeconds = Math.min(Math.max(Number(options.nativeTimeoutSeconds || 180), 30), 1800);
   const sessions = new Map();
+  const released = new Set();
   let providerVersion = options.providerVersion || "unknown";
 
   function getSession(request) {
     const id = assertText(request?.session_id, "session_id");
     const session = sessions.get(id);
+    if (!session && released.has(id)) throw new GrokProviderError(`Released Grok session: ${id}`, {kind: "stale_activation", parameterKeys: ["session_id"]});
     if (!session) throw new GrokProviderError(`Unknown Grok session: ${id}`, {kind: "configuration", parameterKeys: ["session_id"]});
     return session;
   }
 
+  async function observeChangedPaths(session) {
+    try {
+      session.changedPaths = await collectChangedPaths(session.worktree);
+    } catch (error) {
+      throw typedError(error, {
+        kind: "provider",
+        method: "git/status",
+        remediation: "Restore Git worktree health before accepting or integrating this worker result."
+      });
+    }
+    return session.changedPaths;
+  }
+
   async function validateSpawn(request) {
+    const packet = request.packet || {};
+    const packetEnvironment = packet.environment || {};
+    const packetRepository = packet.repository || {};
+    const packetOwnership = packet.ownership || {};
     const operation = assertText(request?.operation, "operation");
     if (operation !== "worker" && !READONLY_OPERATIONS.has(operation)) {
       throw new GrokProviderError(`Unsupported Grok operation: ${operation}`, {kind: "capability", parameterKeys: ["operation"]});
     }
-    const requestedProvider = request.provider || request.environment?.provider;
+    if (packetEnvironment.operation && packetEnvironment.operation !== operation) {
+      throw new GrokProviderError("Task packet operation does not match the routed Grok operation.", {kind: "configuration", parameterKeys: ["packet", "environment", "operation"]});
+    }
+    const requestedProvider = request.provider || request.environment?.provider || packetEnvironment.provider;
     if (requestedProvider && requestedProvider !== PROVIDER) {
       throw new GrokProviderError("Provider identity does not match Grok.", {kind: "configuration", parameterKeys: ["provider"]});
     }
-    const requestedModel = request.model || request.environment?.model || configuredModel;
+    const requestedModel = request.model || request.environment?.model || packetEnvironment.model;
+    if (typeof requestedModel !== "string" || requestedModel.length === 0) {
+      throw new GrokProviderError("An explicit exact Grok model is required; no model is inferred.", {
+        kind: "configuration",
+        parameterKeys: ["model"],
+        remediation: `Request the exact configured model ${configuredModel}.`
+      });
+    }
     if (requestedModel !== configuredModel) {
       throw new GrokProviderError("Requested model does not match the configured Grok model; fallback is disabled.", {
         kind: "configuration",
@@ -281,10 +517,24 @@ export function createGrokProvider(options = {}) {
         remediation: `Request the exact configured model ${configuredModel}.`
       });
     }
-    const task = assertText(request.task || request.objective, "task");
-    const requestedCwd = await absoluteDirectory(request.cwd || request.repository?.cwd, "cwd");
+    const task = assertText(request.task || request.objective || packet.objective, "task");
+    if (packet.worker_grants) {
+      if (packet.worker_grants.allow_read !== true) {
+        throw new GrokProviderError("The frozen packet must grant read access.", {kind: "permission", parameterKeys: ["packet.worker_grants.allow_read"]});
+      }
+      if (operation === "worker" && packet.worker_grants.allow_file_edits !== true) {
+        throw new GrokProviderError("The frozen packet does not grant file edits.", {kind: "permission", parameterKeys: ["packet.worker_grants.allow_file_edits"]});
+      }
+      for (const key of ["allow_local_commit", "allow_merge", "allow_push", "allow_publish", "allow_deploy"]) {
+        if (packet.worker_grants[key] !== false) {
+          throw new GrokProviderError(`The frozen packet must keep ${key} false.`, {kind: "permission", parameterKeys: [`packet.worker_grants.${key}`]});
+        }
+      }
+    }
+    const requestedCwd = await absoluteDirectory(request.cwd || request.repository?.cwd || packetRepository.cwd, "cwd");
     let processCwd = requestedCwd;
     let worktree = null;
+    let ownedPaths = [];
     if (operation === "worker") {
       if (request.confirm_write_scope !== true && request.confirmWriteScope !== true) {
         throw new GrokProviderError("confirm_write_scope must be true after explicit user authorization.", {
@@ -292,22 +542,54 @@ export function createGrokProvider(options = {}) {
           parameterKeys: ["confirm_write_scope"]
         });
       }
-      worktree = await absoluteDirectory(request.worktree || request.repository?.worktree, "worktree");
+      worktree = await absoluteDirectory(request.worktree || request.repository?.worktree || packetRepository.worktree, "worktree");
       const linked = await verifyLinkedWorktree(worktree);
       if (!linked) throw new GrokProviderError("worktree must be a linked Git worktree, not the primary checkout.", {kind: "path_boundary", parameterKeys: ["worktree"]});
-      const ownedPaths = request.owned_paths || request.ownership?.owned_paths;
-      assertOwnedPaths(worktree, ownedPaths);
+      const declaredOwnedPaths = request.owned_paths || request.ownership?.owned_paths || packetOwnership.owned_paths;
+      await assertOwnedPaths(worktree, declaredOwnedPaths);
+      ownedPaths = normalizeOwnedPaths(declaredOwnedPaths);
       processCwd = worktree;
     }
-    return {operation, model: requestedModel, task, cwd: requestedCwd, processCwd, worktree};
+    return {operation, model: requestedModel, task, cwd: requestedCwd, processCwd, worktree, ownedPaths};
   }
 
   const provider = {
-    async health() {
+    async health({native = false} = {}) {
+      let started = null;
+      let fixture = null;
       try {
         const observed = await probeBinary(binary);
         providerVersion = clean(observed?.version || providerVersion, 500);
-        return {healthy: true, provider: PROVIDER, provider_version: providerVersion, model: configuredModel, protocol: PROTOCOL, inherited_mcp_count: 0};
+        const report = {healthy: true, provider: PROVIDER, provider_version: providerVersion, model: configuredModel, protocol: PROTOCOL, inherited_mcp_count: 0};
+        if (native) {
+          fixture = configuredNativeCanaryCwd === null ? await createNativeCanaryFixture("codex-agent-team-grok-") : null;
+          const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
+          started = await provider.spawn({
+            operation: "readonly",
+            task: "Read no files. Reply with exactly CODEX_AGENT_TEAM_GROK_OK.",
+            cwd: nativeCanaryCwd,
+            model: configuredModel,
+            timeout_seconds: nativeTimeoutSeconds
+          });
+          const deadline = Date.now() + nativeTimeoutSeconds * 1000;
+          let snapshot = started;
+          while (!snapshot.terminal && Date.now() < deadline) {
+            await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+            snapshot = await provider.poll({session_id: started.session_id});
+          }
+          if (!snapshot.terminal) {
+            await provider.cancel({session_id: started.session_id});
+            throw new GrokProviderError("Native Grok canary timed out.", {kind: "timeout", method: "session/prompt"});
+          }
+          report.native_canary = snapshot;
+          if (snapshot.status !== "completed" || snapshot.response.trim() !== "CODEX_AGENT_TEAM_GROK_OK") {
+            throw new GrokProviderError("Native Grok canary did not complete successfully.", {kind: "provider", method: "session/prompt"});
+          }
+          if (fixture && !(await fixture.verifyUnchanged())) {
+            throw new GrokProviderError("Native Grok canary modified its read-only fixture.", {kind: "path_boundary", method: "health"});
+          }
+        }
+        return report;
       } catch (error) {
         return {
           healthy: false,
@@ -318,6 +600,13 @@ export function createGrokProvider(options = {}) {
           inherited_mcp_count: 0,
           error: typedError(error, {kind: "configuration"}).message
         };
+      } finally {
+        if (typeof started?.session_id === "string" && sessions.has(started.session_id)) {
+          const retained = sessions.get(started.session_id);
+          if (!terminalStatus(retained.status)) await provider.cancel({session_id: started.session_id}).catch(() => {});
+          if (sessions.has(started.session_id)) await provider.close({session_id: started.session_id}).catch(() => {});
+        }
+        await fixture?.cleanup().catch(() => {});
       }
     },
 
@@ -330,8 +619,9 @@ export function createGrokProvider(options = {}) {
         throw typedError(error, {kind: "configuration", remediation: "Install and authenticate the exact official Grok CLI build."});
       }
       const id = randomId();
-      const transport = createTransport();
-      const session = {
+      let session;
+      const transport = createTransport({permissionPolicy: (params) => decidePermission(session, params)});
+      session = {
         id,
         ...validated,
         buildInfo,
@@ -349,13 +639,28 @@ export function createGrokProvider(options = {}) {
       transport.onUpdate((update) => {
         if (update?.sessionUpdate === "agent_message_chunk") session.response = clean(`${session.response}${update.content?.text || ""}`, 200_000);
         if (update?.sessionUpdate === "waiting_permission" && !terminalStatus(session.status)) session.status = "waiting_permission";
+        if (update?.sessionUpdate === "permission_allowed" && !terminalStatus(session.status)) {
+          session.status = "waiting_permission";
+          session.verificationEvidence.push({method: "session/request_permission", outcome: "allow_once", tool_call_id: update.toolCallId, reason: update.reason});
+        }
+        if (update?.sessionUpdate === "permission_denied" && !terminalStatus(session.status)) {
+          session.status = "failed";
+          session.error = new GrokProviderError("Grok requested permission outside the packet-bound policy.", {
+            kind: "permission",
+            method: "session/request_permission",
+            remediation: "Narrow the task or update the frozen packet before starting a new session."
+          });
+          session.verificationEvidence.push({method: "session/request_permission", outcome: "denied", tool_call_id: update.toolCallId, reason: update.reason});
+          if (session.nativeSessionId) transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
+        }
       });
       try {
         const sandbox = validated.operation === "worker" ? "workspace" : "read-only";
         await transport.start({
           binary,
-          args: ["--no-auto-update", "--sandbox", sandbox, "agent", "--model", validated.model, "--always-approve", "--no-leader", "stdio"],
-          cwd: validated.processCwd
+          args: ["--no-auto-update", "--sandbox", sandbox, "agent", "--model", validated.model, "--no-leader", "stdio"],
+          cwd: validated.processCwd,
+          env: childEnvironment
         });
         const initialized = await transport.request("initialize", {protocolVersion: 1, clientCapabilities: {}} , 30_000);
         const cachedToken = initialized?.authMethods?.find((method) => method.id === "cached_token");
@@ -364,28 +669,46 @@ export function createGrokProvider(options = {}) {
           cwd: validated.processCwd,
           mcpServers: [],
           _meta: {rules: validated.operation === "worker"
-            ? "Work only in the confirmed linked worktree and owned paths. Do not commit, merge, push, publish, deploy, or spawn another agent."
-            : "Read only. Do not modify files, publish, deploy, or spawn another agent."}
+            ? "Work only in the confirmed linked worktree and owned paths. Do not commit, merge, push, publish, or deploy. Native subagents may be used only when they inherit this exact task packet, sandbox, and ownership boundary."
+            : "Read only. Do not modify files, publish, or deploy. Native subagents may be used only when they inherit this exact task packet and read-only sandbox."}
         }, 30_000);
         if (!nativeSession?.sessionId) throw new GrokProviderError("Grok ACP did not return a sessionId.", {kind: "protocol", method: "session/new"});
         session.nativeSessionId = nativeSession.sessionId;
         session.providerVersion = transport.providerVersion || providerVersion;
         session.status = "running";
-        const timeoutMs = Math.min(Math.max(Number(request.timeout_seconds || 600), 30), 1800) * 1000;
+        const timeoutMs = Math.min(Math.max(Number(request.timeout_seconds || request.packet?.budget?.timeout_seconds || 600), 30), 1800) * 1000;
         const turn = transport.request("session/prompt", {
           sessionId: session.nativeSessionId,
-          prompt: [{type: "text", text: validated.task}]
+          prompt: [{type: "text", text: taskBriefing(validated, request.packet)}]
         }, timeoutMs);
         session.turn = turn.then(async (result) => {
           if (terminalStatus(session.status)) return;
+          await observeChangedPaths(session);
+          const ownershipViolations = session.changedPaths.filter((path) => !changedPathIsOwned(path, session.ownedPaths));
+          if (session.operation === "worker" && ownershipViolations.length > 0) {
+            session.status = "failed";
+            session.error = new GrokProviderError("The worker changed paths outside its frozen ownership set.", {
+              kind: "path_boundary",
+              method: "result/intake",
+              parameterKeys: ["packet.ownership.owned_paths"],
+              remediation: "Discard or manually isolate the out-of-scope changes; do not integrate this result."
+            });
+            return;
+          }
           session.status = "completed";
-          session.changedPaths = await collectChangedPaths(session.worktree);
+          if (session.operation === "x-search") {
+            session.verificationEvidence.push(...xStatusTimestampEvidence(session.response));
+          }
           session.verificationEvidence.push({method: "session/prompt", stop_reason: clean(result?.stopReason || "completed", 200)});
         }).catch(async (error) => {
           if (session.status === "cancelled" || session.status === "closed") return;
           session.status = "failed";
           session.error = typedError(error, {kind: "protocol", method: error?.method || "session/prompt"});
-          session.changedPaths = await collectChangedPaths(session.worktree);
+          try {
+            await observeChangedPaths(session);
+          } catch (collectionError) {
+            session.error = typedError(collectionError, {kind: "provider", method: "git/status"});
+          }
         });
         session.turn.catch(() => {});
         return createSnapshot(session);
@@ -402,16 +725,20 @@ export function createGrokProvider(options = {}) {
 
     async send(request) {
       const session = getSession(request);
-      if (!session.continuable) {
-        throw new GrokProviderError("This initial-release session is not continuable.", {kind: "capability", parameterKeys: ["session_id"]});
-      }
-      return createSnapshot(session);
+      throw new GrokProviderError("This initial-release session is not continuable.", {kind: "capability", parameterKeys: ["session_id"]});
     },
 
     async cancel(request) {
       const session = getSession(request);
       if (terminalStatus(session.status)) return createSnapshot(session);
       if (session.nativeSessionId) transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
+      try {
+        await observeChangedPaths(session);
+      } catch (error) {
+        session.status = "failed";
+        session.error = typedError(error, {kind: "provider", method: "git/status"});
+        return createSnapshot(session);
+      }
       session.status = "cancelled";
       session.error = null;
       return createSnapshot(session);
@@ -419,14 +746,17 @@ export function createGrokProvider(options = {}) {
 
     async close(request = null) {
       if (!request) {
+        const failures = [];
         for (const session of sessions.values()) {
           if (!terminalStatus(session.status)) {
             transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
             session.status = "cancelled";
           }
-          await session.transport.close();
+          try { await session.transport.close(); } catch (error) { failures.push(error); }
+          released.add(session.id);
         }
         sessions.clear();
+        if (failures.length > 0) throw typedError(failures[0], {kind: "provider", method: "close"});
         return {closed: true};
       }
       const session = getSession(request);
@@ -437,6 +767,7 @@ export function createGrokProvider(options = {}) {
       session.status = "closed";
       const snapshot = createSnapshot(session);
       sessions.delete(session.id);
+      released.add(session.id);
       return snapshot;
     },
 

@@ -16,6 +16,7 @@ import {
 import { providerError, REMEDIATION } from "./errors.mjs";
 import {
   directoryExists,
+  canonicalizePath,
   inspectLinkedWorktree,
   isInside,
   resolveOwnedPath,
@@ -192,6 +193,7 @@ export async function planSpawn(request, { identity: rawIdentity }) {
       message: "The working directory does not exist."
     });
   }
+  const canonicalCwd = await canonicalizePath(cwd);
 
   const timeoutSeconds = Number.isFinite(budget?.timeout_seconds) ? Number(budget.timeout_seconds) : null;
 
@@ -200,7 +202,7 @@ export async function planSpawn(request, { identity: rawIdentity }) {
       operation,
       identity,
       model,
-      cwd,
+      cwd: canonicalCwd,
       worktree: null,
       ownedPaths: [],
       timeoutSeconds,
@@ -237,8 +239,9 @@ export async function planSpawn(request, { identity: rawIdentity }) {
       message: "The declared worktree does not exist."
     });
   }
+  const canonicalWorktree = await canonicalizePath(worktree);
 
-  const inspection = await inspectLinkedWorktree(worktree);
+  const inspection = await inspectLinkedWorktree(canonicalWorktree);
   if (!inspection.linked) {
     throw fail({
       errorClass: "path_boundary",
@@ -272,8 +275,8 @@ export async function planSpawn(request, { identity: rawIdentity }) {
         message: "Every owned path must be a non-empty string."
       });
     }
-    const absolute = resolveOwnedPath(worktree, declared);
-    if (!isInside(worktree, absolute)) {
+    const absolute = resolveOwnedPath(canonicalWorktree, declared);
+    if (!isInside(canonicalWorktree, absolute)) {
       throw fail({
         errorClass: "path_boundary",
         operation,
@@ -283,10 +286,32 @@ export async function planSpawn(request, { identity: rawIdentity }) {
         message: "An owned path escapes the confirmed linked worktree."
       });
     }
-    ownedPaths.push(toWorktreeRelativePosix(worktree, absolute));
+    const canonicalOwnedPath = await canonicalizePath(absolute);
+    if (!isInside(canonicalWorktree, canonicalOwnedPath)) {
+      throw fail({
+        errorClass: "path_boundary",
+        operation,
+        providerErrorCode: "owned_path_symlink_escape",
+        safeParameterKeys: ["packet.ownership.owned_paths"],
+        remediation: REMEDIATION.path_escape,
+        message: "An owned path escapes the confirmed linked worktree through a symbolic link."
+      });
+    }
+    const relativeOwnedPath = toWorktreeRelativePosix(canonicalWorktree, canonicalOwnedPath);
+    if (relativeOwnedPath.length === 0) {
+      throw fail({
+        errorClass: "path_boundary",
+        operation,
+        providerErrorCode: "worktree_root_ownership_forbidden",
+        safeParameterKeys: ["packet.ownership.owned_paths"],
+        remediation: REMEDIATION.owned_paths,
+        message: "Owned paths must be narrower than the linked-worktree root."
+      });
+    }
+    ownedPaths.push(relativeOwnedPath);
   }
 
-  if (!isInside(worktree, cwd)) {
+  if (!isInside(canonicalWorktree, canonicalCwd)) {
     throw fail({
       errorClass: "path_boundary",
       operation,
@@ -301,8 +326,8 @@ export async function planSpawn(request, { identity: rawIdentity }) {
     operation,
     identity,
     model,
-    cwd,
-    worktree,
+    cwd: canonicalCwd,
+    worktree: canonicalWorktree,
     ownedPaths,
     timeoutSeconds,
     packet

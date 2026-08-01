@@ -3,6 +3,8 @@
 // non-empty owned paths, and confirmWriteScope: true.
 
 import assert from "node:assert/strict";
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 
 import { FakeClaudeCli } from "./helpers/fake-claude-cli.mjs";
@@ -136,6 +138,34 @@ test("a worker operation requires non-empty owned paths inside the worktree", as
     await rejectsWith(provider.spawn(workerRequest(escaping)), "path_boundary", `escaping owned path ${ownedPath}`);
   }
 
+  assert.deepEqual(cli.launches, []);
+});
+
+test("a worker cannot own the entire linked worktree", async (t) => {
+  const { workspace, cli, provider } = await setup(t);
+  for (const ownedPath of [".", workspace.linked]) {
+    const packet = buildTaskPacket({
+      cwd: workspace.linked,
+      worktree: workspace.linked,
+      operation: "worker",
+      ownedPaths: [ownedPath]
+    });
+    await rejectsWith(provider.spawn(workerRequest(packet)), "path_boundary", `worktree-root ownership ${ownedPath}`);
+  }
+  assert.deepEqual(cli.launches, []);
+});
+
+test("owned paths cannot escape the linked worktree through a symbolic link", async (t) => {
+  const { workspace, cli, provider } = await setup(t);
+  await symlink(workspace.outside, join(workspace.linked, "escape"), "dir");
+  const packet = buildTaskPacket({
+    cwd: workspace.linked,
+    worktree: workspace.linked,
+    operation: "worker",
+    ownedPaths: ["escape/file.mjs"]
+  });
+
+  await rejectsWith(provider.spawn(workerRequest(packet)), "path_boundary", "symlink owned path escape");
   assert.deepEqual(cli.launches, []);
 });
 

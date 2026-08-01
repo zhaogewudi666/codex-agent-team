@@ -1,0 +1,122 @@
+# Codex Agent Team
+
+[English](./README.en.md) · [安全策略](./SECURITY.md) · [第三方声明](./THIRD_PARTY_NOTICES.md)
+
+一个由 Codex 统一调度 Claude Code 与 Grok Build 的开源插件。它把任务拆分、写入边界、Provider 身份、生命周期和验收证据固化成可测试的契约；不会再引入第二套调度器、数据库、队列或管理界面。
+
+## 核心原则
+
+- **Codex 始终负责统筹、合并与最终验收**，外部 Agent 不能自行扩大权限。
+- **并行写入必须隔离**：每个写任务使用独立 Git linked worktree，写入路径不得重叠。
+- **只走官方 Provider**：Claude Code 使用官方 CLI，Grok 使用官方 ACP stdio；没有 OpenCode、OpenCodex、回环代理或模型降级。
+- **默认拒绝隐式能力**：Provider、模型、模式、cwd、worktree 或构建身份不一致时直接失败。
+- **不继承 MCP 污染**：Claude 使用空设置源、禁用斜杠命令、严格空 MCP 配置和包内受限 Agent；Grok 的 `session/new` 明确传入 `mcpServers: []`。
+
+## 能做什么
+
+- 为复杂开发任务冻结接口、所有权与验收命令。
+- 并行派发只读分析或隔离实现任务给 Claude Code 和 Grok。
+- 获取结构化状态、取消任务、检查改动和验证证据。
+- 让 Grok 执行只读咨询、Review、挑战与可选 X 搜索。
+- 用 `doctor` 阻断旧构建、错误 Provider、继承 MCP 或缺失 CLI。
+
+这个项目不会自动提交、合并、推送、发布或修改你的 Codex 配置。
+
+## 前置条件
+
+- Codex 桌面端或支持插件的 Codex 环境
+- Node.js 20 或更高版本
+- Git
+- 已安装并登录的官方 Claude Code CLI
+- 已安装并登录的官方 Grok Build CLI
+
+凭据只由对应官方 CLI 管理。请勿把 token、cookie、私钥或完整环境变量写入仓库、命令参数或 Issue。
+
+## 安装
+
+使用固定版本安装公开 Git Marketplace：
+
+```bash
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.0
+codex plugin add codex-agent-team@codex-agent-team
+```
+
+随后新建一个 Codex 任务，使 Skill 与 MCP 进程从已安装版本重新加载。安装命令只注册这个 Marketplace 和插件；不会停用或替换已有的 Agent 插件。
+
+开发或审查源码时：
+
+```bash
+git clone https://github.com/zhaogewudi666/codex-agent-team.git
+cd codex-agent-team
+npm test
+node scripts/validate-plugin.mjs .
+node scripts/agent-team.mjs doctor --json
+```
+
+最后一条命令验证的是当前源码副本、Provider CLI 可用性和空 MCP 边界，不会冒充“已激活进程”证明。安装后应在新任务中调用 `agent_team_health`；只有它返回的 `version`、`commit` 和 `digest` 与发布包 `build-info.json` 完全一致，才能证明活动 MCP 进程加载了目标构建。
+
+发布前的本机认证只读 canary：
+
+```bash
+CODEX_AGENT_TEAM_CLAUDE_MODEL='<exact-claude-model>' npm run doctor -- --native --json
+```
+
+PowerShell：
+
+```powershell
+$env:CODEX_AGENT_TEAM_CLAUDE_MODEL = '<exact-claude-model>'
+npm run doctor -- --native --json
+Remove-Item Env:CODEX_AGENT_TEAM_CLAUDE_MODEL
+```
+
+Canary 只读取官方 CLI 已有登录状态，在临时只读 fixture 中运行，不会把凭据写入仓库，也不会修改活动 Codex 配置。
+
+## 使用方式
+
+安装后可以直接表达目标，例如：
+
+- “先冻结接口，把互不重叠的实现并行交给 Claude 和 Grok，最后由 Codex 验收。”
+- “让 Claude Review Grok 的实现，再让 Grok 挑战 Claude 的边界处理。”
+- “运行 Agent Team Doctor，确认当前进程加载的是准确构建。”
+
+公开 MCP 工具保持刻意精简：
+
+- Claude：`claude_spawn_readonly`、`claude_spawn_worker`、`claude_poll`、`claude_send`、`claude_cancel`、`claude_close`
+- Grok：`grok_spawn_readonly`、`grok_spawn_worker`、`grok_ask`、`grok_review`、`grok_challenge`、`grok_search_x`、`grok_poll`、`grok_send`、`grok_cancel`、`grok_close`
+- Runtime：`agent_team_health`
+
+初始版本明确区分 `terminal` 与 `continuable`。已完成会话不会再显示为“可继续”后又拒绝输入。
+
+## 工作流
+
+```mermaid
+flowchart LR
+    U[用户目标与授权] --> C[Codex 组长]
+    C --> P[计划与任务契约]
+    P --> L[路径租约与 linked worktree]
+    L --> A[Claude Code]
+    L --> G[Grok Build ACP]
+    A --> I[Codex 独立验收]
+    G --> I
+    I --> R[合并与发布]
+```
+
+适合并行的任务必须同时满足：接口已冻结、写入集合互不重叠、验收命令明确、失败不会阻塞其他任务。否则 Codex 应按顺序执行。
+
+## 开发
+
+```bash
+npm test
+npm run validate:plugin
+npm run doctor -- --json
+```
+
+项目只使用 Node.js 标准库，没有运行时 npm 依赖。CI 在 Linux、macOS 和 Windows 上执行 Provider 无关的单元与集成测试；真实 Provider 冒烟测试只在本地已认证环境运行。GitHub Release 打包固定在最小权限的 Ubuntu 构建任务中，用户无需在本机生成发布 ZIP。
+
+## 发布与迁移边界
+
+发布此仓库不等于替换本机现有插件。迁移活动配置前，应先绑定备份与摘要，在新 Codex 进程中完成两个 Provider 的只读 canary，然后才能单独批准停用旧注册。详见 [安全策略](./SECURITY.md)。
+
+## License
+
+[MIT](./LICENSE)。第三方来源与本地改动记录见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

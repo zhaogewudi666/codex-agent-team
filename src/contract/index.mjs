@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, normalize, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, normalize, relative, resolve } from "node:path";
 
 const PRIVILEGED_GRANTS = [
   "allow_local_commit",
@@ -209,9 +210,26 @@ export function releaseLease(leases, {taskId, sessionStatus, snapshots}) {
 export function assertPathWithin(root, target, label = "path") {
   const rootPath = resolve(requireString(root, "root"));
   const targetPath = resolve(requireString(target, label));
-  const child = relative(rootPath, targetPath);
+  const canonicalize = (path) => {
+    const tail = [];
+    let cursor = path;
+    while (true) {
+      try {
+        return resolve(realpathSync(cursor), ...tail.reverse());
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw new ContractError(`${label} cannot be resolved`, {path});
+        const parent = dirname(cursor);
+        if (parent === cursor) return resolve(path);
+        tail.push(basename(cursor));
+        cursor = parent;
+      }
+    }
+  };
+  const canonicalRoot = canonicalize(rootPath);
+  const canonicalTarget = canonicalize(targetPath);
+  const child = relative(canonicalRoot, canonicalTarget);
   if (child === "" || (!child.startsWith("..") && !isAbsolute(child))) return targetPath;
-  throw new ContractError(`${label} escapes root`, {root: rootPath});
+  throw new ContractError(`${label} escapes root`, {root: canonicalRoot});
 }
 
 export function validateWorkerResult(packet, result) {

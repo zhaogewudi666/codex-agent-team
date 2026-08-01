@@ -34,7 +34,7 @@ export const ERROR_CLASSES = [
   "provider"
 ];
 
-export const WRITE_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+export const WRITE_TOOLS = ["Write", "Edit", "NotebookEdit"];
 
 export const TEST_IDENTITY = Object.freeze({
   plugin_version: "0.1.0",
@@ -170,10 +170,10 @@ export async function assertSnapshot(snapshot, expected = {}) {
  * spawn() must resolve as soon as the CLI is launched, without waiting for the
  * first protocol event.
  */
-export async function startSession(t, { operation = "readonly", packetOverrides = {}, emitInit = true } = {}) {
+export async function startSession(t, { operation = "readonly", packetOverrides = {}, providerOptions = {}, emitInit = true } = {}) {
   const workspace = await createRepositoryFixture(t);
   const cli = new FakeClaudeCli();
-  const provider = await createProviderUnderTest({ cli });
+  const provider = await createProviderUnderTest({ cli, ...providerOptions });
   const isWrite = WRITE_OPERATIONS.includes(operation);
   const packet = buildTaskPacket({
     cwd: isWrite ? workspace.linked : workspace.main,
@@ -190,7 +190,8 @@ export async function startSession(t, { operation = "readonly", packetOverrides 
     await child.emitEvent(
       streamEvents.init({
         model: packet.environment.model ?? CLAUDE_MODEL,
-        cwd: isWrite ? workspace.linked : workspace.main
+        cwd: isWrite ? workspace.linked : workspace.main,
+        agents: [isWrite ? "bounded-worker" : "bounded-reader"]
       })
     );
     await flush();

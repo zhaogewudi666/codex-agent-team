@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+import test from "node:test";
+
+import {verifyReleaseTag} from "../../scripts/verify-release-tag.mjs";
+
+const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), "utf8");
+
+test("public documentation is bilingual and MIT licensed", async () => {
+  const [chinese, english, license, security] = await Promise.all([
+    read("README.md"),
+    read("README.en.md"),
+    read("LICENSE"),
+    read("SECURITY.md")
+  ]);
+  assert.match(chinese, /README\.en\.md/);
+  assert.match(english, /README\.md/);
+  assert.match(license, /MIT License/);
+  assert.match(security, /Codex is the sole orchestrator/);
+});
+
+test("third-party attribution binds the reviewed Grok baseline", async () => {
+  const notices = await read("THIRD_PARTY_NOTICES.md");
+  assert.match(notices, /Walvez\/grok-subagent/);
+  assert.match(notices, /v0\.3\.1/);
+  assert.match(notices, /a4ce05a7e0da3e94f1f64f68b055a871a68e3174/);
+  assert.match(notices, /MIT/);
+  assert.match(notices, /Copyright \(c\) 2026 Walvez/);
+  assert.match(notices, /Permission is hereby granted/);
+});
+
+test("release tag is bound to package and plugin manifest versions", async () => {
+  assert.deepEqual(await verifyReleaseTag("v0.1.0"), {tag: "v0.1.0", version: "0.1.0"});
+  await assert.rejects(verifyReleaseTag("v0.2.0"), /must be v0\.1\.0/);
+});
+
+test("release workflow never overwrites existing assets", async () => {
+  const workflow = await read(".github/workflows/release.yml");
+  assert.match(workflow, /verify:release-tag/);
+  assert.match(workflow, /cmp dist\/SHA256SUMS/);
+  assert.doesNotMatch(workflow, /--clobber/);
+});
+
+test("release build and publication use separate least-privilege jobs", async () => {
+  const workflow = await read(".github/workflows/release.yml");
+  assert.match(workflow, /build:\s*[\s\S]*?permissions:\s*\n\s+contents: read/);
+  assert.match(workflow, /publish:\s*[\s\S]*?needs: build[\s\S]*?permissions:\s*\n\s+contents: write/);
+  assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /merge-base --is-ancestor "\$GITHUB_SHA" "origin\/main"/);
+});
+
+test("GitHub Actions are pinned to reviewed commits", async () => {
+  const [ci, release] = await Promise.all([
+    read(".github/workflows/ci.yml"),
+    read(".github/workflows/release.yml")
+  ]);
+  for (const workflow of [ci, release]) {
+    assert.doesNotMatch(workflow, /uses:\s+actions\/[\w-]+@v\d+/);
+    for (const reference of workflow.matchAll(/uses:\s+actions\/[\w-]+@([^\s#]+)/g)) {
+      assert.match(reference[1], /^[a-f0-9]{40}$/);
+    }
+  }
+});
+
+test("CI covers Linux, macOS, and Windows without provider credentials", async () => {
+  const ci = await read(".github/workflows/ci.yml");
+  for (const runner of ["ubuntu-latest", "macos-latest", "windows-latest"]) assert.match(ci, new RegExp(runner));
+  assert.doesNotMatch(ci, /ANTHROPIC_API_KEY|XAI_API_KEY|GROK_API_KEY/);
+});

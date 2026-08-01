@@ -23,13 +23,13 @@ async function readJson(path) {
 export function createDoctor({
   root,
   expectedBuild,
-  activeBuild,
+  activeBuild = null,
   runCommand = defaultRunCommand,
   providers = {}
 }) {
   const projectRoot = resolve(root);
-  if (!expectedBuild || typeof activeBuild !== "function") {
-    throw new Error("expectedBuild and activeBuild are required");
+  if (!expectedBuild) {
+    throw new Error("expectedBuild is required");
   }
 
   return {
@@ -60,18 +60,27 @@ export function createDoctor({
         checks.push(result("portable-paths", false, error.message, "Restore .mcp.json."));
       }
 
-      try {
-        const active = await activeBuild();
+      if (typeof activeBuild === "function") {
+        try {
+          const active = await activeBuild();
+          checks.push(result(
+            "active-build",
+            sameBuild(active, expectedBuild),
+            sameBuild(active, expectedBuild)
+              ? `Active build ${active.version}/${active.commit}/${active.digest}`
+              : `Expected ${JSON.stringify(expectedBuild)}, active ${JSON.stringify(active)}`,
+            "Reinstall the plugin and start a fresh Codex process."
+          ));
+        } catch (error) {
+          checks.push(result("active-build", false, error.message, "Start a fresh Codex process after installation."));
+        }
+      } else {
         checks.push(result(
-          "active-build",
-          sameBuild(active, expectedBuild),
-          sameBuild(active, expectedBuild)
-            ? `Active build ${active.version}/${active.commit}/${active.digest}`
-            : `Expected ${JSON.stringify(expectedBuild)}, active ${JSON.stringify(active)}`,
-          "Reinstall the plugin and start a fresh Codex process."
+          "source-build",
+          true,
+          `Source build ${expectedBuild.version}/${expectedBuild.commit}/${expectedBuild.digest}; active-process identity was not inferred.`,
+          "Call agent_team_health from the active MCP process to prove activation identity."
         ));
-      } catch (error) {
-        checks.push(result("active-build", false, error.message, "Start a fresh Codex process after installation."));
       }
 
       for (const [id, command, args] of [
@@ -104,6 +113,7 @@ export function createDoctor({
       return {
         healthy: checks.every((check) => check.ok),
         native,
+        activation_verified: checks.some((check) => check.id === "active-build" && check.ok),
         expected_build: expectedBuild,
         checks
       };
