@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
 import {EventEmitter} from "node:events";
+import {mkdtemp, rm, symlink} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {PassThrough} from "node:stream";
+import {fileURLToPath} from "node:url";
 import test from "node:test";
 
 import {createMcpServer, serveStdio} from "../../src/mcp/server.mjs";
@@ -144,6 +149,22 @@ test("stdio drains in-flight requests before EOF closes providers", async () => 
     {provider: "claude-code", request: null},
     {provider: "grok-build", request: null}
   ]);
+});
+
+test("MCP entrypoint runs when invoked through a filesystem symlink", {skip: process.platform === "win32"}, async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-entrypoint-"));
+  t.after(() => rm(fixture, {recursive: true, force: true}));
+  const entrypoint = join(fixture, "server.mjs");
+  await symlink(fileURLToPath(new URL("../../src/mcp/server.mjs", import.meta.url)), entrypoint);
+
+  const completed = spawnSync(process.execPath, [entrypoint], {
+    input: `${JSON.stringify({jsonrpc: "2.0", id: 1, method: "initialize", params: {}})}\n`,
+    encoding: "utf8",
+    timeout: 5_000
+  });
+
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(JSON.parse(completed.stdout).id, 1);
 });
 
 test("MCP returns sanitized typed errors", async () => {

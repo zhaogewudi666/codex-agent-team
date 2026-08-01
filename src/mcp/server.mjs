@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
+import {realpathSync} from "node:fs";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
+import {fileURLToPath} from "node:url";
 import {loadBuildInfo} from "../shared/build-info.mjs";
 import {buildWorkerPacket} from "../contract/index.mjs";
 
@@ -230,7 +231,15 @@ export async function startDefaultServer() {
   return serveStdio({server});
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+const isMainModule = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule) {
   try {
     await startDefaultServer();
   } catch (error) {
