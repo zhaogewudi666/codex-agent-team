@@ -19,8 +19,8 @@ async function doctor(args) {
   ]);
   const expectedBuild = await loadBuildInfo(new URL("../src/mcp/server.mjs", import.meta.url));
   const providers = {
-    claude: createClaudeProvider(),
-    grok: createGrokProvider()
+    claude: createClaudeProvider({buildInfo: expectedBuild}),
+    grok: createGrokProvider({buildInfo: expectedBuild})
   };
   const instance = createDoctor({root, expectedBuild, providers});
   const report = await instance.run({native: args.includes("--native")});

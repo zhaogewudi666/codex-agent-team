@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
+import {mkdtemp, mkdir, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,12 @@ test("agent-team CLI exposes doctor without adding dispatch commands", () => {
   assert.equal(completed.status, 0, completed.stderr);
   assert.match(completed.stdout, /doctor/);
   assert.doesNotMatch(completed.stdout, /\brun\b|\bdispatch\b|\bwatch\b/);
+});
+
+test("agent-team CLI passes its loaded build identity into both providers", async () => {
+  const source = await readFile(join(root, "scripts", "agent-team.mjs"), "utf8");
+  assert.match(source, /createClaudeProvider\(\{buildInfo: expectedBuild\}\)/);
+  assert.match(source, /createGrokProvider\(\{buildInfo: expectedBuild\}\)/);
 });
 
 test("publishable content scan rejects host paths and credential-shaped values", async (t) => {
