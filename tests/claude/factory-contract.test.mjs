@@ -1,0 +1,100 @@
+// Frozen contract: docs/contracts/provider-adapter.md - Exports section.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { FakeClaudeCli } from "./helpers/fake-claude-cli.mjs";
+import {
+  createProviderUnderTest,
+  forbiddenLauncher,
+  loadCreateClaudeProvider,
+  PROVIDER_METHODS,
+  rejectsWith
+} from "./helpers/provider.mjs";
+import { assertTaskPacket } from "./helpers/schema-validator.mjs";
+import { buildTaskPacket } from "./helpers/task-packet.mjs";
+
+test("createClaudeProvider accepts a defaulted options object", async () => {
+  const createClaudeProvider = await loadCreateClaudeProvider();
+  assert.equal(createClaudeProvider.length, 0, "options must default to {} so the factory is callable with no arguments");
+  const provider = createClaudeProvider();
+  assert.ok(provider && typeof provider === "object", "the factory must return an adapter object");
+});
+
+const publicSurface = (value) => {
+  const names = new Set();
+  let current = value;
+  while (current && current !== Object.prototype) {
+    for (const name of Object.getOwnPropertyNames(current)) {
+      if (name !== "constructor") {
+        names.add(name);
+      }
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return [...names].sort();
+};
+
+test("the adapter exposes exactly the seven contract methods", async () => {
+  const createClaudeProvider = await loadCreateClaudeProvider();
+  const provider = createClaudeProvider();
+  const methods = publicSurface(provider);
+  assert.deepEqual(methods, PROVIDER_METHODS, "the adapter surface must be exactly the frozen method set");
+  for (const name of PROVIDER_METHODS) {
+    assert.equal(typeof provider[name], "function", `${name} must be a function`);
+  }
+});
+
+test("every contract method is asynchronous", async () => {
+  const provider = await createProviderUnderTest({ cli: { launchProcess: forbiddenLauncher() } });
+
+  const listed = provider.list();
+  assert.ok(listed instanceof Promise, "list() must be asynchronous");
+  assert.deepEqual(await listed, [], "list() starts empty");
+
+  for (const method of ["poll", "send", "cancel", "close"]) {
+    const result = provider[method]({ sessionId: "unknown-session" });
+    assert.ok(result instanceof Promise, `${method}() must be asynchronous`);
+    await result.catch(() => {});
+  }
+
+  const health = provider.health();
+  assert.ok(health instanceof Promise, "health() must be asynchronous");
+  await health.catch(() => {});
+});
+
+test("spawn rejects an invalid request before launching any process", async () => {
+  const cli = new FakeClaudeCli();
+  const provider = await createProviderUnderTest({ cli });
+
+  await rejectsWith(provider.spawn(), "configuration", "spawn() without a request");
+  await rejectsWith(provider.spawn({}), "configuration", "spawn() without a packet");
+  await rejectsWith(
+    provider.spawn({ packet: buildTaskPacket({ cwd: "/tmp" }) }),
+    "configuration",
+    "spawn() without an explicit operation"
+  );
+
+  assert.deepEqual(cli.launches, [], "request validation must happen before the CLI is launched");
+});
+
+test("unknown provider-local session identifiers are rejected", async () => {
+  const provider = await createProviderUnderTest({ cli: { launchProcess: forbiddenLauncher() } });
+  for (const method of ["poll", "send", "cancel", "close"]) {
+    const error = await rejectsWith(
+      provider[method]({ sessionId: "not-a-session" }),
+      undefined,
+      `${method}() with an unknown session`
+    );
+    assert.notEqual(error.class, "provider", `${method}() must not report an unknown session as a provider failure`);
+  }
+});
+
+test("the task packet fixtures stay valid against the frozen packet schema", async (t) => {
+  await assertTaskPacket(buildTaskPacket({ cwd: "/tmp/readonly" }), "read-only packet");
+  await assertTaskPacket(
+    buildTaskPacket({ cwd: "/tmp/worktree", worktree: "/tmp/worktree", operation: "worker" }),
+    "worker packet"
+  );
+  t.diagnostic("fixtures guard the tests themselves against schema drift");
+});
