@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createDoctor } from "../../src/doctor/index.mjs";
+
+test("fast doctor rejects stale activation and machine-specific runtime paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-doctor-"));
+  await mkdir(join(root, ".codex-plugin"), {recursive: true});
+  await writeFile(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({name: "codex-agent-team", version: "0.1.0"}));
+  await writeFile(join(root, ".mcp.json"), JSON.stringify({mcpServers: {team: {command: "/Users/example/node"}}}));
+  const doctor = createDoctor({
+    root,
+    expectedBuild: {version: "0.1.0", commit: "expected", digest: "a".repeat(64)},
+    activeBuild: async () => ({version: "0.1.0", commit: "old", digest: "b".repeat(64)}),
+    runCommand: async () => ({exitCode: 0, stdout: "ok", stderr: ""})
+  });
+  const report = await doctor.run({native: false});
+  assert.equal(report.healthy, false);
+  assert.ok(report.checks.some((check) => check.id === "portable-paths" && !check.ok));
+  assert.ok(report.checks.some((check) => check.id === "active-build" && !check.ok));
+});
+
+test("doctor requires exact provider health and no inherited MCP", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-doctor-"));
+  await mkdir(join(root, ".codex-plugin"), {recursive: true});
+  await writeFile(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({name: "codex-agent-team", version: "0.1.0"}));
+  await writeFile(join(root, ".mcp.json"), JSON.stringify({mcpServers: {team: {command: "node", args: ["./src/mcp/server.mjs"], cwd: "."}}}));
+  const build = {version: "0.1.0", commit: "same", digest: "a".repeat(64)};
+  const doctor = createDoctor({
+    root,
+    expectedBuild: build,
+    activeBuild: async () => build,
+    runCommand: async (command) => ({exitCode: 0, stdout: `${command} 1.0.0`, stderr: ""}),
+    providers: {
+      claude: {health: async () => ({healthy: true, inherited_mcp_count: 0})},
+      grok: {health: async () => ({healthy: true, inherited_mcp_count: 0})}
+    }
+  });
+  const report = await doctor.run({native: false});
+  assert.equal(report.healthy, true);
+  assert.ok(report.checks.every((check) => check.ok));
+});
