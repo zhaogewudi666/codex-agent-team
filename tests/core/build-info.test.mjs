@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {mkdir, mkdtemp, rm, writeFile} from "node:fs/promises";
+import {mkdir, mkdtemp, rm, stat, utimes, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
@@ -55,6 +55,27 @@ test("dirty tracked bytes cannot claim the checkout HEAD identity", async (t) =>
     else process.env.AGENT_TEAM_BUILD_COMMIT = previousCommit;
   });
   await writeFile(join(checkout, "src", "worker.mjs"), "export const worker = false;\n");
+
+  const identity = await loadBuildInfo(serverUrl);
+
+  assert.notEqual(identity.commit, head);
+  assert.equal(identity.tree, undefined);
+});
+
+test("tracked bytes hidden by the Git stat cache cannot claim the checkout HEAD identity", async (t) => {
+  const {checkout, serverUrl} = await createCheckout(t);
+  const head = git(checkout, ["rev-parse", "HEAD"]);
+  const workerPath = join(checkout, "src", "worker.mjs");
+  const originalStat = await stat(workerPath, {bigint: true});
+  const indexMtime = git(checkout, ["ls-files", "--debug", "src/worker.mjs"]).match(/mtime: (\d+):(\d+)/);
+  assert.ok(indexMtime);
+  const futureIndexTime = new Date(Date.now() + 10_000);
+  await utimes(join(checkout, ".git", "index"), futureIndexTime, futureIndexTime);
+  git(checkout, ["config", "core.trustctime", "false"]);
+  git(checkout, ["config", "core.checkStat", "minimal"]);
+  await writeFile(workerPath, "export const worker = null;\n");
+  await utimes(workerPath, Number(originalStat.atimeNs) / 1e9, Number(indexMtime[1]) + Number(indexMtime[2]) / 1e9);
+  assert.equal(git(checkout, ["status", "--porcelain=v1", "--untracked-files=no"]), "");
 
   const identity = await loadBuildInfo(serverUrl);
 

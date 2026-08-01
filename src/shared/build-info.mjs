@@ -1,21 +1,47 @@
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {readFile, realpath} from "node:fs/promises";
+import {mkdtemp, readFile, realpath, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
-function gitRaw(root, args) {
-  const completed = spawnSync("git", ["-C", root, ...args], {encoding: "utf8", timeout: 10_000});
+function gitEnvironment(overrides = {}) {
+  const environment = {...process.env};
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+    delete environment[name];
+  }
+  return {...environment, ...overrides};
+}
+
+function gitRaw(root, args, options = {}) {
+  const completed = spawnSync("git", ["-C", root, ...args], {
+    encoding: "utf8",
+    timeout: 10_000,
+    env: options.env || gitEnvironment()
+  });
   if (completed.status !== 0) throw new Error((completed.stderr || "Git identity query failed.").trim());
   return completed.stdout;
 }
 
-const git = (root, args) => gitRaw(root, args).trim();
+const git = (root, args, options) => gitRaw(root, args, options).trim();
 
 function hasMaskedIndexFlags(root) {
   return gitRaw(root, ["ls-files", "-v", "-z"])
     .split("\0")
     .some((entry) => entry && (entry[0] === "S" || (entry[0] >= "a" && entry[0] <= "z")));
+}
+
+async function hashTrackedWorktree(root) {
+  const scratch = await mkdtemp(join(tmpdir(), "codex-agent-team-index-"));
+  try {
+    const environment = gitEnvironment({GIT_INDEX_FILE: join(scratch, "index")});
+    const options = {env: environment};
+    git(root, ["-c", "core.sparseCheckout=false", "read-tree", "HEAD"], options);
+    git(root, ["-c", "core.sparseCheckout=false", "add", "-u", "--", "."], options);
+    return git(root, ["write-tree"], options);
+  } finally {
+    await rm(scratch, {recursive: true, force: true});
+  }
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -54,11 +80,15 @@ export async function loadBuildInfo(serverUrl) {
       if (hasMaskedIndexFlags(projectRoot)) throw new Error("Plugin checkout uses masked Git index flags.");
       const trackedChanges = git(projectRoot, ["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"]);
       if (trackedChanges) throw new Error("Plugin checkout has modified tracked files.");
+      const headTree = git(projectRoot, ["rev-parse", "HEAD^{tree}"]);
+      if (await hashTrackedWorktree(projectRoot) !== headTree) {
+        throw new Error("Plugin checkout bytes do not match the HEAD tree.");
+      }
       return {
         version: packageJson.version,
         commit: git(projectRoot, ["rev-parse", "HEAD"]),
         digest,
-        tree: git(projectRoot, ["rev-parse", "HEAD^{tree}"])
+        tree: headTree
       };
     } catch {
       // Development copies outside Git can still expose a local, non-release identity.
