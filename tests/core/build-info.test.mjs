@@ -56,6 +56,21 @@ test("dirty tracked bytes cannot claim the checkout HEAD identity", async (t) =>
   assert.equal(identity.tree, undefined);
 });
 
+for (const indexFlag of ["--assume-unchanged", "--skip-worktree"]) {
+  test(`tracked bytes hidden by ${indexFlag} cannot claim the checkout HEAD identity`, async (t) => {
+    const {checkout, serverUrl} = await createCheckout(t);
+    const head = git(checkout, ["rev-parse", "HEAD"]);
+    git(checkout, ["update-index", indexFlag, "src/worker.mjs"]);
+    await writeFile(join(checkout, "src", "worker.mjs"), "export const worker = false;\n");
+    assert.equal(git(checkout, ["status", "--porcelain=v1", "--untracked-files=no"]), "");
+
+    const identity = await loadBuildInfo(serverUrl);
+
+    assert.notEqual(identity.commit, head);
+    assert.equal(identity.tree, undefined);
+  });
+}
+
 test("a plugin nested under an unrelated Git parent cannot claim the parent identity", async (t) => {
   const parent = await mkdtemp(join(tmpdir(), "codex-agent-team-parent-"));
   t.after(() => rm(parent, {recursive: true, force: true}));

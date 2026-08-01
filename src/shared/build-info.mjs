@@ -4,10 +4,18 @@ import {readFile, realpath} from "node:fs/promises";
 import {join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
-function git(root, args) {
+function gitRaw(root, args) {
   const completed = spawnSync("git", ["-C", root, ...args], {encoding: "utf8", timeout: 10_000});
   if (completed.status !== 0) throw new Error((completed.stderr || "Git identity query failed.").trim());
-  return completed.stdout.trim();
+  return completed.stdout;
+}
+
+const git = (root, args) => gitRaw(root, args).trim();
+
+function hasMaskedIndexFlags(root) {
+  return gitRaw(root, ["ls-files", "-v", "-z"])
+    .split("\0")
+    .some((entry) => entry && (entry[0] === "S" || (entry[0] >= "a" && entry[0] <= "z")));
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -43,6 +51,7 @@ export async function loadBuildInfo(serverUrl) {
       const projectRoot = await realpath(resolve(fileURLToPath(new URL("../..", serverUrl))));
       const gitRoot = await realpath(resolve(git(projectRoot, ["rev-parse", "--show-toplevel"])));
       if (gitRoot !== projectRoot) throw new Error("Plugin directory is not the Git checkout root.");
+      if (hasMaskedIndexFlags(projectRoot)) throw new Error("Plugin checkout uses masked Git index flags.");
       const trackedChanges = git(projectRoot, ["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"]);
       if (trackedChanges) throw new Error("Plugin checkout has modified tracked files.");
       return {
