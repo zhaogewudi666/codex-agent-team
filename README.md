@@ -77,7 +77,7 @@ Canary 只读取官方 CLI 已有登录状态，在临时只读 fixture 中运�
 
 - “先冻结接口，把互不重叠的实现并行交给 Claude 和 Grok，最后由 Codex 验收。”
 - “让 Claude Review Grok 的实现，再让 Grok 挑战 Claude 的边界处理。”
-- “运行 Agent Team Doctor，确认当前进程加载的是准确构建。”
+- “调用活动 MCP 的 `agent_team_health`，并与发布包 `build-info.json` 比对构建身份。”
 
 公开 MCP 工具保持刻意精简：
 
@@ -115,7 +115,7 @@ npm run doctor -- --json
 
 ## 发布与迁移边界
 
-发布此仓库不等于替换本机现有插件。迁移活动配置前，应先绑定备份与摘要，在新 Codex 进程中完成两个 Provider 的只读 canary，然后才能单独批准停用旧注册。详见 [安全策略](./SECURITY.md)。
+发布此仓库不等于替换本机现有插件。迁移活动配置前，应先绑定备份与摘要，在新 Codex 进程中完成两个 Provider 的只读 canary，然后才能单独批准停用旧注册。每个 Release 还必须使用 annotated tag 写明目标提交、canary 时间、两个 Provider 的 PASS 状态、精确版本与模型，以及 `Inherited-MCP: 0`；发布 workflow 会拒绝缺失或不匹配的标签。详见 [安全策略](./SECURITY.md)。
 
 ## License
 

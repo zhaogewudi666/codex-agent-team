@@ -27,6 +27,7 @@ jobs:
       - name: Verify
         run: |
           npm run verify:release-tag -- "${GITHUB_REF_NAME}"
+          npm run verify:native-release-tag -- "${GITHUB_REF_NAME}"
           npm test
           node scripts/validate-plugin.mjs .
       - name: Package

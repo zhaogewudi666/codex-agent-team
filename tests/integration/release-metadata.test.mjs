@@ -3,6 +3,7 @@ import {readFile} from "node:fs/promises";
 import test from "node:test";
 
 import {verifyReleaseTag} from "../../scripts/verify-release-tag.mjs";
+import {parseNativeCanaryAttestation} from "../../scripts/verify-native-release-tag.mjs";
 
 const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), "utf8");
 
@@ -34,9 +35,34 @@ test("release tag is bound to package and plugin manifest versions", async () =>
   await assert.rejects(verifyReleaseTag("v0.2.0"), /must be v0\.1\.0/);
 });
 
+test("native release attestation binds both providers to the exact commit", () => {
+  const commit = "a".repeat(40);
+  const message = [
+    "Codex Agent Team v0.1.0",
+    "",
+    "Native-Canary-Schema: 1",
+    `Native-Canary-Commit: ${commit}`,
+    "Native-Canary-Run-UTC: 2026-08-01T10:00:00Z",
+    "Native-Canary-Claude: PASS",
+    "Native-Canary-Claude-Version: 2.1.220",
+    "Native-Canary-Claude-Model: claude-exact-model",
+    "Native-Canary-Grok: PASS",
+    "Native-Canary-Grok-Version: 0.2.118",
+    "Native-Canary-Grok-Model: grok-4.5",
+    "Native-Canary-Inherited-MCP: 0"
+  ].join("\n");
+  const parsed = parseNativeCanaryAttestation(message, {expectedCommit: commit});
+  assert.equal(parsed.claude, "PASS");
+  assert.equal(parsed.grok, "PASS");
+  assert.equal(parsed.inherited_mcp, "0");
+  assert.throws(() => parseNativeCanaryAttestation(message.replace("Native-Canary-Grok: PASS", "Native-Canary-Grok: FAIL"), {expectedCommit: commit}), /both providers/);
+  assert.throws(() => parseNativeCanaryAttestation(message, {expectedCommit: "b".repeat(40)}), /does not match/);
+});
+
 test("release workflow never overwrites existing assets", async () => {
   const workflow = await read(".github/workflows/release.yml");
   assert.match(workflow, /verify:release-tag/);
+  assert.match(workflow, /verify:native-release-tag/);
   assert.match(workflow, /cmp dist\/SHA256SUMS/);
   assert.doesNotMatch(workflow, /--clobber/);
 });

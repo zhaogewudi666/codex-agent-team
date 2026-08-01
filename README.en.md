@@ -77,7 +77,7 @@ Example requests after installation:
 
 - “Freeze the interfaces, delegate disjoint work to Claude and Grok, then verify everything in Codex.”
 - “Ask Claude to review Grok's implementation and Grok to challenge Claude's boundary handling.”
-- “Run Agent Team Doctor and prove that this process loaded the exact build.”
+- “Call the active MCP's `agent_team_health` and compare its build identity with the release `build-info.json`.”
 
 The public MCP surface is intentionally small:
 
@@ -115,7 +115,7 @@ The runtime uses only the Node.js standard library. CI executes provider-indepen
 
 ## Release and migration boundary
 
-Publishing this repository does not replace active local plugins. Before changing active Codex configuration, bind a backup and digest, run read-only canaries for both providers in a fresh Codex process, and obtain separate approval to disable legacy registrations. See [SECURITY.md](./SECURITY.md).
+Publishing this repository does not replace active local plugins. Before changing active Codex configuration, bind a backup and digest, run read-only canaries for both providers in a fresh Codex process, and obtain separate approval to disable legacy registrations. Every release also requires an annotated tag that records the target commit, canary time, PASS state for both providers, exact versions and models, and `Inherited-MCP: 0`; the release workflow rejects missing or mismatched evidence. See [SECURITY.md](./SECURITY.md).
 
 ## License
 

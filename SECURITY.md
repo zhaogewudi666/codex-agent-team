@@ -10,6 +10,8 @@ Codex is the sole orchestrator, integrator, and final verifier. Claude Code and 
 
 External workers never receive authority to commit, merge, push, publish, deploy, change credentials, or modify active Codex configuration. Writing sessions require a confirmed linked Git worktree and a non-empty owned path set. Provider, model, mode, cwd, worktree, build, or inherited-MCP mismatches fail closed.
 
+Release tags must be annotated and bind the exact release commit to local authenticated read-only canary evidence for both providers. The public workflow validates the recorded provider versions, exact models, PASS states, run timestamp, and zero inherited MCP servers without placing provider credentials in public CI.
+
 ## Credentials and privacy
 
 This project does not store provider credentials. Authentication is handled by the official Claude Code and Grok CLIs. Do not include secrets, cookies, authorization headers, private keys, or complete environment dumps in task prompts, issues, logs, screenshots, or repositories.
