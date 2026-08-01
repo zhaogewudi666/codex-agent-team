@@ -1,7 +1,8 @@
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {readFile} from "node:fs/promises";
+import {readFile, realpath} from "node:fs/promises";
 import {join, resolve} from "node:path";
+import {fileURLToPath} from "node:url";
 
 function git(root, args) {
   const completed = spawnSync("git", ["-C", root, ...args], {encoding: "utf8", timeout: 10_000});
@@ -38,6 +39,21 @@ export async function loadBuildInfo(serverUrl) {
     return {version: release.version, commit: release.source_commit, digest: release.facade_digest, tree: release.source_tree};
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
+    try {
+      const projectRoot = await realpath(resolve(fileURLToPath(new URL("../..", serverUrl))));
+      const gitRoot = await realpath(resolve(git(projectRoot, ["rev-parse", "--show-toplevel"])));
+      if (gitRoot !== projectRoot) throw new Error("Plugin directory is not the Git checkout root.");
+      const trackedChanges = git(projectRoot, ["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"]);
+      if (trackedChanges) throw new Error("Plugin checkout has modified tracked files.");
+      return {
+        version: packageJson.version,
+        commit: git(projectRoot, ["rev-parse", "HEAD"]),
+        digest,
+        tree: git(projectRoot, ["rev-parse", "HEAD^{tree}"])
+      };
+    } catch {
+      // Development copies outside Git can still expose a local, non-release identity.
+    }
     return {
       version: packageJson.version,
       commit: process.env.AGENT_TEAM_BUILD_COMMIT || "development",

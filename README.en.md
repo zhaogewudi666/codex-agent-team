@@ -37,7 +37,7 @@ Credentials stay with the official provider CLIs. Never place tokens, cookies, p
 Install the public Git marketplace at an immutable release:
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.0
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.1
 codex plugin add codex-agent-team@codex-agent-team
 ```
 

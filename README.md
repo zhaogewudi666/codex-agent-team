@@ -37,7 +37,7 @@
 使用固定版本安装公开 Git Marketplace：
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.0
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.1
 codex plugin add codex-agent-team@codex-agent-team
 ```
 

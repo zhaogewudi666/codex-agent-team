@@ -1,6 +1,6 @@
 {
   "name": "codex-agent-team",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "A Codex-led, contract-driven team runtime for Claude Code and Grok.",
