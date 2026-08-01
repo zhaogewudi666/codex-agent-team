@@ -65,7 +65,7 @@ export async function loadBuildInfo(serverUrl) {
     }
     return {
       version: packageJson.version,
-      commit: process.env.AGENT_TEAM_BUILD_COMMIT || "development",
+      commit: "development",
       digest
     };
   }

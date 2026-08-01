@@ -48,6 +48,12 @@ test("marketplace checkout identity binds a clean Git root without a release sid
 test("dirty tracked bytes cannot claim the checkout HEAD identity", async (t) => {
   const {checkout, serverUrl} = await createCheckout(t);
   const head = git(checkout, ["rev-parse", "HEAD"]);
+  const previousCommit = process.env.AGENT_TEAM_BUILD_COMMIT;
+  process.env.AGENT_TEAM_BUILD_COMMIT = head;
+  t.after(() => {
+    if (previousCommit === undefined) delete process.env.AGENT_TEAM_BUILD_COMMIT;
+    else process.env.AGENT_TEAM_BUILD_COMMIT = previousCommit;
+  });
   await writeFile(join(checkout, "src", "worker.mjs"), "export const worker = false;\n");
 
   const identity = await loadBuildInfo(serverUrl);
