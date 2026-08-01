@@ -72,6 +72,7 @@ test("release build and publication use separate least-privilege jobs", async ()
   assert.match(workflow, /build:\s*[\s\S]*?permissions:\s*\n\s+contents: read/);
   assert.match(workflow, /publish:\s*[\s\S]*?needs: build[\s\S]*?permissions:\s*\n\s+contents: write/);
   assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /git fetch --force origin "refs\/tags\/\$\{GITHUB_REF_NAME\}:refs\/tags\/\$\{GITHUB_REF_NAME\}"/);
   assert.match(workflow, /merge-base --is-ancestor "\$GITHUB_SHA" "origin\/main"/);
 });
 
