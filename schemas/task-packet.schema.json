@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/task-packet.schema.json",
+  "title": "Codex Agent Team task packet",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "packet_version",
+    "task_id",
+    "task_level",
+    "mode",
+    "objective",
+    "repository",
+    "ownership",
+    "interfaces",
+    "worker_grants",
+    "environment",
+    "budget",
+    "acceptance",
+    "forbidden_actions",
+    "output"
+  ],
+  "properties": {
+    "packet_version": {"const": 1},
+    "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "task_level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
+    "mode": {"enum": ["SOLVE", "EXECUTE"]},
+    "objective": {"type": "string", "minLength": 1, "maxLength": 20000},
+    "non_goals": {"type": "array", "items": {"type": "string"}, "default": []},
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cwd", "worktree", "base_ref", "base_sha"],
+      "properties": {
+        "cwd": {"type": "string", "minLength": 1},
+        "worktree": {"type": ["string", "null"]},
+        "base_ref": {"type": "string", "minLength": 1},
+        "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"}
+      }
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owned_paths", "frozen_paths", "forbidden_paths", "core_seams"],
+      "properties": {
+        "owned_paths": {"type": "array", "items": {"type": "string"}},
+        "frozen_paths": {"type": "array", "items": {"type": "string"}},
+        "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+        "core_seams": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "interfaces": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "digest"],
+      "properties": {
+        "summary": {"type": "string"},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "worker_grants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allow_read",
+        "allow_file_edits",
+        "allow_local_commit",
+        "allow_merge",
+        "allow_push",
+        "allow_publish",
+        "allow_deploy"
+      ],
+      "properties": {
+        "allow_read": {"type": "boolean"},
+        "allow_file_edits": {"type": "boolean"},
+        "allow_local_commit": {"const": false},
+        "allow_merge": {"const": false},
+        "allow_push": {"const": false},
+        "allow_publish": {"const": false},
+        "allow_deploy": {"const": false}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": ["provider", "model", "operation", "bootstrap_commands", "network_required"],
+      "properties": {
+        "provider": {"enum": ["claude-code", "grok-build"]},
+        "model": {"type": "string", "minLength": 1},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+        "bootstrap_commands": {"type": "array", "items": {"type": "string"}},
+        "network_required": {"type": "boolean"}
+      }
+    },
+    "budget": {
+      "type": "object",
+      "required": ["timeout_seconds", "continuation"],
+      "properties": {
+        "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 1800},
+        "continuation": {"enum": ["poll", "send", "restart-with-handoff"]}
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "required": ["commands", "expected_behavior", "diff_constraints"],
+      "properties": {
+        "commands": {"type": "array", "items": {"type": "string"}},
+        "expected_behavior": {"type": "array", "items": {"type": "string"}},
+        "diff_constraints": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "forbidden_actions": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "output": {
+      "type": "object",
+      "required": ["required_statuses", "require_verification_evidence"],
+      "properties": {
+        "required_statuses": {"type": "array", "items": {"enum": ["DONE", "NEEDS_CONTEXT", "REJECTED", "ABORTED"]}},
+        "require_verification_evidence": {"const": true}
+      }
+    }
+  }
+}

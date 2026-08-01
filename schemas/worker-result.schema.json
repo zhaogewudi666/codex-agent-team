@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/worker-result.schema.json",
+  "title": "Codex Agent Team worker result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "status",
+    "terminal",
+    "continuable",
+    "attestation",
+    "changed_paths",
+    "verification_evidence",
+    "remaining_risks"
+  ],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]},
+    "terminal": {"type": "boolean"},
+    "continuable": {"type": "boolean"},
+    "attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plugin_version", "build_commit", "facade_digest", "provider", "provider_version", "model", "operation", "cwd", "worktree", "protocol", "inherited_mcp_count"],
+      "properties": {
+        "plugin_version": {"type": "string"},
+        "build_commit": {"type": "string"},
+        "facade_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "provider": {"enum": ["claude-code", "grok-build"]},
+        "provider_version": {"type": "string"},
+        "model": {"type": "string"},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+        "cwd": {"type": "string"},
+        "worktree": {"type": ["string", "null"]},
+        "protocol": {"enum": ["stream-json", "acp"]},
+        "inherited_mcp_count": {"const": 0}
+      }
+    },
+    "response": {"type": "string"},
+    "changed_paths": {"type": "array", "items": {"type": "string"}},
+    "verification_evidence": {"type": "array", "items": {"type": "object"}},
+    "remaining_risks": {"type": "array", "items": {"type": "string"}},
+    "error": {"type": ["object", "null"]}
+  }
+}

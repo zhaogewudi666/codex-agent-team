@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
+
+test("task packet schema freezes authority and ownership fields", async () => {
+  const schema = await readJson(new URL("../../schemas/task-packet.schema.json", import.meta.url));
+  assert.equal(schema.$id, "https://github.com/zhaogewudi666/codex-agent-team/schemas/task-packet.schema.json");
+  assert.deepEqual(schema.properties.mode.enum, ["SOLVE", "EXECUTE"]);
+  assert.equal(schema.properties.worker_grants.properties.allow_local_commit.const, false);
+  assert.equal(schema.properties.worker_grants.properties.allow_merge.const, false);
+  assert.equal(schema.properties.worker_grants.properties.allow_push.const, false);
+  assert.equal(schema.properties.worker_grants.properties.allow_publish.const, false);
+  assert.equal(schema.properties.worker_grants.properties.allow_deploy.const, false);
+  assert.ok(schema.required.includes("ownership"));
+  assert.ok(schema.required.includes("interfaces"));
+  assert.ok(schema.required.includes("acceptance"));
+});
+
+test("worker result schema separates terminal state from continuation", async () => {
+  const schema = await readJson(new URL("../../schemas/worker-result.schema.json", import.meta.url));
+  assert.deepEqual(schema.properties.status.enum, [
+    "starting",
+    "running",
+    "waiting_permission",
+    "completed",
+    "failed",
+    "cancelled",
+    "closed"
+  ]);
+  assert.equal(schema.properties.terminal.type, "boolean");
+  assert.equal(schema.properties.continuable.type, "boolean");
+  assert.ok(schema.required.includes("attestation"));
+  assert.ok(schema.required.includes("verification_evidence"));
+});
+
+test("provider adapter contract names the exact shared exports", async () => {
+  const contract = await readFile(
+    new URL("../../docs/contracts/provider-adapter.md", import.meta.url),
+    "utf8"
+  );
+  for (const phrase of [
+    "createClaudeProvider(options = {})",
+    "createGrokProvider(options = {})",
+    "health()",
+    "spawn(request)",
+    "poll(request)",
+    "send(request)",
+    "cancel(request)",
+    "close(request)",
+    "list()"
+  ]) {
+    assert.match(contract, new RegExp(phrase.replace(/[()=.]/g, "\\$&")));
+  }
+});
