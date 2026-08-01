@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import {EventEmitter} from "node:events";
+import {PassThrough} from "node:stream";
 import test from "node:test";
 
-import { createMcpServer } from "../../src/mcp/server.mjs";
+import {createMcpServer, serveStdio} from "../../src/mcp/server.mjs";
 
 const fakeProvider = (provider) => ({
   health: async () => ({provider, healthy: true}),
@@ -107,6 +109,37 @@ test("MCP shutdown closes both retained provider runtimes exactly once", async (
 
   await Promise.all([server.close(), server.close()]);
 
+  assert.deepEqual(calls, [
+    {provider: "claude-code", request: null},
+    {provider: "grok-build", request: null}
+  ]);
+});
+
+test("stdio drains in-flight requests before EOF closes providers", async () => {
+  const calls = [];
+  const server = createMcpServer({
+    claude: closableProvider("claude-code", calls),
+    grok: closableProvider("grok-build", calls),
+    buildInfo: {version: "0.1.0", commit: "release", digest: "a".repeat(64)}
+  });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let bytes = "";
+  output.setEncoding("utf8");
+  output.on("data", (chunk) => { bytes += chunk; });
+  const completed = serveStdio({server, input, output, signalSource: new EventEmitter()});
+
+  input.end([
+    JSON.stringify({jsonrpc: "2.0", id: 1, method: "initialize", params: {}}),
+    JSON.stringify({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "agent_team_health", arguments: {}}}),
+    ""
+  ].join("\n"));
+  await completed;
+
+  const responses = bytes.trim().split("\n").map(JSON.parse).sort((left, right) => left.id - right.id);
+  assert.deepEqual(responses.map((response) => response.id), [1, 2]);
+  assert.equal(responses[0].result.serverInfo.build.commit, "release");
+  assert.equal(JSON.parse(responses[1].result.content[0].text).providers.grok.healthy, true);
   assert.deepEqual(calls, [
     {provider: "claude-code", request: null},
     {provider: "grok-build", request: null}

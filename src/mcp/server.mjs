@@ -170,6 +170,52 @@ export function createMcpServer({claude, grok, buildInfo}) {
   };
 }
 
+export function serveStdio({server, input = process.stdin, output = process.stdout, signalSource = process}) {
+  if (!server || !input || !output || !signalSource) throw new Error("server, input, output, and signalSource are required");
+  const lines = createInterface({input});
+  const pending = new Set();
+  let shutdownPromise = null;
+  let requestFailure = null;
+  const shutdown = () => {
+    if (shutdownPromise === null) {
+      signalSource.off("SIGINT", onSignal);
+      signalSource.off("SIGTERM", onSignal);
+      shutdownPromise = (async () => {
+        await Promise.allSettled([...pending]);
+        await server.close();
+        if (requestFailure) throw requestFailure;
+      })();
+    }
+    return shutdownPromise;
+  };
+  const onSignal = () => {
+    lines.close();
+    input.pause?.();
+  };
+  signalSource.once("SIGINT", onSignal);
+  signalSource.once("SIGTERM", onSignal);
+  const closed = new Promise((resolve, reject) => {
+    lines.once("close", () => { shutdown().then(resolve, reject); });
+  });
+  lines.on("line", (line) => {
+    const task = (async () => {
+      let request;
+      try {
+        request = JSON.parse(line);
+      } catch {
+        output.write(`${JSON.stringify({jsonrpc: "2.0", id: null, error: {code: -32700, message: "Parse error"}})}\n`);
+        return;
+      }
+      if (!Object.hasOwn(request, "id")) return;
+      const response = await server.handle(request);
+      output.write(`${JSON.stringify(response)}\n`);
+    })();
+    pending.add(task);
+    void task.catch((error) => { requestFailure ??= error; }).finally(() => pending.delete(task));
+  });
+  return closed;
+}
+
 export async function startDefaultServer() {
   const [{createClaudeProvider}, {createGrokProvider}] = await Promise.all([
     import("../providers/claude/index.mjs"),
@@ -181,41 +227,7 @@ export async function startDefaultServer() {
     grok: createGrokProvider({buildInfo}),
     buildInfo
   });
-  const lines = createInterface({input: process.stdin});
-  let shutdownPromise = null;
-  const shutdown = () => {
-    if (shutdownPromise === null) {
-      process.off("SIGINT", onSignal);
-      process.off("SIGTERM", onSignal);
-      shutdownPromise = server.close().catch((error) => {
-        process.stderr.write(`${sanitizeText(error?.message || error)}\n`);
-        process.exitCode = 1;
-      });
-    }
-    return shutdownPromise;
-  };
-  const onSignal = () => {
-    lines.close();
-    void shutdown();
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-  const closed = new Promise((resolve, reject) => {
-    lines.once("close", () => { shutdown().then(resolve, reject); });
-  });
-  lines.on("line", async (line) => {
-    let request;
-    try {
-      request = JSON.parse(line);
-    } catch {
-      process.stdout.write(`${JSON.stringify({jsonrpc: "2.0", id: null, error: {code: -32700, message: "Parse error"}})}\n`);
-      return;
-    }
-    if (!Object.hasOwn(request, "id")) return;
-    const response = await server.handle(request);
-    process.stdout.write(`${JSON.stringify(response)}\n`);
-  });
-  return closed;
+  return serveStdio({server});
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
