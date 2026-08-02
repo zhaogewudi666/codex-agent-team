@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 
-import {access, readFile, readdir} from "node:fs/promises";
+import {spawn} from "node:child_process";
+import {access, readFile, readdir, realpath} from "node:fs/promises";
 import {join, relative, resolve} from "node:path";
 import process from "node:process";
 import {pathToFileURL} from "node:url";
 
 const REQUIRED_MANIFEST_FIELDS = ["name", "version", "description", "license", "skills", "mcpServers"];
 const ACTIVE_ROOTS = ["src", "skills"];
-const EXCLUDED_PUBLISHABLE_DIRECTORIES = new Set([".git", ".superpowers", "dist", "node_modules"]);
+const EXCLUDED_PUBLISHABLE_DIRECTORIES = new Set([".git", "dist", "node_modules"]);
 const FORBIDDEN_RUNTIME_PATTERNS = [
   ["macOS user path", /\/Users\/[A-Za-z0-9._-]+\//],
   ["Windows user path", /[A-Za-z]:\\Users\\[^\\]+\\/],
@@ -69,10 +70,66 @@ function isAllowedFixture(relativePath, line) {
     .some((sentinel) => line.includes(sentinel));
 }
 
+async function runGit(projectRoot, args, input = "") {
+  return new Promise((resolveResult) => {
+    const child = spawn("git", ["-C", projectRoot, ...args], {
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true
+    });
+    const chunks = [];
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolveResult(result);
+    };
+
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.on("error", () => finish(null));
+    child.on("close", (code) => finish({code, stdout: Buffer.concat(chunks)}));
+    child.stdin.on("error", () => finish(null));
+    child.stdin.end(input);
+  });
+}
+
+async function findIgnoredLocalState(projectRoot, files) {
+  const candidates = files
+    .map((path) => relative(projectRoot, path).replaceAll("\\", "/"))
+    .filter((path) => path.startsWith(".superpowers/"));
+  if (candidates.length === 0) return new Set();
+
+  const rootResult = await runGit(projectRoot, ["rev-parse", "--show-toplevel"]);
+  if (rootResult?.code !== 0) return new Set();
+  const gitRoot = resolve(rootResult.stdout.toString("utf8").trim());
+  let exactRoot;
+  try {
+    exactRoot = await Promise.all([realpath(gitRoot), realpath(projectRoot)]);
+  } catch {
+    return new Set();
+  }
+  if (exactRoot[0] !== exactRoot[1]) return new Set();
+
+  const ignoredResult = await runGit(
+    projectRoot,
+    ["check-ignore", "--stdin", "-z"],
+    `${candidates.join("\0")}\0`
+  );
+  if (ignoredResult?.code !== 0) return new Set();
+  const ignored = ignoredResult.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean)
+    .map((path) => path.replaceAll("\\", "/"));
+  return new Set(ignored);
+}
+
 async function readPublishableFiles(projectRoot) {
   const files = await walkFiles(projectRoot, {excludeDirectories: EXCLUDED_PUBLISHABLE_DIRECTORIES});
+  const ignoredLocalState = await findIgnoredLocalState(projectRoot, files);
   const readable = [];
   for (const path of files) {
+    const relativePath = relative(projectRoot, path).replaceAll("\\", "/");
+    if (ignoredLocalState.has(relativePath)) continue;
     const bytes = await readFile(path);
     if (!bytes.includes(0)) readable.push({path, text: bytes.toString("utf8")});
   }

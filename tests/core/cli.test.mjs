@@ -53,20 +53,55 @@ test("publishable content scan rejects host paths and credential-shaped values",
   assert.match(report.detail, /credential-shaped token/);
 });
 
-test("publishable content scan excludes local .superpowers state but still rejects package paths", async (t) => {
+test("publishable content scan excludes ignored .superpowers state but scans non-Git archives", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-superpowers-scan-"));
   t.after(() => rm(fixture, {recursive: true, force: true}));
   const hostPath = ["", "Users", "alice", "private", "plan.md"].join("/");
   await mkdir(join(fixture, ".superpowers", "sdd"), {recursive: true});
   await writeFile(join(fixture, ".superpowers", "sdd", "state.md"), `plan=${hostPath}\n`);
 
+  const archiveReport = await scanPublishableContent(fixture);
+  assert.equal(archiveReport.ok, false);
+  assert.match(archiveReport.detail, /\.superpowers\/sdd\/state\.md:1: macOS user path/);
+
+  const initialized = spawnSync("git", ["init", "--quiet"], {cwd: fixture, encoding: "utf8"});
+  assert.equal(initialized.status, 0, initialized.stderr);
+  await writeFile(join(fixture, ".gitignore"), ".superpowers/\n");
+
   const localStateReport = await scanPublishableContent(fixture);
   assert.equal(localStateReport.ok, true, localStateReport.detail);
+});
 
-  await mkdir(join(fixture, "docs"), {recursive: true});
-  await writeFile(join(fixture, "docs", "leak.md"), `plan=${hostPath}\n`);
+test("publishable content scan rejects force-tracked .superpowers files", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-superpowers-tracked-"));
+  t.after(() => rm(fixture, {recursive: true, force: true}));
+  const initialized = spawnSync("git", ["init", "--quiet"], {cwd: fixture, encoding: "utf8"});
+  assert.equal(initialized.status, 0, initialized.stderr);
+  await writeFile(join(fixture, ".gitignore"), ".superpowers/\n");
+  await mkdir(join(fixture, ".superpowers"), {recursive: true});
+  const hostPath = ["", "Users", "alice", "private", "plan.md"].join("/");
+  await writeFile(join(fixture, ".superpowers", "tracked-leak.md"), `plan=${hostPath}\n`);
+  const staged = spawnSync("git", ["add", "-f", ".superpowers/tracked-leak.md"], {cwd: fixture, encoding: "utf8"});
+  assert.equal(staged.status, 0, staged.stderr);
 
-  const packageReport = await scanPublishableContent(fixture);
-  assert.equal(packageReport.ok, false);
-  assert.match(packageReport.detail, /docs\/leak\.md:1: macOS user path/);
+  const trackedReport = await scanPublishableContent(fixture);
+  assert.equal(trackedReport.ok, false);
+  assert.match(trackedReport.detail, /\.superpowers\/tracked-leak\.md:1: macOS user path/);
+});
+
+test("publishable content scan does not inherit ignores for a nested non-Git archive", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "codex-agent-team-superpowers-parent-"));
+  t.after(() => rm(parent, {recursive: true, force: true}));
+  const initialized = spawnSync("git", ["init", "--quiet"], {cwd: parent, encoding: "utf8"});
+  assert.equal(initialized.status, 0, initialized.stderr);
+  await writeFile(join(parent, ".gitignore"), ".superpowers/\n");
+
+  const archive = join(parent, "archive");
+  await mkdir(join(archive, ".superpowers"), {recursive: true});
+  const hostPath = ["", "Users", "alice", "private", "plan.md"].join("/");
+  await writeFile(join(archive, ".superpowers", "state.md"), `plan=${hostPath}\n`);
+
+  const report = await scanPublishableContent(archive);
+  assert.equal(report.ok, false);
+  assert.match(report.detail, /\.superpowers\/state\.md:1: macOS user path/);
 });
