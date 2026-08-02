@@ -381,6 +381,40 @@ test("terminal sessions reject send, cancel is idempotent, and close removes sta
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 
+test("late Grok output after cancellation and release is ignored", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  await provider.spawn({operation: "readonly", task: "Inspect", cwd, model: "grok-4.5"});
+  const cancelled = await provider.cancel({session_id: "public-session"});
+  const lateChunk = "late".repeat(1024);
+
+  let cancelDeliveryError = null;
+  try {
+    fake.emit({sessionUpdate: "agent_message_chunk", content: {text: lateChunk}});
+  } catch (error) {
+    cancelDeliveryError = error;
+  }
+  const afterCancel = await provider.poll({
+    session_id: "public-session",
+    after_revision: cancelled.revision,
+    wait_seconds: 0
+  });
+  await provider.close({session_id: "public-session"});
+  let releaseDeliveryError = null;
+  try {
+    fake.emit({sessionUpdate: "agent_message_chunk", content: {text: lateChunk}});
+  } catch (error) {
+    releaseDeliveryError = error;
+  }
+
+  assert.equal(cancelDeliveryError, null);
+  assert.equal(afterCancel.poll_outcome, "not_modified");
+  assert.deepEqual(afterCancel.events, []);
+  assert.equal(releaseDeliveryError, null);
+});
+
 test("ACP failures become sanitized typed public errors", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
@@ -575,6 +609,36 @@ test("thousands of tiny Grok chunks produce bounded continuous output and stable
     full.overhead.bytes_returned,
     eventBytes + Buffer.byteLength(full.response)
   );
+});
+
+test("Grok redacts a sensitive key and value split across adjacent output chunks", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  for (const chunk of ["api_", "key=secret-", "token"]) {
+    fake.emit({sessionUpdate: "agent_message_chunk", content: {text: chunk}});
+  }
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const changed = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  const publicOutput = changed.events
+    .filter((event) => event.kind === "output")
+    .map((event) => event.payload.text)
+    .join("");
+  const full = await provider.poll({session_id: started.session_id});
+
+  assert.equal(publicOutput, "api_key=[REDACTED]");
+  assert.equal(full.response, "api_key=[REDACTED]");
+  assert.doesNotMatch(publicOutput, /secret-token/);
+  assert.doesNotMatch(full.response, /secret-token/);
 });
 
 test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {

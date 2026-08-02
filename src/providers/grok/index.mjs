@@ -565,19 +565,21 @@ function takeUtf8Prefix(text, limitBytes) {
   return {text: text.slice(0, end), bytes};
 }
 
-function emitOutputBatch(session, text, bytes) {
+function emitOutputBatch(session, text) {
+  const sanitized = clean(text, 200_000);
+  const bytes = Buffer.byteLength(sanitized);
   if (bytes === 0) return;
   const fromByte = session.outputBytes;
   const toByte = fromByte + bytes;
-  session.response = `${session.response}${text}`.slice(0, 200_000);
+  session.response = `${session.response}${sanitized}`.slice(0, 200_000);
   session.outputBytes = toByte;
-  session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text});
+  session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text: sanitized});
 }
 
 function flushOutput(session) {
   clearOutputTimer(session);
   if (session.pendingOutputBytes === 0) return;
-  emitOutputBatch(session, session.pendingOutput, session.pendingOutputBytes);
+  emitOutputBatch(session, session.pendingOutput);
   session.pendingOutput = "";
   session.pendingOutputBytes = 0;
 }
@@ -592,7 +594,7 @@ function armOutputTimer(session) {
 }
 
 function appendOutput(session, value) {
-  const fragment = clean(value, 200_000);
+  const fragment = String(value ?? "").slice(0, 200_000);
   if (fragment.length === 0) return;
   session.pendingOutput += fragment;
   session.pendingOutputBytes += Buffer.byteLength(fragment);
@@ -600,7 +602,7 @@ function appendOutput(session, value) {
     clearOutputTimer(session);
     while (session.pendingOutputBytes >= OUTPUT_BATCH_BYTES) {
       const batch = takeUtf8Prefix(session.pendingOutput, OUTPUT_BATCH_BYTES);
-      emitOutputBatch(session, batch.text, batch.bytes);
+      emitOutputBatch(session, batch.text);
       session.pendingOutput = session.pendingOutput.slice(batch.text.length);
       session.pendingOutputBytes -= batch.bytes;
     }
@@ -610,6 +612,7 @@ function appendOutput(session, value) {
 
 function releaseSession(session) {
   flushOutput(session);
+  session.released = true;
   session.core.release();
 }
 
@@ -971,11 +974,15 @@ export function createGrokProvider(options = {}) {
         pendingOutput: "",
         pendingOutputBytes: 0,
         outputBytes: 0,
-        outputTimer: null
+        outputTimer: null,
+        released: false
       };
       sessions.set(id, session);
       transport.onUpdate((update) => {
-        if (update?.sessionUpdate === "agent_message_chunk") {
+        if (update?.sessionUpdate === "agent_message_chunk"
+          && !session.released
+          && !terminalStatus(session.providerStatus)
+          && !terminalStatus(session.status)) {
           appendOutput(session, update.content?.text || "");
         }
         if (update?.sessionUpdate === "waiting_permission" && !terminalStatus(session.providerStatus)) {
