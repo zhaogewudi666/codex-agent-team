@@ -66,6 +66,9 @@ test("MCP surface contains only the approved tools", async () => {
     "agent_team_validate_packet",
     "claude_spawn_readonly",
     "claude_spawn_worker",
+    "claude_ask",
+    "claude_review",
+    "claude_challenge",
     "claude_poll",
     "claude_send",
     "claude_cancel",
@@ -81,7 +84,7 @@ test("MCP surface contains only the approved tools", async () => {
     "grok_cancel",
     "grok_close"
   ]);
-  for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
+  for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["claude_ask", "claude_review", "claude_challenge", "grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
     assert.ok(tool.inputSchema.required.includes("packet"), `${tool.name} must require a frozen task packet`);
   }
 });
@@ -216,6 +219,54 @@ test("MCP routes typed operations without changing provider identity", async () 
   assert.equal(payload.request.operation, "challenge");
   assert.equal(payload.request.packet.objective, "Challenge this design");
   assert.equal(payload.request.packet.environment.provider, "grok-build");
+});
+
+test("MCP exposes every Claude read-only operation with its exact frozen packet", async () => {
+  const claude = fakeProvider("claude-code");
+  const spawned = [];
+  claude.spawn = async (request) => {
+    spawned.push(request);
+    return {provider: "claude-code", action: "spawn", request};
+  };
+  const server = createMcpServer({
+    claude,
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.1.0", commit: "test", digest: "a".repeat(64)}
+  });
+
+  for (const operation of ["ask", "review", "challenge"]) {
+    const frozenPacket = packet("claude-code", operation);
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: `claude-${operation}`,
+      method: "tools/call",
+      params: {name: `claude_${operation}`, arguments: {packet: frozenPacket}}
+    });
+    const payload = JSON.parse(response.result.content[0].text);
+
+    assert.equal(response.result.isError ?? false, false);
+    assert.equal(payload.provider, "claude-code");
+    assert.equal(payload.request.operation, operation);
+    assert.deepEqual(payload.request.packet, frozenPacket);
+    assert.deepEqual(payload.request.packet.environment, {
+      provider: "claude-code",
+      model: "exact-model",
+      operation,
+      bootstrap_commands: [],
+      network_required: true
+    });
+  }
+
+  for (const [provider, operation] of [["grok-build", "ask"], ["claude-code", "review"]]) {
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: `reject-${provider}-${operation}`,
+      method: "tools/call",
+      params: {name: "claude_ask", arguments: {packet: packet(provider, operation)}}
+    });
+    assert.equal(response.result.isError, true);
+  }
+  assert.equal(spawned.length, 3, "provider and operation mismatches must fail before Claude spawn");
 });
 
 test("MCP shutdown closes both retained provider runtimes exactly once", async () => {
