@@ -53,4 +53,9 @@ test("provider adapter contract names the exact shared exports", async () => {
   ]) {
     assert.match(contract, new RegExp(phrase.replace(/[()=.]/g, "\\$&")));
   }
+  assert.match(contract, /after_revision/);
+  assert.match(contract, /provider_status/);
+  assert.match(contract, /intake_status/);
+  assert.match(contract, /restart-with-handoff/);
+  assert.match(contract, /continuable.*false/is);
 });

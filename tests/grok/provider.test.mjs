@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
-import {mkdtemp, realpath, rm, symlink} from "node:fs/promises";
+import {mkdir, mkdtemp, realpath, rm, symlink} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {PassThrough} from "node:stream";
@@ -83,17 +83,73 @@ function createProvider(fake, overrides = {}) {
   });
 }
 
+function observerDouble({outside = false, calls = []} = {}) {
+  return () => ({
+    async captureBaseline() {
+      calls.push("baseline");
+      return {observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 1}};
+    },
+    async captureFinal() {
+      calls.push("final");
+      return {
+        changed_paths: outside ? ["src/a.mjs", "src/foreign.mjs"] : ["src/a.mjs"],
+        owned_changes: ["src/a.mjs"],
+        outside_owned_changes: outside ? ["src/foreign.mjs"] : [],
+        records: [],
+        remaining_risks: [],
+        stats: {hashed_files: 1, hashed_bytes: 9, observation_ms: 2}
+      };
+    }
+  });
+}
+
 const grokPacket = (cwd, operation = "readonly") => ({
   packet_version: 1,
   task_id: `grok-${operation}`,
   task_level: "L2",
   mode: operation === "worker" ? "EXECUTE" : "SOLVE",
   objective: "Inspect through the frozen packet",
+  non_goals: ["Do not alter integration state."],
   repository: {cwd, worktree: operation === "worker" ? cwd : null, base_ref: "main", base_sha: "a".repeat(40)},
-  ownership: {owned_paths: operation === "worker" ? ["src/a.mjs"] : []},
-  environment: {provider: "grok-build", model: "grok-4.5", operation},
-  budget: {timeout_seconds: 60}
+  ownership: {
+    owned_paths: operation === "worker" ? ["src/a.mjs"] : [],
+    frozen_paths: ["schemas"],
+    forbidden_paths: [".git", "node_modules"],
+    core_seams: ["src/providers/grok"]
+  },
+  interfaces: {summary: "Grok provider adapter", digest: "b".repeat(64)},
+  worker_grants: {
+    allow_read: true,
+    allow_file_edits: operation === "worker",
+    allow_local_commit: false,
+    allow_merge: false,
+    allow_push: false,
+    allow_publish: false,
+    allow_deploy: false
+  },
+  environment: {
+    provider: "grok-build",
+    model: "grok-4.5",
+    operation,
+    bootstrap_commands: [],
+    network_required: false
+  },
+  budget: {timeout_seconds: 60, continuation: "poll"},
+  acceptance: {
+    commands: ["node --test tests/grok/provider.test.mjs"],
+    expected_behavior: ["The provider honours the frozen adapter contract."],
+    diff_constraints: ["Only owned paths may change."]
+  },
+  forbidden_actions: ["commit", "merge", "push", "publish", "deploy", "credential changes"],
+  output: {required_statuses: ["DONE", "NEEDS_CONTEXT", "REJECTED", "ABORTED"], require_verification_evidence: true}
 });
+
+function grokPacketV2(cwd, {operation = "readonly", profile = "fast", maxWaitSeconds = 30} = {}) {
+  const packet = grokPacket(cwd, operation);
+  packet.packet_version = 2;
+  packet.dispatch = {profile, max_wait_seconds: maxWaitSeconds, review_of: null};
+  return packet;
+}
 
 test("factory exposes only the frozen asynchronous adapter surface", () => {
   const provider = createProvider(fakeTransportFactory());
@@ -377,6 +433,19 @@ test("provider-wide close cancels live children and removes retained state", asy
   assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
 });
 
+test("provider-wide close still finalizes worker observation", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const calls = [];
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble({calls})});
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+
+  await provider.close();
+
+  assert.deepEqual(calls, ["baseline", "final"]);
+});
+
 test("spawn consumes the frozen packet without inventing provider or model defaults", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
@@ -387,6 +456,126 @@ test("spawn consumes the frozen packet without inventing provider or model defau
   assert.equal(started.attestation.model, "grok-4.5");
   assert.equal(started.attestation.operation, "readonly");
   assert.match(fake.calls.find(([method]) => method === "session/prompt")[1].prompt[0].text, /frozen packet/);
+});
+
+test("packet validation fails before probing or starting Grok", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  let probes = 0;
+  const provider = createProvider(fake, {probeBinary: async () => { probes += 1; return {version: "1.2.3"}; }});
+  const packet = grokPacket(cwd);
+  packet.forbidden_actions = ["commit"];
+
+  await assert.rejects(
+    provider.spawn({packet, operation: "readonly"}),
+    (error) => error.kind === "configuration" && error.code === "packet_invalid"
+  );
+  assert.equal(probes, 0);
+  assert.deepEqual(fake.calls, []);
+});
+
+test("revision poll wakes on ACP updates and avoids repeated accumulated output", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+  assert.equal(Number.isInteger(started.revision), true);
+  assert.equal(started.provider_status, "running");
+  assert.equal(started.intake_status, "not_applicable");
+  assert.equal(started.accepted, false);
+
+  const waiting = provider.poll({session_id: started.session_id, after_revision: started.revision, wait_seconds: 1});
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "delta"}});
+  const changed = await waiting;
+  assert.equal(changed.poll_outcome, "changed");
+  assert.ok(changed.revision > started.revision);
+  assert.ok(changed.events.some((event) => event.kind === "output"));
+
+  const notModified = await provider.poll({session_id: started.session_id, after_revision: changed.revision, wait_seconds: 0});
+  assert.equal(notModified.poll_outcome, "not_modified");
+  assert.deepEqual(notModified.events, []);
+  assert.equal(Object.hasOwn(notModified, "response"), false);
+  assert.equal(notModified.overhead.poll_count, 2);
+  assert.equal(notModified.overhead.poll_not_modified_count, 1);
+});
+
+test("v2 dispatch max_wait_seconds clamps Grok long polls", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd, {maxWaitSeconds: 0}), operation: "readonly"});
+
+  const startedAt = performance.now();
+  const result = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0.2
+  });
+
+  assert.equal(result.poll_outcome, "not_modified");
+  assert.ok(performance.now() - startedAt < 100, "packet max_wait_seconds=0 must return without the caller wait");
+  await provider.cancel({session_id: started.session_id});
+  await provider.close({session_id: started.session_id});
+});
+
+test("fast profile limits Grok response bytes to 16 KiB", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory({responseOnPrompt: "x".repeat(20 * 1024)});
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const completed = await provider.poll({session_id: started.session_id});
+  assert.equal(completed.response_summary.truncated, true);
+  assert.ok(completed.response_summary.returned_bytes <= 16 * 1024);
+});
+
+test("Grok restart-with-handoff binds the prior packet and provider result", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory({responseOnPrompt: "handoff result"});
+  const provider = createProvider(fake);
+  const frozen = grokPacket(cwd);
+  frozen.budget.continuation = "restart-with-handoff";
+  const started = await provider.spawn({packet: frozen, operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const completed = await provider.poll({session_id: started.session_id});
+  assert.equal(completed.handoff.prior_session_id, started.session_id);
+  assert.equal(completed.handoff.provider, "grok-build");
+  assert.match(completed.handoff.prior_packet_digest, /^[0-9a-f]{64}$/);
+  assert.ok(completed.verification_evidence.some((item) => item.kind === "provider_result"));
+});
+
+test("Grok worker observes a baseline before ACP and preserves provider status on intake rejection", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const calls = [];
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble({outside: true, calls})});
+  const packet = grokPacket(cwd, "worker");
+  const started = await provider.spawn({packet, operation: "worker", confirm_write_scope: true});
+  assert.deepEqual(calls, ["baseline"]);
+  assert.equal(started.intake_status, "pending");
+
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  const rejected = await provider.poll({session_id: started.session_id});
+  assert.deepEqual(calls, ["baseline", "final"]);
+  assert.equal(rejected.status, "failed");
+  assert.equal(rejected.provider_status, "completed");
+  assert.equal(rejected.intake_status, "rejected");
+  assert.equal(rejected.accepted, false);
+  assert.deepEqual(rejected.violations.map(({code, path}) => [code, path]), [
+    ["outside_owned_path", "src/foreign.mjs"]
+  ]);
+  assert.deepEqual(rejected.changed_paths, ["src/a.mjs", "src/foreign.mjs"]);
 });
 
 test("worker ownership rejects symlink escapes before ACP starts", async (t) => {
@@ -426,6 +615,47 @@ test("worker ownership rejects the linked-worktree root before ACP starts", asyn
     }), (error) => error.kind === "path_boundary");
   }
   assert.equal(fake.calls.length, 0);
+});
+
+test("worker permission rejects a symlink created after ownership validation", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  const outside = await mkdtemp(join(tmpdir(), "agent-team-grok-outside-"));
+  t.after(cleanup);
+  t.after(() => rm(outside, {recursive: true, force: true}));
+  await mkdir(join(cwd, "src"));
+
+  const fake = fakeTransportFactory();
+  let permissionPolicy;
+  const provider = createProvider(fake, {
+    createTransport(options) {
+      permissionPolicy = options.permissionPolicy;
+      return fake.transport;
+    },
+    worktreeObserverFactory: observerDouble()
+  });
+  const packet = grokPacket(cwd, "worker");
+  packet.ownership.owned_paths = ["src"];
+  await provider.spawn({packet, operation: "worker", confirm_write_scope: true});
+  await symlink(outside, join(cwd, "src", "escape"), "dir");
+
+  const decision = await permissionPolicy({
+    sessionId: "native-session",
+    toolCall: {
+      toolCallId: "call-symlink",
+      kind: "edit",
+      rawInput: {file_path: "src/escape/secret.txt"}
+    }
+  });
+
+  assert.deepEqual(decision, {allow: false, reason: "symlink_escape_attempt"});
+  for (const rawInput of [{}, {target_file: "src/escape/secret.txt"}]) {
+    assert.deepEqual(await permissionPolicy({
+      sessionId: "native-session",
+      toolCall: {toolCallId: "call-missing-path", kind: "edit", rawInput}
+    }), {allow: false, reason: "missing_write_path"});
+  }
+  await provider.cancel({session_id: "public-session"});
+  await provider.close({session_id: "public-session"});
 });
 
 test("terminal Grok errors remain informative after JSON serialization", async (t) => {
@@ -506,6 +736,31 @@ test("ACP transport selects allow_once but never persists a permission grant", a
   const reply = replies.find((message) => message.id === 7);
   assert.equal(reply.result.outcome.optionId, "once");
   assert.equal(decisions.length, 1);
+  await transport.close();
+});
+
+test("ACP transport awaits an asynchronous permission policy", async () => {
+  const child = fakeAcpProcess();
+  const transport = new AcpTransport({
+    spawnProcess: () => child,
+    permissionPolicy: async () => ({allow: true, reason: "async_boundary_allow"})
+  });
+  await transport.start({binary: "grok", args: ["agent", "stdio"], cwd: process.cwd()});
+  child.stdout.write(`${JSON.stringify({
+    jsonrpc: "2.0",
+    id: 9,
+    method: "session/request_permission",
+    params: {
+      options: [
+        {optionId: "once", kind: "allow_once"},
+        {optionId: "reject", kind: "reject_once"}
+      ]
+    }
+  })}\n`);
+  await new Promise((resolve) => setImmediate(resolve));
+  const replies = child.writes.join("").split("\n").filter(Boolean).map(JSON.parse);
+  const reply = replies.find((message) => message.id === 9);
+  assert.equal(reply.result.outcome.optionId, "once");
   await transport.close();
 });
 

@@ -242,15 +242,15 @@ test("close releases retained state after a terminal session", async (t) => {
     "stale_activation",
     "poll after the session state was released"
   );
-  assert.deepEqual(await provider.list(), [], "closed sessions are not retained");
+  assert.deepEqual(await provider.list(), {sessions: []}, "closed sessions are not retained");
 });
 
 test("list reports retained sessions without leaking request material", async (t) => {
   const { provider, spawned } = await startSession(t);
 
   const listed = await provider.list();
-  assert.equal(listed.length, 1);
-  const [entry] = listed;
+  assert.equal(listed.sessions.length, 1);
+  const [entry] = listed.sessions;
   assert.equal(entry.session_id, spawned.session_id);
   assert.ok(PUBLIC_STATUSES.includes(entry.status));
   assert.equal(typeof entry.terminal, "boolean");
@@ -262,5 +262,5 @@ test("provider-wide close cancels live children and releases all retained state"
   const { provider, child } = await startSession(t);
   assert.deepEqual(await provider.close(), {closed: true});
   assert.equal(child.killed, true);
-  assert.deepEqual(await provider.list(), []);
+  assert.deepEqual(await provider.list(), {sessions: []});
 });

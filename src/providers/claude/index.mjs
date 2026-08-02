@@ -29,6 +29,8 @@ import {
 import { planSpawn } from "./request.mjs";
 import { ClaudeSession } from "./session.mjs";
 import { createNativeCanaryFixture } from "../../shared/native-canary.mjs";
+import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
+import {computePacketDigest, resolvePacketRuntimeLimits} from "../../contract/index.mjs";
 
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
@@ -64,6 +66,9 @@ export function createClaudeProvider(options = {}) {
     : null;
   const nativeTimeoutSeconds = Math.min(Math.max(Number(options.nativeTimeoutSeconds || 180), 30), 1800);
   const killGraceMs = Math.min(Math.max(Number(options.killGraceMs ?? 1500), 1), 30_000);
+  const worktreeObserverFactory = typeof options.worktreeObserverFactory === "function"
+    ? options.worktreeObserverFactory
+    : createWorktreeObserver;
 
   /** @type {Map<string, ClaudeSession>} */
   const sessions = new Map();
@@ -326,7 +331,7 @@ export function createClaudeProvider(options = {}) {
     } finally {
       if (started?.session_id && sessions.has(started.session_id)) {
         const session = sessions.get(started.session_id);
-        if (!session.terminal) session.cancel();
+        if (!session.terminal) await session.cancel();
         session.release();
         sessions.delete(started.session_id);
         released.add(started.session_id);
@@ -337,6 +342,26 @@ export function createClaudeProvider(options = {}) {
 
   async function spawn(request) {
     const plan = await planSpawn(request, { identity: rawIdentity });
+    let observer = null;
+    if (isWriteOperation(plan.operation)) {
+      try {
+        observer = worktreeObserverFactory({worktree: plan.worktree, ownedPaths: plan.ownedPaths});
+        if (!observer || typeof observer.captureBaseline !== "function" || typeof observer.captureFinal !== "function") {
+          throw Object.assign(new Error("Invalid worktree observer."), {code: "observation_unavailable"});
+        }
+        await observer.captureBaseline();
+      } catch (cause) {
+        throw providerError({
+          errorClass: "configuration",
+          operation: plan.operation,
+          method: "spawn",
+          providerErrorCode: safeToken(cause?.code) ?? "worktree_observation_failed",
+          safeParameterKeys: ["packet.repository.worktree", "packet.ownership.owned_paths"],
+          remediation: "Restore Git worktree observation before starting a packet-bound worker.",
+          message: "The worker worktree baseline could not be captured."
+        });
+      }
+    }
 
     const allowedTools = buildAllowedTools({
       operation: plan.operation,
@@ -388,6 +413,7 @@ export function createClaudeProvider(options = {}) {
       });
     }
 
+    const runtimeLimits = resolvePacketRuntimeLimits(plan.packet);
     const session = new ClaudeSession({
       id: `claude-${randomUUID()}`,
       operation: plan.operation,
@@ -410,7 +436,12 @@ export function createClaudeProvider(options = {}) {
       worktree: plan.worktree,
       ownedPaths: plan.ownedPaths,
       requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader",
-      killGraceMs
+      killGraceMs,
+      observer,
+      packetDigest: computePacketDigest(plan.packet),
+      continuation: plan.packet.budget?.continuation ?? "poll",
+      maxWaitSeconds: runtimeLimits.max_wait_seconds,
+      responseLimitBytes: runtimeLimits.response_bytes_max
     });
 
     sessions.set(session.id, session);
@@ -432,7 +463,13 @@ export function createClaudeProvider(options = {}) {
   }
 
   async function poll(request) {
-    return requireSession(request, "poll").snapshot();
+    const session = requireSession(request, "poll");
+    const afterRevision = request?.after_revision ?? request?.afterRevision ?? null;
+    const waitSeconds = request?.wait_seconds ?? request?.waitSeconds ?? 0;
+    return session.poll({
+      afterRevision,
+      waitMs: Math.max(0, Math.min(Number(waitSeconds) || 0, 30)) * 1000
+    });
   }
 
   async function send(request) {
@@ -453,14 +490,14 @@ export function createClaudeProvider(options = {}) {
 
   async function cancel(request) {
     const session = requireSession(request, "cancel");
-    session.cancel();
+    await session.cancel();
     return session.snapshot();
   }
 
   async function close(request = null) {
     if (request === null) {
       for (const session of sessions.values()) {
-        if (!session.terminal) session.cancel();
+        if (!session.terminal) await session.cancel();
         session.release();
         released.add(session.id);
       }
@@ -479,6 +516,7 @@ export function createClaudeProvider(options = {}) {
         message: "Retained state may only be released after the provider child reaches a terminal state."
       });
     }
+    await session.poll();
     session.release();
     const snapshot = session.snapshot();
     sessions.delete(session.id);
@@ -487,7 +525,7 @@ export function createClaudeProvider(options = {}) {
   }
 
   async function list() {
-    return [...sessions.values()].map((session) => session.snapshot());
+    return {sessions: await Promise.all([...sessions.values()].map((session) => session.poll()))};
   }
 
   return Object.freeze({ cancel, close, health, list, poll, send, spawn });
@@ -526,7 +564,7 @@ function buildNativeCanaryPacket({cwd, model, timeoutSeconds}) {
       expected_behavior: [`Return exactly ${NATIVE_CANARY_MARKER}.`],
       diff_constraints: ["No files change."]
     },
-    forbidden_actions: ["read files", "edit files", "commit", "merge", "push", "publish", "deploy"],
+    forbidden_actions: ["read files", "edit files", "commit", "merge", "push", "publish", "deploy", "credential changes"],
     output: {required_statuses: ["DONE", "ABORTED"], require_verification_evidence: true}
   };
 }

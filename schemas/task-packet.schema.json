@@ -21,7 +21,7 @@
     "output"
   ],
   "properties": {
-    "packet_version": {"const": 1},
+    "packet_version": {"enum": [1, 2]},
     "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
     "task_level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
     "mode": {"enum": ["SOLVE", "EXECUTE"]},
@@ -91,12 +91,44 @@
         "network_required": {"type": "boolean"}
       }
     },
+    "dispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "max_wait_seconds", "review_of"],
+      "properties": {
+        "profile": {"enum": ["fast", "standard", "rigorous"]},
+        "max_wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
+        "review_of": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["packet_digest", "session_id"],
+          "properties": {
+            "packet_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "session_id": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "handoff_in": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": ["prior_session_id", "prior_packet_digest", "provider", "model", "operation", "cwd", "worktree"],
+      "properties": {
+        "prior_session_id": {"type": "string", "minLength": 1},
+        "prior_packet_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "provider": {"enum": ["claude-code", "grok-build"]},
+        "model": {"type": "string", "minLength": 1},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+        "cwd": {"type": "string", "minLength": 1},
+        "worktree": {"type": ["string", "null"]}
+      }
+    },
     "budget": {
       "type": "object",
       "required": ["timeout_seconds", "continuation"],
       "properties": {
         "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 1800},
-        "continuation": {"enum": ["poll", "send", "restart-with-handoff"]}
+        "continuation": {"enum": ["poll", "restart-with-handoff"]}
       }
     },
     "acceptance": {
@@ -108,7 +140,19 @@
         "diff_constraints": {"type": "array", "items": {"type": "string"}}
       }
     },
-    "forbidden_actions": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "forbidden_actions": {
+      "type": "array",
+      "items": {"type": "string"},
+      "minItems": 6,
+      "allOf": [
+        {"contains": {"const": "commit"}},
+        {"contains": {"const": "merge"}},
+        {"contains": {"const": "push"}},
+        {"contains": {"const": "publish"}},
+        {"contains": {"const": "deploy"}},
+        {"contains": {"const": "credential changes"}}
+      ]
+    },
     "output": {
       "type": "object",
       "required": ["required_statuses", "require_verification_evidence"],
@@ -117,5 +161,11 @@
         "require_verification_evidence": {"const": true}
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"packet_version": {"const": 2}}},
+      "then": {"required": ["dispatch"]}
+    }
+  ]
 }

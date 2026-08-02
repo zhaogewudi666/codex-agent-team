@@ -1,0 +1,39 @@
+export const REQUIRED_FORBIDDEN_ACTIONS = Object.freeze([
+  "commit",
+  "merge",
+  "push",
+  "publish",
+  "deploy",
+  "credential changes"
+]);
+
+export const DISPATCH_PROFILES = Object.freeze({
+  fast: Object.freeze({timeout_seconds_max: 300, max_wait_seconds: 30, response_bytes_max: 16 * 1024, allow_worker: false}),
+  standard: Object.freeze({timeout_seconds_max: 900, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true}),
+  rigorous: Object.freeze({timeout_seconds_max: 1800, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true})
+});
+
+export const RESULT_LIMITS = Object.freeze({
+  response_bytes: 64 * 1024,
+  fast_response_bytes: 16 * 1024,
+  changed_paths: 256,
+  evidence_items: 128,
+  evidence_item_bytes: 2 * 1024,
+  mcp_text_bytes: 128 * 1024,
+  event_items: 256,
+  event_bytes: 64 * 1024,
+  observed_paths: 10_000,
+  porcelain_bytes: 8 * 1024 * 1024
+});
+
+export const SUPPORTED_CONTINUATIONS = Object.freeze(["poll", "restart-with-handoff"]);
+
+export const CONTRACT_CAPABILITIES = Object.freeze({
+  packet_versions: Object.freeze([1, 2]),
+  result_version: 2,
+  required_forbidden_actions: REQUIRED_FORBIDDEN_ACTIONS,
+  dispatch_profiles: DISPATCH_PROFILES,
+  continuations: SUPPORTED_CONTINUATIONS,
+  session_continuable: false,
+  limits: RESULT_LIMITS
+});

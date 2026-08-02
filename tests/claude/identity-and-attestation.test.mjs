@@ -44,8 +44,8 @@ test("every snapshot carries the frozen attestation with zero inherited MCP serv
   assert.deepEqual(completed.attestation, spawned.attestation);
 
   const listed = await provider.list();
-  assert.equal(listed.length, 1);
-  assert.equal(listed[0].attestation.inherited_mcp_count, 0);
+  assert.equal(listed.sessions.length, 1);
+  assert.equal(listed.sessions[0].attestation.inherited_mcp_count, 0);
 });
 
 test("the requested model is used verbatim with no environment or option fallback", async (t) => {

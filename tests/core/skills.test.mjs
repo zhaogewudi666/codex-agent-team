@@ -13,3 +13,15 @@ test("workflow skills keep Codex in control and prohibit a second scheduler", as
     assert.match(body, /no second scheduler|do not create a second scheduler/i);
   }
 });
+
+test("workflow skills route by measurable profiles and restart handoffs", async () => {
+  const orchestration = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+  const delegation = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+
+  for (const profile of ["Fast", "Standard", "Rigorous"]) assert.match(orchestration, new RegExp(profile));
+  assert.match(orchestration, /TTVR/);
+  assert.match(orchestration, /revision/i);
+  assert.match(delegation, /restart-with-handoff/);
+  assert.match(delegation, /send.*always.*reject|always.*reject.*send/is);
+  assert.match(delegation, /agent_team_validate_packet/);
+});

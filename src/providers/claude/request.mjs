@@ -6,6 +6,7 @@
 
 import { isAbsolute } from "node:path";
 
+import { ContractError, validateTaskPacket } from "../../contract/index.mjs";
 import {
   DEFAULT_IDENTITY,
   FACADE_DIGEST_PATTERN,
@@ -103,6 +104,23 @@ export async function planSpawn(request, { identity: rawIdentity }) {
       remediation: REMEDIATION.packet,
       message: "spawn requires a validated task packet."
     });
+  }
+
+  try {
+    validateTaskPacket(request.packet);
+  } catch (error) {
+    if (error instanceof ContractError) {
+      const pathBoundary = error.details?.errors?.some((entry) => entry.code === "owned_path_invalid") === true;
+      throw fail({
+        errorClass: pathBoundary ? "path_boundary" : "configuration",
+        operation,
+        providerErrorCode: "packet_invalid",
+        safeParameterKeys: ["packet"],
+        remediation: REMEDIATION.packet,
+        message: error.message
+      });
+    }
+    throw error;
   }
 
   if (operation === null) {

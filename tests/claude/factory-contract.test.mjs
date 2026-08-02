@@ -50,7 +50,7 @@ test("every contract method is asynchronous", async () => {
 
   const listed = provider.list();
   assert.ok(listed instanceof Promise, "list() must be asynchronous");
-  assert.deepEqual(await listed, [], "list() starts empty");
+  assert.deepEqual(await listed, {sessions: []}, "list() starts empty");
 
   for (const method of ["poll", "send", "cancel", "close"]) {
     const result = provider[method]({ sessionId: "unknown-session" });

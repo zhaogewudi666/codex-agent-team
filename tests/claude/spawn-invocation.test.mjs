@@ -122,8 +122,7 @@ test("read-only operations receive a read-only tool allowlist", async (t) => {
     const provider = await createProviderUnderTest({ cli });
     const packet = buildTaskPacket({
       cwd: workspace.main,
-      operation,
-      allowFileEdits: true // an over-permissive packet must not widen a read-only operation
+      operation
     });
 
     const snapshot = await provider.spawn({ packet, operation });

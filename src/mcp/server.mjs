@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 
-import {realpathSync} from "node:fs";
+import {readFileSync, realpathSync} from "node:fs";
 import { createInterface } from "node:readline";
 import {fileURLToPath} from "node:url";
 import {loadBuildInfo} from "../shared/build-info.mjs";
-import {buildWorkerPacket} from "../contract/index.mjs";
+import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../contract/index.mjs";
+import {summarizeMcpValue} from "../contract/result.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
+const TASK_PACKET_SCHEMA = JSON.parse(readFileSync(new URL("../../schemas/task-packet.schema.json", import.meta.url), "utf8"));
 
 const inputSchema = (properties, required = []) => ({
   type: "object",
@@ -16,7 +18,7 @@ const inputSchema = (properties, required = []) => ({
   required
 });
 const taskProperties = {
-  packet: {type: "object", description: "A frozen task packet conforming to schemas/task-packet.schema.json."}
+  packet: {...TASK_PACKET_SCHEMA, description: "A frozen task packet conforming to schemas/task-packet.schema.json."}
 };
 const workerProperties = {
   ...taskProperties,
@@ -26,10 +28,11 @@ const sessionProperties = {session_id: {type: "string", minLength: 1}};
 
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({})},
+  {name: "agent_team_validate_packet", description: "Validate and digest a frozen task packet without starting a provider.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
-  {name: "claude_poll", description: "Poll a Claude Code session.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer"}, wait_seconds: {type: "number"}}, ["session_id"])},
-  {name: "claude_send", description: "Continue a continuable Claude Code session.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
+  {name: "claude_poll", description: "Poll a Claude Code session, optionally waiting for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
+  {name: "claude_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "claude_cancel", description: "Cancel a Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "claude_close", description: "Close a terminal Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(taskProperties, ["packet"])},
@@ -38,8 +41,8 @@ export const TOOL_DEFINITIONS = [
   {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
-  {name: "grok_poll", description: "Poll a Grok Build ACP session.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer"}, wait_seconds: {type: "number"}}, ["session_id"])},
-  {name: "grok_send", description: "Continue a continuable Grok Build ACP session.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
+  {name: "grok_poll", description: "Poll a Grok Build ACP session, optionally waiting for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
+  {name: "grok_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])}
 ];
@@ -51,6 +54,8 @@ function sanitizeError(error) {
   const payload = error?.payload && typeof error.payload === "object" ? error.payload : {};
   const providerCode = Number.isInteger(error?.code)
     ? error.code
+    : typeof error?.code === "string"
+      ? sanitizeText(error.code)
     : typeof payload.provider_error_code === "string"
       ? sanitizeText(payload.provider_error_code)
       : null;
@@ -72,12 +77,13 @@ function sanitizeError(error) {
 }
 
 const textResult = (value, isError = false) => ({
-  content: [{type: "text", text: JSON.stringify(value, null, 2)}],
+  content: [{type: "text", text: JSON.stringify(summarizeMcpValue(value), null, 2)}],
   ...(isError ? {isError: true} : {})
 });
 
 const route = (name) => {
   if (name === "agent_team_health") return {provider: null, method: "health", operation: "health"};
+  if (name === "agent_team_validate_packet") return {provider: null, method: "validate", operation: "validate"};
   const provider = name.startsWith("claude_") ? "claude" : name.startsWith("grok_") ? "grok" : null;
   if (!provider) return null;
   const suffix = name.slice(provider.length + 1);
@@ -106,7 +112,10 @@ export function createMcpServer({claude, grok, buildInfo}) {
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
     if (target.method === "health") {
       const [claudeHealth, grokHealth] = await Promise.all([claude.health(), grok.health()]);
-      return {build: buildInfo, providers: {claude: claudeHealth, grok: grokHealth}};
+      return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
+    }
+    if (target.method === "validate") {
+      return inspectTaskPacket(args.packet);
     }
     const provider = providers[target.provider];
     let request = args;

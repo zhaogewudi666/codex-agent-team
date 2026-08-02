@@ -2,6 +2,22 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, normalize, relative, resolve } from "node:path";
 
+import {
+  CONTRACT_CAPABILITIES,
+  DISPATCH_PROFILES,
+  REQUIRED_FORBIDDEN_ACTIONS,
+  RESULT_LIMITS,
+  SUPPORTED_CONTINUATIONS
+} from "./constants.mjs";
+
+export {
+  CONTRACT_CAPABILITIES,
+  DISPATCH_PROFILES,
+  REQUIRED_FORBIDDEN_ACTIONS,
+  RESULT_LIMITS,
+  SUPPORTED_CONTINUATIONS
+};
+
 const PRIVILEGED_GRANTS = [
   "allow_local_commit",
   "allow_merge",
@@ -48,73 +64,142 @@ const normalizeOwnedPath = (value) => {
 const pathsOverlap = (left, right) =>
   left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 
+const changedPathIsOwned = (owned, changed) =>
+  changed === owned || changed.startsWith(`${owned}/`);
+
 const clone = (value) => structuredClone(value);
 
-export function validateTaskPacket(input) {
-  const packet = requireObject(input, "packet");
-  if (packet.packet_version !== 1) throw new ContractError("packet_version must be 1");
-  requireString(packet.task_id, "task_id");
-  if (!["L0", "L1", "L2", "L3", "L4"].includes(packet.task_level)) {
-    throw new ContractError("unsupported task_level");
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
   }
-  if (!["SOLVE", "EXECUTE"].includes(packet.mode)) throw new ContractError("unsupported mode");
-  requireString(packet.objective, "objective");
+  return JSON.stringify(value);
+}
 
-  const repository = requireObject(packet.repository, "repository");
-  if (!isAbsolute(requireString(repository.cwd, "repository.cwd"))) {
-    throw new ContractError("repository.cwd must be absolute");
-  }
-  requireString(repository.base_ref, "repository.base_ref");
-  if (!/^[0-9a-f]{40,64}$/.test(repository.base_sha || "")) {
-    throw new ContractError("repository.base_sha must be a full hex object id");
-  }
+export function computePacketDigest(packet) {
+  return createHash("sha256")
+    .update("codex-agent-team/packet/v2\0")
+    .update(canonicalJson(packet))
+    .digest("hex");
+}
 
-  const ownership = requireObject(packet.ownership, "ownership");
+const diagnostic = (code, path, message, remediation) => ({code, path, message, remediation});
+
+export function inspectTaskPacket(input) {
+  const errors = [];
+  const warnings = [];
+  const add = (condition, code, path, message, remediation = "Correct the task packet before dispatch.") => {
+    if (condition) errors.push(diagnostic(code, path, message, remediation));
+  };
+  const packet = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const packetVersion = packet.packet_version;
+  add(![1, 2].includes(packetVersion), "packet_version_unsupported", "/packet_version", "packet_version must be 1 or 2.");
+  add(typeof packet.task_id !== "string" || !packet.task_id.trim(), "required_string", "/task_id", "task_id must be a non-empty string.");
+  add(!["L0", "L1", "L2", "L3", "L4"].includes(packet.task_level), "enum_invalid", "/task_level", "task_level is unsupported.");
+  add(!["SOLVE", "EXECUTE"].includes(packet.mode), "enum_invalid", "/mode", "mode must be SOLVE or EXECUTE.");
+  add(typeof packet.objective !== "string" || !packet.objective.trim(), "required_string", "/objective", "objective must be a non-empty string.");
+
+  const repository = packet.repository && typeof packet.repository === "object" ? packet.repository : {};
+  add(typeof repository.cwd !== "string" || !isAbsolute(repository.cwd), "absolute_path_required", "/repository/cwd", "repository.cwd must be absolute.");
+  add(typeof repository.base_ref !== "string" || !repository.base_ref.trim(), "required_string", "/repository/base_ref", "repository.base_ref must be a non-empty string.");
+  add(!/^[0-9a-f]{40,64}$/.test(repository.base_sha || ""), "object_id_malformed", "/repository/base_sha", "repository.base_sha must be a full hexadecimal object id.");
+
+  const ownership = packet.ownership && typeof packet.ownership === "object" ? packet.ownership : {};
   for (const key of ["owned_paths", "frozen_paths", "forbidden_paths", "core_seams"]) {
-    if (!Array.isArray(ownership[key])) throw new ContractError(`ownership.${key} must be an array`);
+    add(!Array.isArray(ownership[key]), "array_required", `/ownership/${key}`, `ownership.${key} must be an array.`);
   }
-  ownership.owned_paths.map(normalizeOwnedPath);
+  if (Array.isArray(ownership.owned_paths)) {
+    for (const [index, value] of ownership.owned_paths.entries()) {
+      try {
+        normalizeOwnedPath(value);
+      } catch (error) {
+        errors.push(diagnostic("owned_path_invalid", `/ownership/owned_paths/${index}`, error.message, "Use a repository-relative path without traversal."));
+      }
+    }
+  }
 
-  const grants = requireObject(packet.worker_grants, "worker_grants");
+  const grants = packet.worker_grants && typeof packet.worker_grants === "object" ? packet.worker_grants : {};
   for (const key of PRIVILEGED_GRANTS) {
-    if (grants[key] !== false) throw new ContractError(`${key} must remain false`);
+    add(grants[key] !== false, "privileged_grant", `/worker_grants/${key}`, `${key} must remain false.`);
   }
 
-  const environment = requireObject(packet.environment, "environment");
-  if (!PROVIDERS.has(environment.provider)) throw new ContractError("unsupported provider");
-  requireString(environment.model, "environment.model");
+  const environment = packet.environment && typeof packet.environment === "object" ? packet.environment : {};
+  add(!PROVIDERS.has(environment.provider), "provider_unsupported", "/environment/provider", "environment.provider is unsupported.");
+  add(typeof environment.model !== "string" || !environment.model.trim(), "required_string", "/environment/model", "environment.model must be a non-empty string.");
   const writing = grants.allow_file_edits === true || environment.operation === WRITE_OPERATION;
-  if (writing) {
-    if (grants.allow_file_edits !== true || environment.operation !== WRITE_OPERATION) {
-      throw new ContractError("writing grants and operation must agree");
+  add(writing && (grants.allow_file_edits !== true || environment.operation !== WRITE_OPERATION), "grants_conflict", "/worker_grants/allow_file_edits", "Writing grants and operation must agree.");
+  add(writing && !isAbsolute(repository.worktree || ""), "worktree_required", "/repository/worktree", "Writing packets require an absolute linked worktree.");
+  add(writing && (!Array.isArray(ownership.owned_paths) || ownership.owned_paths.length === 0), "owned_paths_empty", "/ownership/owned_paths", "Writing packets require non-empty owned paths.");
+  add(!writing && repository.worktree !== null, "worktree_forbidden", "/repository/worktree", "Read-only packets must not carry a worktree.");
+
+  const interfaces = packet.interfaces && typeof packet.interfaces === "object" ? packet.interfaces : {};
+  add(!/^[0-9a-f]{64}$/.test(interfaces.digest || ""), "digest_malformed", "/interfaces/digest", "interfaces.digest must be SHA-256.");
+
+  const budget = packet.budget && typeof packet.budget === "object" ? packet.budget : {};
+  add(!Number.isInteger(budget.timeout_seconds) || budget.timeout_seconds < 30 || budget.timeout_seconds > 1800, "timeout_invalid", "/budget/timeout_seconds", "budget.timeout_seconds must be between 30 and 1800.");
+  add(budget.continuation === "send", "continuation_send_unsupported", "/budget/continuation", "In-session send is unsupported; use poll or restart-with-handoff.");
+  add(budget.continuation !== "send" && !SUPPORTED_CONTINUATIONS.includes(budget.continuation), "continuation_unsupported", "/budget/continuation", "Unsupported continuation mode.");
+
+  const missingForbidden = !Array.isArray(packet.forbidden_actions)
+    ? REQUIRED_FORBIDDEN_ACTIONS
+    : REQUIRED_FORBIDDEN_ACTIONS.filter((action) => !packet.forbidden_actions.includes(action));
+  add(missingForbidden.length > 0, "forbidden_actions_incomplete", "/forbidden_actions", `forbidden_actions is missing: ${missingForbidden.join(", ")}.`);
+
+  const profileName = packetVersion === 2 ? packet.dispatch?.profile : null;
+  const profile = DISPATCH_PROFILES[profileName];
+  add(packetVersion === 2 && !profile, "dispatch_profile_invalid", "/dispatch/profile", "dispatch.profile must be fast, standard, or rigorous.");
+  add(packetVersion === 2 && Boolean(profile && writing && !profile.allow_worker), "dispatch_profile_conflict", "/dispatch/profile", `${profileName} cannot run a worker operation.`);
+  add(packetVersion === 2 && Boolean(profile && Number.isInteger(budget.timeout_seconds) && budget.timeout_seconds > profile.timeout_seconds_max), "dispatch_profile_conflict", "/budget/timeout_seconds", `${profileName} timeout exceeds its maximum.`);
+  add(packetVersion === 2 && (!Number.isInteger(packet.dispatch?.max_wait_seconds) || packet.dispatch.max_wait_seconds < 0 || packet.dispatch.max_wait_seconds > 30), "dispatch_wait_invalid", "/dispatch/max_wait_seconds", "dispatch.max_wait_seconds must be between 0 and 30.");
+
+  const handoff = packet.handoff_in;
+  add(packetVersion !== 2 && handoff != null, "handoff_version_invalid", "/handoff_in", "handoff_in requires packet_version 2.");
+  if (handoff != null) {
+    add(typeof handoff !== "object" || Array.isArray(handoff), "handoff_invalid", "/handoff_in", "handoff_in must be an object or null.");
+    if (handoff && typeof handoff === "object" && !Array.isArray(handoff)) {
+      add(typeof handoff.prior_session_id !== "string" || !handoff.prior_session_id, "handoff_invalid", "/handoff_in/prior_session_id", "handoff prior_session_id is required.");
+      add(!/^[0-9a-f]{64}$/.test(handoff.prior_packet_digest || ""), "handoff_invalid", "/handoff_in/prior_packet_digest", "handoff prior_packet_digest must be SHA-256.");
+      const identity = {
+        provider: environment.provider,
+        model: environment.model,
+        operation: environment.operation,
+        cwd: repository.cwd,
+        worktree: repository.worktree ?? null
+      };
+      for (const [key, expected] of Object.entries(identity)) {
+        add(handoff[key] !== expected, "handoff_mismatch", `/handoff_in/${key}`, `handoff ${key} does not match the new packet identity.`, "Start a new packet with a handoff from the same provider, model, operation, cwd, and worktree.");
+      }
     }
-    if (!isAbsolute(repository.worktree || "")) {
-      throw new ContractError("writing packets require an absolute linked worktree");
-    }
-    if (ownership.owned_paths.length === 0) {
-      throw new ContractError("writing packets require non-empty owned paths");
-    }
-  } else if (repository.worktree !== null) {
-    throw new ContractError("read-only packets must not carry a worktree");
   }
 
-  const interfaces = requireObject(packet.interfaces, "interfaces");
-  if (!/^[0-9a-f]{64}$/.test(interfaces.digest || "")) {
-    throw new ContractError("interfaces.digest must be SHA-256");
+  const normalized = {
+    task_id: typeof packet.task_id === "string" ? packet.task_id : null,
+    provider: environment.provider ?? null,
+    model: environment.model ?? null,
+    operation: environment.operation ?? null,
+    profile: profileName ?? null,
+    owned_paths: Array.isArray(ownership.owned_paths) ? ownership.owned_paths.map(String) : [],
+    timeout_seconds: budget.timeout_seconds ?? null,
+    continuation: budget.continuation ?? null
+  };
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    packet_digest: computePacketDigest(packet),
+    normalized
+  };
+}
+
+export function validateTaskPacket(input) {
+  const inspected = inspectTaskPacket(input);
+  if (!inspected.valid) {
+    const error = new ContractError(inspected.errors[0].message, {code: "packet_invalid", errors: inspected.errors});
+    error.code = "packet_invalid";
+    throw error;
   }
-  const budget = requireObject(packet.budget, "budget");
-  if (!Number.isInteger(budget.timeout_seconds) || budget.timeout_seconds < 30 || budget.timeout_seconds > 1800) {
-    throw new ContractError("budget.timeout_seconds must be between 30 and 1800");
-  }
-  if (!Array.isArray(packet.forbidden_actions) || packet.forbidden_actions.length === 0) {
-    throw new ContractError("forbidden_actions must be non-empty");
-  }
-  for (const action of ["commit", "merge", "push", "publish", "deploy", "credential changes"]) {
-    if (!packet.forbidden_actions.includes(action)) {
-      throw new ContractError(`forbidden_actions must include ${action}`);
-    }
-  }
-  return packet;
+  return input;
 }
 
 export function buildWorkerPacket(input) {
@@ -122,6 +207,23 @@ export function buildWorkerPacket(input) {
   delete packet.orchestrator_authority;
   validateTaskPacket(packet);
   return packet;
+}
+
+export function resolvePacketRuntimeLimits(packet) {
+  const profile = packet?.packet_version === 2
+    ? DISPATCH_PROFILES[packet?.dispatch?.profile]
+    : null;
+  const declaredWait = packet?.packet_version === 2
+    ? Number(packet?.dispatch?.max_wait_seconds)
+    : 30;
+  return {
+    max_wait_seconds: Math.max(0, Math.min(
+      30,
+      Number.isFinite(declaredWait) ? declaredWait : 30,
+      profile?.max_wait_seconds ?? 30
+    )),
+    response_bytes_max: profile?.response_bytes_max ?? RESULT_LIMITS.response_bytes
+  };
 }
 
 export function computeInterfaceDigest(entries, summary) {
@@ -167,6 +269,41 @@ export function validatePlan(packets) {
     }
   }
   return validated;
+}
+
+export function inspectPlan(packets) {
+  if (!Array.isArray(packets) || packets.length === 0) {
+    return {valid: false, packets: [], overlaps: [], errors: [diagnostic("plan_empty", "", "plan must contain tasks", "Provide at least one task packet.")]};
+  }
+  const inspectedPackets = packets.map((packet) => inspectTaskPacket(packet));
+  const overlaps = [];
+  const writers = packets.filter((packet) => packet?.worker_grants?.allow_file_edits === true);
+  for (let leftIndex = 0; leftIndex < writers.length; leftIndex += 1) {
+    const left = writers[leftIndex];
+    for (const right of writers.slice(leftIndex + 1)) {
+      for (const leftPath of left.ownership?.owned_paths ?? []) {
+        for (const rightPath of right.ownership?.owned_paths ?? []) {
+          let normalizedLeft;
+          let normalizedRight;
+          try {
+            normalizedLeft = normalizeOwnedPath(leftPath);
+            normalizedRight = normalizeOwnedPath(rightPath);
+          } catch {
+            continue;
+          }
+          if (pathsOverlap(normalizedLeft, normalizedRight)) {
+            overlaps.push({left: left.task_id, right: right.task_id, path: `${normalizedLeft} <> ${normalizedRight}`});
+          }
+        }
+      }
+    }
+  }
+  return {
+    valid: inspectedPackets.every((packet) => packet.valid) && overlaps.length === 0,
+    packets: inspectedPackets,
+    overlaps,
+    errors: inspectedPackets.flatMap((packet) => packet.errors)
+  };
 }
 
 export function acquireLease(leases, packet, sessionId) {
@@ -261,10 +398,26 @@ export function validateWorkerResult(packet, result) {
     throw new ContractError("read-only result contains changed paths");
   }
   if (packet.worker_grants.allow_file_edits) {
+    const outsidePaths = [];
     for (const changedPath of result.changed_paths) {
       const normalized = normalizeOwnedPath(changedPath);
-      if (!packet.ownership.owned_paths.some((owned) => pathsOverlap(normalizeOwnedPath(owned), normalized))) {
-        throw new ContractError(`changed path is outside ownership: ${changedPath}`);
+      if (!packet.ownership.owned_paths.some((owned) => changedPathIsOwned(normalizeOwnedPath(owned), normalized))) {
+        outsidePaths.push(changedPath);
+      }
+    }
+    if (outsidePaths.length > 0) {
+      if (result.intake_status !== "rejected" || result.accepted !== false || result.status !== "failed") {
+        throw new ContractError(`changed path is outside ownership: ${outsidePaths[0]}`);
+      }
+      const violationPaths = new Set(
+        (Array.isArray(result.violations) ? result.violations : [])
+          .filter((violation) => violation?.code === "outside_owned_path")
+          .map((violation) => violation.path)
+      );
+      for (const changedPath of outsidePaths) {
+        if (!violationPaths.has(changedPath)) {
+          throw new ContractError(`outside-owned path lacks an intake violation: ${changedPath}`);
+        }
       }
     }
   }

@@ -14,6 +14,10 @@ task database, queue service, daemon, or orchestration UI.
 Use Codex directly for small changes, shared core seams, integration, and final
 verification. Delegate only when the expected implementation or independent
 review benefit is larger than dispatch, bootstrap, review, and merge overhead.
+Optimize measured TTVR (time from dispatch-ready to a Codex-verified result),
+not worker count. A small task that makes a worker reread the whole repository
+is slower than direct Codex work. Give implementation workers the failing test,
+the frozen seam, the exact target files, and the smallest required read set.
 
 Parallel writing is allowed only when all of these are true:
 
@@ -31,15 +35,32 @@ Parallel writing is allowed only when all of these are true:
 2. Classify work from L0 architecture through L4 integration/publication.
 3. Freeze interfaces and calculate read/write sets.
 4. Run `agent_team_health`; stop on stale activation or capability mismatch.
-5. Create one task packet per external worker with the public JSON Schema.
+5. Create one task packet per external worker and run
+   `agent_team_validate_packet` before dispatch.
 6. Acquire one ownership lease per writing packet.
 7. Dispatch independent nodes concurrently. Keep core seams under Codex.
-8. Poll boundedly. A timeout never releases a lease.
+8. Poll with `after_revision` and bounded `wait_seconds`; consume incremental
+   events instead of repeatedly requesting accumulated snapshots. A timeout
+   never releases a lease.
 9. Intake each result independently: inspect the exact worktree, recompute
    digests, run required tests, and reject out-of-scope changes.
 10. Obtain independent task review for material R3 work.
 11. Codex integrates one branch at a time and runs the full exact-tree suite.
 12. Publication remains a separately bound Codex action.
+
+## Dispatch profiles
+
+- **Fast**: read-only question, challenge, or narrow review. Prefer one bounded
+  worker, a short packet, and focused evidence; no worker writes.
+- **Standard**: one isolated writer with frozen owned paths, a prewritten red
+  test, baseline-relative worktree observation, and one independent intake.
+- **Rigorous**: material core or multiple disjoint writers. Freeze interfaces
+  first, validate the plan for overlap, cross-review provider lanes, and run the
+  full exact-tree suite before acceptance.
+
+Profiles control effort and verification depth only. They never expand grants,
+change provider identity, or create a scheduler. Record timing and poll/output
+overhead before claiming that a workflow is faster.
 
 ## Routing
 

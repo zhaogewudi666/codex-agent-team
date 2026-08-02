@@ -37,7 +37,7 @@ must accept these optional injection points so contract tests stay hermetic:
 - `spawn({ packet, operation, confirmWriteScope? })`
 - `poll({ sessionId })`, `send({ sessionId, message })`, `cancel({ sessionId })`,
   `close({ sessionId })`
-- `list()` resolves to an array of retained snapshots
+- `list()` resolves to `{sessions: [...]}` with retained snapshots
 - Every snapshot validates against `schemas/worker-result.schema.json`
 - `health()` resolves (never throws) to
   `{ provider, available, provider_version, protocol, inherited_mcp_count, error }`

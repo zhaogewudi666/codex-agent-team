@@ -99,7 +99,7 @@ test("native health runs a bounded authenticated canary with the exact model and
   assert.equal(health.native_canary.attestation.model, CLAUDE_MODEL);
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
   assert.equal(cli.launches.length, 2);
-  assert.deepEqual(await provider.list(), []);
+  assert.deepEqual(await provider.list(), {sessions: []});
 });
 
 test("provider maps release buildInfo into every Claude attestation", async () => {
@@ -124,7 +124,7 @@ test("provider maps release buildInfo into every Claude attestation", async () =
     environment: {provider: "claude-code", model: CLAUDE_MODEL, operation: "readonly", bootstrap_commands: [], network_required: false},
     budget: {timeout_seconds: 30, continuation: "poll"},
     acceptance: {commands: [], expected_behavior: [], diff_constraints: []},
-    forbidden_actions: [],
+    forbidden_actions: ["commit", "merge", "push", "publish", "deploy", "credential changes"],
     output: {required_statuses: ["DONE"], require_verification_evidence: true}
   };
 

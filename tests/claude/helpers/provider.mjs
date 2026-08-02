@@ -65,6 +65,17 @@ export async function createProviderUnderTest({ cli, identity = TEST_IDENTITY, .
   return createClaudeProvider({
     launchProcess: cli ? cli.launchProcess : undefined,
     identity,
+    worktreeObserverFactory: () => ({
+      captureBaseline: async () => ({observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}}),
+      captureFinal: async () => ({
+        changed_paths: [],
+        owned_changes: [],
+        outside_owned_changes: [],
+        records: [],
+        remaining_risks: [],
+        stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}
+      })
+    }),
     ...rest
   });
 }

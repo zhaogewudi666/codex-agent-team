@@ -1,6 +1,6 @@
 {
   "name": "codex-agent-team",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "A Codex-led, contract-driven team runtime for Claude Code and Grok.",
@@ -12,8 +12,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "test:unit": "node --test tests/unit",
-    "test:integration": "node --test tests/integration",
+    "test:unit": "node --test tests/unit/public-contract.test.mjs",
+    "test:integration": "node --test tests/integration/plugin-manifest.test.mjs tests/integration/release-metadata.test.mjs",
     "doctor": "node scripts/agent-team.mjs doctor",
     "validate:plugin": "node scripts/validate-plugin.mjs",
     "build:release": "node scripts/build-release.mjs",

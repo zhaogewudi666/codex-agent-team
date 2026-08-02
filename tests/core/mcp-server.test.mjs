@@ -63,6 +63,7 @@ test("MCP surface contains only the approved tools", async () => {
   const response = await server.handle({jsonrpc: "2.0", id: 1, method: "tools/list", params: {}});
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
     "agent_team_health",
+    "agent_team_validate_packet",
     "claude_spawn_readonly",
     "claude_spawn_worker",
     "claude_poll",
@@ -83,6 +84,79 @@ test("MCP surface contains only the approved tools", async () => {
   for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
     assert.ok(tool.inputSchema.required.includes("packet"), `${tool.name} must require a frozen task packet`);
   }
+});
+
+test("MCP validates a packet without dispatching a provider", async () => {
+  let spawnCalls = 0;
+  const claude = fakeProvider("claude-code");
+  const grok = fakeProvider("grok-build");
+  claude.spawn = async () => { spawnCalls += 1; };
+  grok.spawn = async () => { spawnCalls += 1; };
+  const server = createMcpServer({
+    claude,
+    grok,
+    buildInfo: {version: "0.2.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const invalid = packet("grok-build", "readonly");
+  invalid.packet_version = 2;
+  invalid.dispatch = {profile: "fast", max_wait_seconds: 30, review_of: null};
+  invalid.forbidden_actions = ["commit"];
+  invalid.budget.timeout_seconds = 9999;
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: {name: "agent_team_validate_packet", arguments: {packet: invalid}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+
+  assert.equal(payload.valid, false);
+  assert.deepEqual(payload.errors.map(({code}) => code), ["timeout_invalid", "forbidden_actions_incomplete", "dispatch_profile_conflict"]);
+  assert.match(payload.packet_digest, /^[0-9a-f]{64}$/);
+  assert.equal(Object.hasOwn(payload, "objective"), false);
+  assert.equal(spawnCalls, 0);
+});
+
+test("MCP health exposes the frozen runtime capabilities", async () => {
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.2.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+
+  assert.deepEqual(payload.contract.packet_versions, [1, 2]);
+  assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(payload.contract.session_continuable, false);
+  assert.deepEqual(payload.contract.required_forbidden_actions, ["commit", "merge", "push", "publish", "deploy", "credential changes"]);
+});
+
+test("MCP bounds oversized provider values as valid JSON", async () => {
+  const grok = fakeProvider("grok-build");
+  grok.poll = async () => ({session_id: "large", response: "x".repeat(256 * 1024)});
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok,
+    buildInfo: {version: "0.2.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "tools/call",
+    params: {name: "grok_poll", arguments: {session_id: "large"}}
+  });
+  const text = response.result.content[0].text;
+  const payload = JSON.parse(text);
+
+  assert.ok(Buffer.byteLength(text) <= 128 * 1024);
+  assert.equal(payload.truncated, true);
+  assert.match(payload.sha256, /^[0-9a-f]{64}$/);
 });
 
 test("MCP routes typed operations without changing provider identity", async () => {

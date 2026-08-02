@@ -14,6 +14,9 @@ import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { baseToolName, STATUS } from "./constants.mjs";
 import { buildErrorPayload, looksLikeAuthenticationFailure, redact, REMEDIATION, safeToken } from "./errors.mjs";
 import { buildUserMessage } from "./invocation.mjs";
+import {boundWorkerResult} from "../../contract/result.mjs";
+import {createHandoff} from "../../contract/handoff.mjs";
+import {createSessionCore} from "../../shared/session-core.mjs";
 
 const MAX_LINE_LENGTH = 1_048_576;
 const MAX_DIAGNOSTIC_LENGTH = 16_384;
@@ -62,16 +65,30 @@ export class ClaudeSession {
   #ownedRoots;
   #readRoot;
   #requiredAgentName;
+  #observer;
+  #observationPromise = null;
+  #core;
+  #packetDigest;
+  #continuation;
+  #responseLimitBytes;
+  #handoff = null;
 
-  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, killGraceMs }) {
+  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024 }) {
     this.id = id;
     this.operation = operation;
     this.attestation = Object.freeze({ ...attestation });
     this.status = STATUS.STARTING;
+    this.providerStatus = STATUS.STARTING;
     this.terminal = false;
     this.continuable = false;
     this.response = null;
     this.error = null;
+    this.intakeStatus = operation === "worker" ? "pending" : "not_applicable";
+    this.accepted = false;
+    this.violations = [];
+    this.changedPaths = [];
+    this.verificationEvidence = [];
+    this.remainingRisks = [];
 
     this.#child = child;
     this.#allowedTools = new Set(allowedTools.map(baseToolName).filter((name) => name.length > 0));
@@ -80,28 +97,67 @@ export class ClaudeSession {
       : [];
     this.#readRoot = canonicalizePathSync(attestation.cwd);
     this.#requiredAgentName = requiredAgentName;
+    this.#observer = observer;
+    this.#core = createSessionCore({
+      id,
+      budgetMs: Math.max(0, Number(timeoutSeconds) || 0) * 1000,
+      maxWaitMs: Math.max(0, Number(maxWaitSeconds) || 0) * 1000
+    });
+    this.#packetDigest = packetDigest;
+    this.#continuation = continuation;
+    this.#responseLimitBytes = Math.max(0, Number(responseLimitBytes) || 0);
     this.killGraceMs = killGraceMs;
     this.#attach();
     this.#armBudget(timeoutSeconds);
   }
 
   /** Immutable snapshot validating against schemas/worker-result.schema.json. */
-  snapshot() {
+  snapshot({compact = false, pollOutcome = null, events = null, resetRequired = false, includeHandoff = true} = {}) {
     const snapshot = {
       session_id: this.id,
       status: this.status,
+      revision: this.#core.revision,
+      provider_status: this.providerStatus,
+      intake_status: this.intakeStatus,
+      accepted: this.accepted,
+      violations: structuredClone(this.violations),
       terminal: this.terminal,
       continuable: this.continuable,
       attestation: { ...this.attestation },
-      changed_paths: [],
-      verification_evidence: [],
-      remaining_risks: [],
+      changed_paths: compact ? [] : [...this.changedPaths],
+      verification_evidence: compact ? [] : structuredClone(this.verificationEvidence),
+      remaining_risks: compact ? [] : [...this.remainingRisks],
+      timings: this.#core.timings,
+      overhead: this.#core.overhead,
       error: this.error ?? null
     };
-    if (typeof this.response === "string") {
+    if (!compact && typeof this.response === "string") {
       snapshot.response = this.response;
     }
-    return snapshot;
+    if (pollOutcome !== null) {
+      snapshot.poll_outcome = pollOutcome;
+      snapshot.events = structuredClone(events ?? []);
+      snapshot.reset_required = resetRequired;
+    }
+    if (includeHandoff && this.#handoff !== null) snapshot.handoff = structuredClone(this.#handoff);
+    return boundWorkerResult(snapshot, {responseLimitBytes: this.#responseLimitBytes});
+  }
+
+  async poll({afterRevision = null, waitMs = 0} = {}) {
+    if (afterRevision === null || afterRevision === undefined) {
+      await this.#settleObservation();
+      return this.snapshot();
+    }
+    const waited = await this.#core.waitForChange(afterRevision, waitMs);
+    await this.#settleObservation();
+    const incremental = this.#core.eventsSince(afterRevision);
+    const compact = waited.outcome === "not_modified";
+    return this.snapshot({
+      compact,
+      pollOutcome: waited.outcome,
+      events: incremental.events,
+      resetRequired: incremental.reset_required
+    });
   }
 
   /** Delivers a stream-json user turn to the provider child. */
@@ -110,14 +166,15 @@ export class ClaudeSession {
   }
 
   /** Idempotent terminal cancellation. */
-  cancel() {
+  async cancel() {
     if (this.terminal) {
+      await this.#settleObservation();
       return;
     }
-    this.status = STATUS.CANCELLED;
-    this.terminal = true;
-    this.continuable = false;
+    this.#setProviderStatus(STATUS.CANCELLED);
     this.#stop({ kill: true });
+    this.#beginFinalObservation();
+    await this.#settleObservation();
   }
 
   /**
@@ -126,10 +183,9 @@ export class ClaudeSession {
    * can never orphan a provider process.
    */
   release() {
-    this.status = STATUS.CLOSED;
-    this.terminal = true;
-    this.continuable = false;
+    this.#setProviderStatus(STATUS.CLOSED);
     this.#stop({ kill: true });
+    this.#core.release();
   }
 
   // -- wiring ------------------------------------------------------------
@@ -226,7 +282,7 @@ export class ClaudeSession {
     if (this.terminal) {
       return;
     }
-    this.status = STATUS.RUNNING;
+    this.#setProviderStatus(STATUS.RUNNING);
   }
 
   #fail(options) {
@@ -234,10 +290,9 @@ export class ClaudeSession {
       return;
     }
     this.error = buildErrorPayload({ operation: this.operation, method: "spawn", ...options });
-    this.status = STATUS.FAILED;
-    this.terminal = true;
-    this.continuable = false;
+    this.#setProviderStatus(STATUS.FAILED);
     this.#stop({ kill: true });
+    this.#beginFinalObservation();
   }
 
   #complete(text) {
@@ -246,10 +301,113 @@ export class ClaudeSession {
     }
     this.response = redact(typeof text === "string" ? text : "");
     this.error = null;
-    this.status = STATUS.COMPLETED;
-    this.terminal = true;
-    this.continuable = false;
+    this.verificationEvidence.push({kind: "provider_result", method: "stream-json/result"});
+    this.#core.bump("response", {available: true});
+    this.#setProviderStatus(STATUS.COMPLETED);
     this.#stop({ kill: true });
+    this.#beginFinalObservation();
+  }
+
+  #setProviderStatus(status) {
+    if (this.providerStatus === status) return;
+    this.providerStatus = status;
+    if (this.intakeStatus !== "rejected") this.status = status;
+    this.terminal = [STATUS.COMPLETED, STATUS.FAILED, STATUS.CANCELLED, STATUS.CLOSED].includes(status);
+    this.continuable = false;
+    this.#core.bump("status", {status});
+    if (this.operation !== "worker" && status === STATUS.COMPLETED) {
+      this.accepted = true;
+    }
+  }
+
+  #beginFinalObservation() {
+    if (this.#observationPromise !== null) return;
+    if (this.operation !== "worker") {
+      this.#observationPromise = Promise.resolve();
+      return;
+    }
+    if (!this.#observer) {
+      this.#observationPromise = Promise.resolve().then(() => this.#rejectObservation(
+        "observation_unavailable",
+        "Worktree observation is unavailable for this worker."
+      ));
+      return;
+    }
+    this.#observationPromise = Promise.resolve(this.#observer.captureFinal())
+      .then((observation) => this.#applyObservation(observation))
+      .catch((error) => this.#rejectObservation(
+        error?.code || "observation_failed",
+        "Worktree observation failed; the worker result cannot be accepted."
+      ));
+  }
+
+  #applyObservation(observation) {
+    this.changedPaths = Array.isArray(observation?.changed_paths) ? observation.changed_paths.map(String) : [];
+    this.remainingRisks = Array.isArray(observation?.remaining_risks) ? observation.remaining_risks.map(String) : [];
+    const stats = observation?.stats || {};
+    this.#core.recordPollResult({
+      observationMs: stats.observation_ms,
+      hashedFiles: stats.hashed_files,
+      hashedBytes: stats.hashed_bytes
+    });
+    this.verificationEvidence.push({
+      method: "worktree-observer",
+      observed_paths: this.changedPaths.length,
+      hashed_files: Math.max(0, Number(stats.hashed_files) || 0),
+      hashed_bytes: Math.max(0, Number(stats.hashed_bytes) || 0)
+    });
+    const outside = Array.isArray(observation?.outside_owned_changes)
+      ? observation.outside_owned_changes.map(String).sort()
+      : [];
+    if (outside.length > 0) {
+      this.intakeStatus = "rejected";
+      this.accepted = false;
+      this.status = STATUS.FAILED;
+      this.violations = outside.map((path) => ({
+        code: "outside_owned_path",
+        path,
+        message: "The worktree changed outside the frozen owned paths."
+      }));
+    } else if (this.providerStatus === STATUS.COMPLETED) {
+      this.intakeStatus = "accepted";
+      this.accepted = true;
+      this.status = STATUS.COMPLETED;
+      this.violations = [];
+    }
+    this.#core.bump("intake", {status: this.intakeStatus, accepted: this.accepted});
+  }
+
+  #rejectObservation(code, message) {
+    this.intakeStatus = "rejected";
+    this.accepted = false;
+    this.status = STATUS.FAILED;
+    this.violations = [{code: String(code), message}];
+    this.error = buildErrorPayload({
+      errorClass: "provider",
+      operation: this.operation,
+      method: "result/intake",
+      providerErrorCode: safeToken(code),
+      safeParameterKeys: ["packet.ownership.owned_paths"],
+      remediation: "Restore worktree observation and start a new packet-bound worker.",
+      message
+    });
+    this.#core.bump("intake", {status: "rejected", accepted: false});
+  }
+
+  async #settleObservation() {
+    if (this.terminal) this.#beginFinalObservation();
+    await this.#observationPromise;
+    this.#ensureHandoff();
+  }
+
+  #ensureHandoff() {
+    if (!this.terminal || this.#continuation !== "restart-with-handoff" || this.#handoff !== null) return;
+    if (!/^[0-9a-f]{64}$/.test(this.#packetDigest || "")) return;
+    this.#handoff = createHandoff({
+      packetDigest: this.#packetDigest,
+      snapshot: this.snapshot({includeHandoff: false})
+    });
+    this.#core.bump("handoff_ready", {available: true});
   }
 
   // -- stream handling ---------------------------------------------------
@@ -456,7 +614,7 @@ export class ClaudeSession {
       updatedInput: typeof request.input === "object" && request.input !== null ? request.input : {}
     });
     if (!this.terminal) {
-      this.status = STATUS.WAITING_PERMISSION;
+      this.#setProviderStatus(STATUS.WAITING_PERMISSION);
     }
   }
 

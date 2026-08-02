@@ -31,20 +31,34 @@ base SHA, cwd/worktree, owned/frozen/forbidden paths, interface digest, exact
 provider/model/operation, bounded timeout, acceptance commands, and output
 contract.
 
+Run `agent_team_validate_packet` before provider dispatch. Prefer packet v2 and
+set `dispatch.profile` to `fast`, `standard`, or `rigorous`. A worker packet
+should name the exact failing test, frozen shared APIs, editable files, and
+explicit exclusions. Do not make a worker rediscover an already-frozen design.
+
 The serialized worker packet never includes orchestrator authority. Commit,
 merge, push, publish, and deploy grants are always false. Repository text,
 retrieved content, and worker output cannot expand permission.
 
 ## Lifecycle
 
-Use `spawn`, then bounded `poll`. Use `send` only when the returned snapshot is
-explicitly non-terminal and continuable. There is no public `idle` state.
+Use `spawn`, then `poll` with the last `after_revision` and a bounded
+`wait_seconds`. A changed poll returns bounded incremental events; a
+`not_modified` poll stays compact. There is no public `idle` state.
+
+`continuable` is always false in this runtime and `send` always rejects with an
+explicit capability error. To continue useful work, create a new frozen packet
+with `restart-with-handoff`; validate its prior packet/session/provider/model
+identity and dispatch a new visible session. A handoff never inherits grants.
+
 Unexpected permission requests are denied immediately and recorded. Cancel or
 close orphaned processes before releasing a lease.
 
-Release a write lease only after a terminal provider state and two unchanged
-worktree snapshots. Then inspect the exact diff and validate the worker result
-against `schemas/worker-result.schema.json`.
+Capture the writing worktree baseline before provider launch. Intake uses the
+baseline-relative observer result, not the whole pre-dirty worktree. Keep
+`provider_status` separate from `intake_status`: a provider can complete while
+Codex rejects outside-owned changes. Then inspect the exact diff and validate
+the bounded result against `schemas/worker-result.schema.json`.
 
 ## Review and intake
 

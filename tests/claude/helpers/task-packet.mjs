@@ -18,6 +18,9 @@ export function buildTaskPacket({
   ownedPaths,
   objective = OBJECTIVE,
   taskId = "task-claude-0001",
+  packetVersion = 1,
+  profile = "fast",
+  maxWaitSeconds = 30,
   mode,
   timeoutSeconds = 120,
   continuation = "poll",
@@ -27,7 +30,7 @@ export function buildTaskPacket({
 } = {}) {
   const isWrite = WRITE_OPERATIONS.has(operation);
   return {
-    packet_version: 1,
+    packet_version: packetVersion,
     task_id: taskId,
     task_level: "L2",
     mode: mode ?? (isWrite ? "EXECUTE" : "SOLVE"),
@@ -69,12 +72,15 @@ export function buildTaskPacket({
       timeout_seconds: timeoutSeconds,
       continuation
     },
+    ...(packetVersion === 2 ? {
+      dispatch: {profile, max_wait_seconds: maxWaitSeconds, review_of: null}
+    } : {}),
     acceptance: {
       commands: ["node --test tests/claude"],
       expected_behavior: ["The provider adapter honours the frozen contract."],
       diff_constraints: ["Only owned paths change."]
     },
-    forbidden_actions: ["commit", "merge", "push", "publish", "deploy", "credential change"],
+    forbidden_actions: ["commit", "merge", "push", "publish", "deploy", "credential changes"],
     output: {
       required_statuses: ["DONE", "NEEDS_CONTEXT", "REJECTED", "ABORTED"],
       require_verification_evidence: true
