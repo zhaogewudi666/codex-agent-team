@@ -31,8 +31,8 @@ test("third-party attribution binds the reviewed Grok baseline", async () => {
 });
 
 test("release tag is bound to package and plugin manifest versions", async () => {
-  assert.deepEqual(await verifyReleaseTag("v0.2.0"), {tag: "v0.2.0", version: "0.2.0"});
-  await assert.rejects(verifyReleaseTag("v0.2.1"), /must be v0\.2\.0/);
+  assert.deepEqual(await verifyReleaseTag("v0.2.1"), {tag: "v0.2.1", version: "0.2.1"});
+  await assert.rejects(verifyReleaseTag("v0.2.0"), /must be v0\.2\.1/);
 });
 
 test("native release attestation binds both providers to the exact commit", () => {

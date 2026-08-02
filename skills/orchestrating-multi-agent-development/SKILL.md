@@ -5,79 +5,129 @@ description: Use when Codex must plan or execute software work across Claude Cod
 
 # Orchestrating Multi-Agent Development
 
-Codex is the sole orchestrator, active integrator, and final verifier. Claude
-Code and Grok are bounded external workers. Do not create a second scheduler,
-task database, queue service, daemon, or orchestration UI.
+Codex is the sole orchestrator, active integrator, and final verifier. External
+providers are bounded workers selected explicitly for the current task node.
+Do not create a second scheduler, task database, queue service, daemon, or
+orchestration UI.
 
-## Decide whether to delegate
+Route decisions are compact policy records in the current task context, not a
+database or an automatic selector. The plugin never selects a provider and
+never silently falls back. It executes only the provider, model, operation,
+cwd, and worktree that Codex materializes in an exact external task packet.
+Codex-native agents are policy-only candidates and never enter the external
+provider enum. Codex-direct and Codex-native routes do not construct external packets.
+For an external route, use the provider-prefixed MCP tool and keep the packet
+`environment` provider, model, operation, cwd, and worktree exact.
 
-Use Codex directly for small changes, shared core seams, integration, and final
-verification. Delegate only when the expected implementation or independent
-review benefit is larger than dispatch, bootstrap, review, and merge overhead.
-Optimize measured TTVR (time from dispatch-ready to a Codex-verified result),
-not worker count. A small task that makes a worker reread the whole repository
-is slower than direct Codex work. Give implementation workers the failing test,
-the frozen seam, the exact target files, and the smallest required read set.
+## Route every material task node
 
-Parallel writing is allowed only when all of these are true:
+Apply this decision order before dispatching each material task node:
 
-- dependencies form separate ready nodes;
-- write sets are disjoint;
-- shared interfaces are frozen and digest-bound;
-- each worker has its own linked Git worktree and branch;
-- the exact provider, model, operation, cwd, and active plugin build pass health;
-- integration order and acceptance commands are known before dispatch.
+1. **Classify** capability, risk, write set, and expected TTVR.
+2. **Build candidates** from Codex direct, available Codex-native policy-only candidates, and explicit external candidates with exact provider, model, and operation identity.
+3. **Apply hard gates** for health, supported operation, exact identity, write isolation and overlap, cooldown, profile lane and replacement caps, and remaining budget.
+4. **Select from eligible candidates** using current evidence rather than a permanent provider or model role.
+5. **Record the route decision** before dispatch or direct execution.
+6. Repair a failed route or make a visible same-scope replacement within the profile cap.
+7. Codex independently verifies the result and accepts or rejects it.
 
-## Workflow
+Small tasks stay with Codex direct when delegation overhead exceeds the expected
+benefit. Optimize measured TTVR (time from dispatch-ready to a Codex-verified
+result), not worker count.
 
-1. Read applicable project rules and inspect branch, HEAD, status, worktrees,
-   manifests, tests, and relevant interfaces.
-2. Classify work from L0 architecture through L4 integration/publication.
-3. Freeze interfaces and calculate read/write sets.
-4. Run `agent_team_health`; stop on stale activation or capability mismatch.
-5. Create one task packet per external worker and run
-   `agent_team_validate_packet` before dispatch.
-6. Acquire one ownership lease per writing packet.
-7. Dispatch independent nodes concurrently. Keep core seams under Codex.
-8. Poll with `after_revision` and bounded `wait_seconds`; consume incremental
-   events instead of repeatedly requesting accumulated snapshots. A timeout
-   never releases a lease.
-9. Intake each result independently: inspect the exact worktree, recompute
-   digests, run required tests, and reject out-of-scope changes.
-10. Obtain independent task review for material R3 work.
-11. Codex integrates one branch at a time and runs the full exact-tree suite.
-12. Publication remains a separately bound Codex action.
+## Candidate gates and selection
+
+Treat availability as necessary but insufficient evidence. For every external
+candidate, require current `agent_team_health` evidence, a supported operation,
+the exact active plugin/provider/model identity, and enough time and token
+budget to complete and verify the node. A CLI probe proves availability, not
+task quality; an explicit native canary proves only the operation it exercised.
+
+For writing candidates, require current write authorization, one confirmed
+linked Git worktree and branch, disjoint owned paths, frozen digest-bound
+interfaces, and one ownership lease. Overlapping writers are forbidden and
+never run concurrently. An unexpected permission request fails immediately.
+A timeout never releases a lease.
+
+Choose among eligible candidates using these factors:
+
+- current task fit based on proven capability and operation evidence;
+- recent Codex-accepted same-class evidence for the actual provider and model;
+- startup cost and expected TTVR;
+- dispatch, observation, intake, and integration coordination cost;
+- independent value for challenge or review;
+- provider reputation only as a weak prior, never as a permanent ranking.
 
 ## Dispatch profiles
 
-- **Fast**: read-only question, challenge, or narrow review. Prefer one bounded
-  worker, a short packet, and focused evidence; no worker writes.
-- **Standard**: one isolated writer with frozen owned paths, a prewritten red
-  test, baseline-relative worktree observation, and one independent intake.
-- **Rigorous**: material core or multiple disjoint writers. Freeze interfaces
-  first, validate the plan for overlap, cross-review provider lanes, and run the
-  full exact-tree suite before acceptance.
+Profiles impose hard limits; they never expand grants, change provider identity,
+or weaken verification.
 
-Profiles control effort and verification depth only. They never expand grants,
-change provider identity, or create a scheduler. Record timing and poll/output
-overhead before claiming that a workflow is faster.
+| Profile | Max external lanes | Max replacements | Worker allowed |
+| --- | ---: | ---: | --- |
+| Fast | 1 | 0 | no |
+| Standard | 1 | 1 | yes |
+| Rigorous | 2 | 2 | yes |
 
-## Routing
+Fast is for a direct result or bounded read-only question, challenge, or narrow
+review; no worker writes. Standard permits one isolated writer. Rigorous may
+use two disjoint external lanes after interfaces and integration order are
+frozen. Reject a route that exceeds its lane or replacement cap before
+dispatch.
 
-Choose by current proven capability, not permanent model ranking:
+## Route decision record
 
-- Claude Code: difficult implementation, architecture, debugging, deep review.
-- Grok: ACP implementation, fast independent challenge, targeted review, X
-  search, and bounded implementation when its native health is green.
-- Codex: architecture, shared contracts, hot files, integration, recovery, and
-  final verification.
+Record one compact entry per material node with these fields:
 
-Never silently replace a failed provider or model. Record the failure class and
-either repair the route or make one explicit same-scope substitution that keeps
-the actual provider identity visible.
+```text
+node_id, task_class, profile,
+candidates, chosen lane/provider/model/operation,
+health and capability evidence,
+vetoes and selection reason,
+replacement_of and failure class when applicable,
+lease disposition, cooldown hits, decision time
+```
+
+The candidates entry includes ineligible candidates and their vetoes so the
+choice remains auditable. Record time and poll/output overhead before claiming
+one workflow is faster.
+
+## Dispatch and observation
+
+1. Read project rules and inspect branch, HEAD, status, worktrees, manifests,
+   tests, and relevant interfaces.
+2. Freeze interfaces and calculate exact read/write sets.
+3. Build and record the route decision above.
+4. For an external route, create an exact task packet and run
+   `agent_team_validate_packet` before dispatch.
+5. Acquire one ownership lease per writing packet; read-only packets do not
+   receive write grants.
+6. Dispatch only ready nodes whose write sets are disjoint.
+7. Poll with `after_revision` and bounded `wait_seconds`; consume incremental
+   events instead of repeatedly requesting accumulated snapshots.
+8. Intake each result independently: inspect the exact worktree, recompute
+   digests, run required tests, and reject out-of-scope changes.
+9. Obtain independent task review for material R3 work.
+10. Codex integrates one branch at a time and runs the full exact-tree suite.
+11. Publication remains a separately bound Codex action.
+
+## Failure, cooldown, and replacement
+
+Classify the failure and first repair the current route when that remains safe.
+Cooldown is session-local and keyed by task class plus actual provider, model, and failure class.
+Repeated same-class failures temporarily veto only that route
+for the current task or plan; one failure never globally demotes a route. A
+successful explicit probe or Codex-accepted task restores eligibility.
+
+A replacement is never a silent fallback. Make it visible and same-scope, use a
+fresh packet and session, and identify `replacement_of` plus the failure class.
+Resolve the failed writer lease before reuse and record its lease disposition.
+Preserve objective, grants, owned paths, forbidden actions, and interfaces exactly; a replacement never expands scope.
+Stay within the selected profile's replacement and external-lane caps.
 
 ## Completion
 
-A worker message is not completion evidence. Require exact HEAD/worktree state,
-changed paths within ownership, interface digest agreement, deterministic test
-evidence, clean terminal lifecycle, and independent Codex verification.
+A worker message is not completion evidence. Codex independently verifies and
+accepts only after confirming exact HEAD/worktree state, changed paths within
+ownership, interface digest agreement, deterministic test evidence, clean
+terminal lifecycle, resolved lease disposition, and the recorded route decision.

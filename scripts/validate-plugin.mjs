@@ -7,7 +7,7 @@ import {pathToFileURL} from "node:url";
 
 const REQUIRED_MANIFEST_FIELDS = ["name", "version", "description", "license", "skills", "mcpServers"];
 const ACTIVE_ROOTS = ["src", "skills"];
-const EXCLUDED_PUBLISHABLE_DIRECTORIES = new Set([".git", "dist", "node_modules"]);
+const EXCLUDED_PUBLISHABLE_DIRECTORIES = new Set([".git", ".superpowers", "dist", "node_modules"]);
 const FORBIDDEN_RUNTIME_PATTERNS = [
   ["macOS user path", /\/Users\/[A-Za-z0-9._-]+\//],
   ["Windows user path", /[A-Za-z]:\\Users\\[^\\]+\\/],

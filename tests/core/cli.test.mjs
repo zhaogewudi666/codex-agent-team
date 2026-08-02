@@ -52,3 +52,21 @@ test("publishable content scan rejects host paths and credential-shaped values",
   assert.match(report.detail, /Windows user path/);
   assert.match(report.detail, /credential-shaped token/);
 });
+
+test("publishable content scan excludes local .superpowers state but still rejects package paths", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-superpowers-scan-"));
+  t.after(() => rm(fixture, {recursive: true, force: true}));
+  const hostPath = ["", "Users", "alice", "private", "plan.md"].join("/");
+  await mkdir(join(fixture, ".superpowers", "sdd"), {recursive: true});
+  await writeFile(join(fixture, ".superpowers", "sdd", "state.md"), `plan=${hostPath}\n`);
+
+  const localStateReport = await scanPublishableContent(fixture);
+  assert.equal(localStateReport.ok, true, localStateReport.detail);
+
+  await mkdir(join(fixture, "docs"), {recursive: true});
+  await writeFile(join(fixture, "docs", "leak.md"), `plan=${hostPath}\n`);
+
+  const packageReport = await scanPublishableContent(fixture);
+  assert.equal(packageReport.ok, false);
+  assert.match(packageReport.detail, /docs\/leak\.md:1: macOS user path/);
+});
