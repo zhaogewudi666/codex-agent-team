@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {EventEmitter} from "node:events";
 import {mkdir, mkdtemp, realpath, rm, symlink} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -507,6 +508,7 @@ test("revision poll wakes on ACP updates and avoids repeated accumulated output"
   assert.equal(changed.poll_outcome, "changed");
   assert.ok(changed.revision > started.revision);
   assert.ok(changed.events.some((event) => event.kind === "output"));
+  assert.equal(Object.hasOwn(changed, "response"), false);
 
   const notModified = await provider.poll({session_id: started.session_id, after_revision: changed.revision, wait_seconds: 0});
   assert.equal(notModified.poll_outcome, "not_modified");
@@ -514,6 +516,98 @@ test("revision poll wakes on ACP updates and avoids repeated accumulated output"
   assert.equal(Object.hasOwn(notModified, "response"), false);
   assert.equal(notModified.overhead.poll_count, 2);
   assert.equal(notModified.overhead.poll_not_modified_count, 1);
+});
+
+test("thousands of tiny Grok chunks produce bounded continuous output and stable poll telemetry", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+  const response = "a🙂".repeat(3_594);
+  assert.equal(Buffer.byteLength(response), 17_970);
+
+  for (const chunk of response) {
+    fake.emit({sessionUpdate: "agent_message_chunk", content: {text: chunk}});
+  }
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const changed = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  const outputEvents = changed.events.filter((event) => event.kind === "output");
+  assert.equal(changed.poll_outcome, "changed");
+  assert.equal(changed.reset_required, false);
+  assert.ok(outputEvents.length > 1 && outputEvents.length < 256);
+  assert.equal(Object.hasOwn(changed, "response"), false);
+  assert.equal(outputEvents.map((event) => event.payload.text).join(""), response);
+  let expectedFrom = 0;
+  for (const event of outputEvents) {
+    assert.equal(event.payload.from_byte, expectedFrom);
+    assert.equal(event.payload.to_byte - event.payload.from_byte, Buffer.byteLength(event.payload.text));
+    expectedFrom = event.payload.to_byte;
+  }
+  assert.equal(expectedFrom, 17_970);
+  assert.ok(
+    changed.events.findIndex((event) => event.kind === "status" && event.payload.status === "completed")
+      > changed.events.findLastIndex((event) => event.kind === "output"),
+    "the terminal status must follow the synchronous remainder flush"
+  );
+  const eventBytes = Buffer.byteLength(JSON.stringify(changed.events));
+  assert.equal(changed.overhead.bytes_returned, eventBytes);
+
+  const notModified = await provider.poll({
+    session_id: started.session_id,
+    after_revision: changed.revision,
+    wait_seconds: 0
+  });
+  assert.equal(notModified.poll_outcome, "not_modified");
+  assert.equal(notModified.overhead.bytes_returned, eventBytes);
+
+  const full = await provider.poll({session_id: started.session_id});
+  assert.equal(full.response_summary.total_bytes, 17_970);
+  assert.equal(full.response_summary.truncated, true);
+  assert.equal(full.response_summary.sha256, createHash("sha256").update(response).digest("hex"));
+  assert.equal(
+    full.overhead.bytes_returned,
+    eventBytes + Buffer.byteLength(full.response)
+  );
+});
+
+test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+  const response = "x".repeat(70 * 1024);
+
+  for (let offset = 0; offset < response.length; offset += 4 * 1024) {
+    fake.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: {text: response.slice(offset, offset + 4 * 1024)}
+    });
+  }
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const reset = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  assert.equal(reset.reset_required, true);
+  assert.equal(typeof reset.response, "string");
+  assert.equal(reset.response_summary.total_bytes, Buffer.byteLength(response));
+  assert.equal(reset.response_summary.truncated, true);
+  assert.equal(reset.response_summary.sha256, createHash("sha256").update(response).digest("hex"));
+  assert.equal(
+    reset.overhead.bytes_returned,
+    Buffer.byteLength(reset.response) + Buffer.byteLength(JSON.stringify(reset.events))
+  );
 });
 
 test("v2 dispatch max_wait_seconds clamps Grok long polls", async (t) => {

@@ -78,6 +78,39 @@ test("revision poll waits for change and returns a compact not-modified result",
   assert.equal(notModified.overhead.poll_not_modified_count, 1);
 });
 
+test("Claude cursor polls return only incremental data and record stable byte telemetry", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  await child.emitEvent(streamEvents.resultSuccess({result: "résultat🙂"}));
+  await child.exit(0);
+  await flush();
+
+  const changed = await provider.poll({
+    session_id: spawned.session_id,
+    after_revision: spawned.revision,
+    wait_seconds: 0
+  });
+  const eventBytes = Buffer.byteLength(JSON.stringify(changed.events));
+  assert.equal(changed.poll_outcome, "changed");
+  assert.equal(Object.hasOwn(changed, "response"), false);
+  assert.ok(eventBytes > 0);
+  assert.equal(changed.overhead.bytes_returned, eventBytes);
+
+  const notModified = await provider.poll({
+    session_id: spawned.session_id,
+    after_revision: changed.revision,
+    wait_seconds: 0
+  });
+  assert.equal(notModified.poll_outcome, "not_modified");
+  assert.equal(notModified.overhead.bytes_returned, eventBytes);
+
+  const full = await provider.poll({session_id: spawned.session_id});
+  assert.equal(full.response, "résultat🙂");
+  assert.equal(
+    full.overhead.bytes_returned,
+    eventBytes + Buffer.byteLength("résultat🙂")
+  );
+});
+
 test("v2 dispatch max_wait_seconds clamps Claude long polls", async (t) => {
   const {provider, spawned} = await startSession(t, {
     emitInit: false,

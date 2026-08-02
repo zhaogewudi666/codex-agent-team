@@ -8,7 +8,7 @@ import {computePacketDigest, resolvePacketRuntimeLimits, validateTaskPacket} fro
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {createNativeCanaryFixture} from "../../shared/native-canary.mjs";
-import {createSessionCore} from "../../shared/session-core.mjs";
+import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 
 const PROVIDER = "grok-build";
@@ -29,6 +29,8 @@ const GROK_ENV_ALLOWLIST = Object.freeze([
 ]);
 const FORBIDDEN_COMMAND = /(?:^|\s)(?:git\s+(?:commit|merge|push|tag)|npm\s+publish|gh\s+(?:pr|release)|docker\s+push)(?:\s|$)/i;
 const SAFE_STRING_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const OUTPUT_BATCH_BYTES = 4 * 1024;
+const OUTPUT_BATCH_WAIT_MS = 25;
 
 const clean = (value, limit = 8000) => String(value ?? "").replace(SECRET_PATTERN, "$1$2[REDACTED]").slice(0, limit);
 const execFileAsync = promisify(execFile);
@@ -539,8 +541,81 @@ function createSnapshot(session, {compact = false, pollOutcome = null, events = 
   return boundWorkerResult(snapshot, {responseLimitBytes: session.responseLimitBytes});
 }
 
+function pollSnapshot(session, options = {}) {
+  const snapshot = createSnapshot(session, options);
+  session.core.recordPollResult({bytesReturned: pollPayloadBytes(snapshot)});
+  return createSnapshot(session, options);
+}
+
+function clearOutputTimer(session) {
+  if (session.outputTimer === null) return;
+  clearTimeout(session.outputTimer);
+  session.outputTimer = null;
+}
+
+function takeUtf8Prefix(text, limitBytes) {
+  let end = 0;
+  let bytes = 0;
+  for (const character of text) {
+    const characterBytes = Buffer.byteLength(character);
+    if (bytes + characterBytes > limitBytes) break;
+    end += character.length;
+    bytes += characterBytes;
+  }
+  return {text: text.slice(0, end), bytes};
+}
+
+function emitOutputBatch(session, text, bytes) {
+  if (bytes === 0) return;
+  const fromByte = session.outputBytes;
+  const toByte = fromByte + bytes;
+  session.response = `${session.response}${text}`.slice(0, 200_000);
+  session.outputBytes = toByte;
+  session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text});
+}
+
+function flushOutput(session) {
+  clearOutputTimer(session);
+  if (session.pendingOutputBytes === 0) return;
+  emitOutputBatch(session, session.pendingOutput, session.pendingOutputBytes);
+  session.pendingOutput = "";
+  session.pendingOutputBytes = 0;
+}
+
+function armOutputTimer(session) {
+  if (session.outputTimer !== null || session.pendingOutputBytes === 0) return;
+  session.outputTimer = setTimeout(() => {
+    session.outputTimer = null;
+    flushOutput(session);
+  }, OUTPUT_BATCH_WAIT_MS);
+  session.outputTimer.unref?.();
+}
+
+function appendOutput(session, value) {
+  const fragment = clean(value, 200_000);
+  if (fragment.length === 0) return;
+  session.pendingOutput += fragment;
+  session.pendingOutputBytes += Buffer.byteLength(fragment);
+  if (session.pendingOutputBytes >= OUTPUT_BATCH_BYTES) {
+    clearOutputTimer(session);
+    while (session.pendingOutputBytes >= OUTPUT_BATCH_BYTES) {
+      const batch = takeUtf8Prefix(session.pendingOutput, OUTPUT_BATCH_BYTES);
+      emitOutputBatch(session, batch.text, batch.bytes);
+      session.pendingOutput = session.pendingOutput.slice(batch.text.length);
+      session.pendingOutputBytes -= batch.bytes;
+    }
+  }
+  armOutputTimer(session);
+}
+
+function releaseSession(session) {
+  flushOutput(session);
+  session.core.release();
+}
+
 function setProviderStatus(session, status) {
   if (session.providerStatus === status) return;
+  if (TERMINAL_PROVIDER_STATUSES.has(status)) flushOutput(session);
   session.providerStatus = status;
   if (session.intakeStatus !== "rejected") session.status = status;
   session.core.bump("status", {status});
@@ -550,6 +625,7 @@ function setProviderStatus(session, status) {
 }
 
 function beginFinalObservation(session) {
+  flushOutput(session);
   if (session.observationPromise !== null) return;
   if (session.operation !== "worker") {
     session.observationPromise = Promise.resolve();
@@ -891,14 +967,16 @@ export function createGrokProvider(options = {}) {
         changedPaths: [],
         verificationEvidence: [],
         remainingRisks: [],
-        error: null
+        error: null,
+        pendingOutput: "",
+        pendingOutputBytes: 0,
+        outputBytes: 0,
+        outputTimer: null
       };
       sessions.set(id, session);
       transport.onUpdate((update) => {
         if (update?.sessionUpdate === "agent_message_chunk") {
-          const chunk = update.content?.text || "";
-          session.response = clean(`${session.response}${chunk}`, 200_000);
-          session.core.bump("output", {bytes: Buffer.byteLength(String(chunk))});
+          appendOutput(session, update.content?.text || "");
         }
         if (update?.sessionUpdate === "waiting_permission" && !terminalStatus(session.providerStatus)) {
           setProviderStatus(session, "waiting_permission");
@@ -948,6 +1026,7 @@ export function createGrokProvider(options = {}) {
         }, timeoutMs);
         session.turn = turn.then(async (result) => {
           if (terminalStatus(session.providerStatus)) return;
+          flushOutput(session);
           if (session.operation === "x-search") {
             session.verificationEvidence.push(...xStatusTimestampEvidence(session.response));
           }
@@ -967,7 +1046,7 @@ export function createGrokProvider(options = {}) {
         return createSnapshot(session);
       } catch (error) {
         sessions.delete(id);
-        session?.core?.release?.();
+        if (session) releaseSession(session);
         await transport.close().catch(() => {});
         throw typedError(error, {kind: "protocol", method: error?.method || "initialize"});
       }
@@ -979,13 +1058,13 @@ export function createGrokProvider(options = {}) {
       const waitSeconds = request?.wait_seconds ?? request?.waitSeconds ?? 0;
       if (afterRevision === null || afterRevision === undefined) {
         await settleObservation(session);
-        return createSnapshot(session);
+        return pollSnapshot(session);
       }
       const waited = await session.core.waitForChange(afterRevision, Number(waitSeconds) * 1000);
       await settleObservation(session);
       const incremental = session.core.eventsSince(afterRevision);
-      return createSnapshot(session, {
-        compact: waited.outcome === "not_modified",
+      return pollSnapshot(session, {
+        compact: !incremental.reset_required,
         pollOutcome: waited.outcome,
         events: incremental.events,
         resetRequired: incremental.reset_required
@@ -1022,7 +1101,7 @@ export function createGrokProvider(options = {}) {
           beginFinalObservation(session);
           await settleObservation(session);
           try { await session.transport.close(); } catch (error) { failures.push(error); }
-          session.core?.release?.();
+          releaseSession(session);
           released.add(session.id);
         }
         sessions.clear();
@@ -1037,7 +1116,7 @@ export function createGrokProvider(options = {}) {
       await session.transport.close();
       setProviderStatus(session, "closed");
       const snapshot = createSnapshot(session);
-      session.core.release();
+      releaseSession(session);
       sessions.delete(session.id);
       released.add(session.id);
       return snapshot;

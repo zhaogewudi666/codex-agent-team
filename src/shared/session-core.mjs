@@ -12,6 +12,18 @@ function eventBytes(event) {
   return Buffer.byteLength(JSON.stringify(event));
 }
 
+export function pollPayloadBytes(snapshot = {}) {
+  if (snapshot?.poll_outcome === "not_modified") return 0;
+  let bytes = 0;
+  if (Object.hasOwn(snapshot, "response")) {
+    bytes += Buffer.byteLength(String(snapshot.response ?? ""));
+  }
+  if (Array.isArray(snapshot?.events) && snapshot.events.length > 0) {
+    bytes += Buffer.byteLength(JSON.stringify(snapshot.events));
+  }
+  return bytes;
+}
+
 export function createSessionCore({
   id,
   budgetMs,

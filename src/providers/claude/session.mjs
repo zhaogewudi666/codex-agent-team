@@ -16,7 +16,7 @@ import { buildErrorPayload, looksLikeAuthenticationFailure, redact, REMEDIATION,
 import { buildUserMessage } from "./invocation.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
-import {createSessionCore} from "../../shared/session-core.mjs";
+import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 
 const MAX_LINE_LENGTH = 1_048_576;
 const MAX_DIAGNOSTIC_LENGTH = 16_384;
@@ -146,18 +146,23 @@ export class ClaudeSession {
   async poll({afterRevision = null, waitMs = 0} = {}) {
     if (afterRevision === null || afterRevision === undefined) {
       await this.#settleObservation();
-      return this.snapshot();
+      return this.#pollSnapshot();
     }
     const waited = await this.#core.waitForChange(afterRevision, waitMs);
     await this.#settleObservation();
     const incremental = this.#core.eventsSince(afterRevision);
-    const compact = waited.outcome === "not_modified";
-    return this.snapshot({
-      compact,
+    return this.#pollSnapshot({
+      compact: !incremental.reset_required,
       pollOutcome: waited.outcome,
       events: incremental.events,
       resetRequired: incremental.reset_required
     });
+  }
+
+  #pollSnapshot(options = {}) {
+    const snapshot = this.snapshot(options);
+    this.#core.recordPollResult({bytesReturned: pollPayloadBytes(snapshot)});
+    return this.snapshot(options);
   }
 
   /** Delivers a stream-json user turn to the provider child. */

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {createSessionCore} from "../../src/shared/session-core.mjs";
+import {createSessionCore, pollPayloadBytes} from "../../src/shared/session-core.mjs";
 
 function fakeClock() {
   let now = 0;
@@ -96,4 +96,16 @@ test("release resolves waiters and leaves no active timer", async () => {
   assert.deepEqual(await waiting, {revision: 0, outcome: "not_modified", waited_ms: 0});
   assert.equal(core.activeWaiters, 0);
   assert.equal(clock.activeTimers, 0);
+});
+
+test("poll payload bytes count only returned response and serialized events", () => {
+  const events = [{revision: 1, kind: "output", payload: {text: "🙂"}}];
+  const expected = Buffer.byteLength("é") + Buffer.byteLength(JSON.stringify(events));
+
+  assert.equal(pollPayloadBytes({
+    response: "é",
+    events,
+    overhead: {bytes_returned: 999_999}
+  }), expected);
+  assert.equal(pollPayloadBytes({poll_outcome: "not_modified", events: []}), 0);
 });
