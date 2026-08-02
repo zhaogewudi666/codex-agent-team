@@ -608,7 +608,7 @@ function redactQuarantinedOutput(session, value, {final = false} = {}) {
   while (cursor < value.length) {
     const character = value[cursor];
     if (session.redactionQuarantine === "ambiguous") {
-      if (/[\s"']/.test(character)) {
+      if (/[\s"'A-Za-z0-9_-]/.test(character)) {
         cursor += 1;
         continue;
       }
@@ -701,9 +701,15 @@ function appendSanitizedOutput(session, fragment) {
   armOutputTimer(session);
 }
 
-function flushOutput(session, {final = false} = {}) {
+function flushOutput(session, {final = false, deadline = false} = {}) {
   clearOutputTimer(session);
   if (final) appendSanitizedOutput(session, redactOutput(session, "", {final: true}));
+  if (deadline && session.redactionCarry.length > 0) {
+    session.redactionCarry = "";
+    session.redactingValue = false;
+    session.redactionQuarantine = "ambiguous";
+    appendSanitizedOutput(session, "[REDACTED]");
+  }
   clearOutputTimer(session);
   if (session.pendingOutputBytes > 0) {
     emitOutputBatch(session, session.pendingOutput);
@@ -713,10 +719,11 @@ function flushOutput(session, {final = false} = {}) {
 }
 
 function armOutputTimer(session) {
-  if (session.outputTimer !== null || session.pendingOutputBytes === 0) return;
+  if (session.outputTimer !== null
+    || (session.pendingOutputBytes === 0 && session.redactionCarry.length === 0)) return;
   session.outputTimer = setTimeout(() => {
     session.outputTimer = null;
-    flushOutput(session);
+    flushOutput(session, {deadline: true});
   }, OUTPUT_BATCH_WAIT_MS);
   session.outputTimer.unref?.();
 }
@@ -725,6 +732,7 @@ function appendOutput(session, value) {
   const fragment = String(value ?? "").slice(0, 200_000);
   if (fragment.length === 0) return;
   appendSanitizedOutput(session, redactOutput(session, fragment));
+  armOutputTimer(session);
 }
 
 function releaseSession(session) {

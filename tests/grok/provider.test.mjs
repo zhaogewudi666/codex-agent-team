@@ -712,6 +712,59 @@ test("Grok resumes ordinary output after bounded ambiguous secret carry", async 
   assert.equal(full.response, "safe [REDACTED]. ordinary-tail-must-remain");
 });
 
+test("Grok flushes ambiguous secret carry by the output deadline and suppresses a later value", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "token"}});
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const deadline = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "=secret-after-deadline"}});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  const full = await provider.poll({session_id: started.session_id});
+
+  const outputEvents = deadline.events.filter((event) => event.kind === "output");
+  assert.equal(deadline.poll_outcome, "changed");
+  assert.equal(outputEvents.length, 1);
+  assert.deepEqual(outputEvents[0].payload, {
+    from_byte: 0,
+    to_byte: Buffer.byteLength("[REDACTED]"),
+    text: "[REDACTED]"
+  });
+  assert.equal(full.status, "completed");
+  assert.equal(full.response, "[REDACTED]");
+  assert.doesNotMatch(JSON.stringify(full), /secret-after-deadline/);
+});
+
+test("Grok resumes ordinary output after an ambiguous carry deadline", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "token"}});
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  fake.emit({
+    sessionUpdate: "agent_message_chunk",
+    content: {text: ". ordinary-tail-must-remain"}
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  const full = await provider.poll({session_id: started.session_id});
+
+  assert.equal(full.status, "completed");
+  assert.equal(full.response, "[REDACTED]. ordinary-tail-must-remain");
+});
+
 test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
