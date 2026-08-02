@@ -642,6 +642,42 @@ test("Grok redacts a sensitive key and value split across an output flush bounda
   assert.doesNotMatch(full.response, /secret-token/);
 });
 
+test("Grok bounds pathological ambiguous secret carry across many chunks", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "safe token"}});
+  for (let index = 0; index < 128; index += 1) {
+    fake.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: {text: index % 2 === 0 ? " ".repeat(64) : "'"}
+    });
+  }
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "=real-sensitive-value"}});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const changed = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  const outputEvents = changed.events.filter((event) => event.kind === "output");
+  const publicOutput = outputEvents.map((event) => event.payload.text).join("");
+  const full = await provider.poll({session_id: started.session_id});
+
+  assert.equal(changed.status, "completed");
+  assert.equal(publicOutput, "safe [REDACTED]");
+  assert.equal(full.response, "safe [REDACTED]");
+  assert.ok(outputEvents.length > 0 && outputEvents.length < 4);
+  assert.ok(outputEvents.every((event) => event.payload.truncated !== true));
+  assert.doesNotMatch(JSON.stringify(changed), /real-sensitive-value/);
+  assert.doesNotMatch(JSON.stringify(full), /real-sensitive-value/);
+});
+
 test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);

@@ -32,6 +32,7 @@ const FORBIDDEN_COMMAND = /(?:^|\s)(?:git\s+(?:commit|merge|push|tag)|npm\s+publ
 const SAFE_STRING_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const OUTPUT_BATCH_BYTES = 4 * 1024;
 const OUTPUT_BATCH_WAIT_MS = 25;
+const OUTPUT_REDACTION_CARRY_BYTES = 256;
 const OUTPUT_SECRET_PREFIX_PATTERN = new RegExp(`(${SECRET_KEYS})(\\s*["']?\\s*[:=]\\s*["']?)`, "i");
 const OUTPUT_SECRET_CARRY_PATTERN = new RegExp(`(?:${SECRET_KEYS})[\\s"':=]*$`, "i");
 const OUTPUT_SECRET_KEY_LITERALS = Object.freeze([
@@ -603,6 +604,10 @@ function outputCarryStart(text) {
 }
 
 function redactOutput(session, value, {final = false} = {}) {
+  if (session.redactionQuarantined) {
+    if (final) session.redactionQuarantined = false;
+    return "";
+  }
   session.redactionCarry += value;
   let sanitized = "";
   while (session.redactionCarry.length > 0) {
@@ -632,6 +637,11 @@ function redactOutput(session, value, {final = false} = {}) {
     const carryStart = outputCarryStart(session.redactionCarry);
     sanitized += session.redactionCarry.slice(0, carryStart);
     session.redactionCarry = session.redactionCarry.slice(carryStart);
+    if (Buffer.byteLength(session.redactionCarry) > OUTPUT_REDACTION_CARRY_BYTES) {
+      sanitized += "[REDACTED]";
+      session.redactionCarry = "";
+      session.redactionQuarantined = true;
+    }
     break;
   }
   if (final) session.redactingValue = false;
@@ -1047,6 +1057,7 @@ export function createGrokProvider(options = {}) {
         outputTimer: null,
         redactionCarry: "",
         redactingValue: false,
+        redactionQuarantined: false,
         released: false
       };
       sessions.set(id, session);
