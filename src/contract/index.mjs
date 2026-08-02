@@ -271,11 +271,28 @@ export function validatePlan(packets) {
   return validated;
 }
 
+function effectivePlanLaneCap(packets) {
+  const selectedCaps = packets
+    .filter((packet) => packet?.packet_version === 2)
+    .map((packet) => DISPATCH_PROFILES[packet?.dispatch?.profile]?.max_external_lanes)
+    .filter(Number.isInteger);
+  return selectedCaps.length > 0 ? Math.max(...selectedCaps) : null;
+}
+
 export function inspectPlan(packets) {
   if (!Array.isArray(packets) || packets.length === 0) {
     return {valid: false, packets: [], overlaps: [], errors: [diagnostic("plan_empty", "", "plan must contain tasks", "Provide at least one task packet.")]};
   }
   const inspectedPackets = packets.map((packet) => inspectTaskPacket(packet));
+  const laneCap = effectivePlanLaneCap(packets);
+  const laneErrors = laneCap !== null && packets.length > laneCap
+    ? [diagnostic(
+        "plan_lane_cap_exceeded",
+        "",
+        `plan has ${packets.length} external lanes but the selected profiles allow at most ${laneCap}`,
+        "Reduce the plan to the highest selected profile lane cap."
+      )]
+    : [];
   const overlaps = [];
   const writers = packets.filter((packet) => packet?.worker_grants?.allow_file_edits === true);
   for (let leftIndex = 0; leftIndex < writers.length; leftIndex += 1) {
@@ -299,10 +316,10 @@ export function inspectPlan(packets) {
     }
   }
   return {
-    valid: inspectedPackets.every((packet) => packet.valid) && overlaps.length === 0,
+    valid: inspectedPackets.every((packet) => packet.valid) && overlaps.length === 0 && laneErrors.length === 0,
     packets: inspectedPackets,
     overlaps,
-    errors: inspectedPackets.flatMap((packet) => packet.errors)
+    errors: [...inspectedPackets.flatMap((packet) => packet.errors), ...laneErrors]
   };
 }
 

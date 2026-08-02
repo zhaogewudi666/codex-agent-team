@@ -3,6 +3,7 @@ import {readFile} from "node:fs/promises";
 import test from "node:test";
 
 import {
+  CONTRACT_CAPABILITIES,
   DISPATCH_PROFILES,
   REQUIRED_FORBIDDEN_ACTIONS,
   inspectPlan,
@@ -85,6 +86,30 @@ test("v1 remains readable while v2 dispatch profiles only tighten behavior", () 
 
   assert.equal(inspectTaskPacket(basePacket(2)).normalized.profile, "fast");
   assert.deepEqual(Object.keys(DISPATCH_PROFILES), ["fast", "standard", "rigorous"]);
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(DISPATCH_PROFILES).map(([name, profile]) => [name, {
+      max_external_lanes: profile.max_external_lanes,
+      max_replacements: profile.max_replacements
+    }])),
+    {
+      fast: {max_external_lanes: 1, max_replacements: 0},
+      standard: {max_external_lanes: 1, max_replacements: 1},
+      rigorous: {max_external_lanes: 2, max_replacements: 2}
+    }
+  );
+  assert.deepEqual(CONTRACT_CAPABILITIES.routing, {
+    decision_owner: "codex",
+    external_provider_selection: "explicit",
+    fallback: "forbidden",
+    native_codex_candidates: "policy-only"
+  });
+
+  const grokV1 = basePacket(1);
+  grokV1.environment.provider = "grok-build";
+  assert.equal(inspectTaskPacket(grokV1).valid, true);
+  const nativeCandidate = basePacket(2);
+  nativeCandidate.environment.provider = "codex-native";
+  assert.ok(inspectTaskPacket(nativeCandidate).errors.some(({code, path}) => code === "provider_unsupported" && path === "/environment/provider"));
 
   const fastWorker = basePacket(2);
   fastWorker.mode = "EXECUTE";
@@ -97,6 +122,31 @@ test("v1 remains readable while v2 dispatch profiles only tighten behavior", () 
   const send = basePacket(2);
   send.budget.continuation = "send";
   assert.ok(inspectTaskPacket(send).errors.some(({code}) => code === "continuation_send_unsupported"));
+});
+
+test("plan inspection rejects packet counts above the highest selected profile lane cap", () => {
+  const standardLeft = basePacket(2);
+  standardLeft.task_id = "standard-left";
+  standardLeft.dispatch.profile = "standard";
+  const standardRight = structuredClone(standardLeft);
+  standardRight.task_id = "standard-right";
+
+  const standardPlan = inspectPlan([standardLeft, standardRight]);
+  assert.equal(standardPlan.valid, false);
+  assert.deepEqual(standardPlan.errors.filter(({code}) => code === "plan_lane_cap_exceeded"), [{
+    code: "plan_lane_cap_exceeded",
+    path: "",
+    message: "plan has 2 external lanes but the selected profiles allow at most 1",
+    remediation: "Reduce the plan to the highest selected profile lane cap."
+  }]);
+
+  const rigorousRight = structuredClone(standardRight);
+  rigorousRight.dispatch.profile = "rigorous";
+  assert.equal(inspectPlan([standardLeft, rigorousRight]).valid, true);
+
+  const rigorousThird = structuredClone(rigorousRight);
+  rigorousThird.task_id = "rigorous-third";
+  assert.equal(inspectPlan([standardLeft, rigorousRight, rigorousThird]).valid, false);
 });
 
 test("task packet schema requires the same forbidden actions as runtime", async () => {

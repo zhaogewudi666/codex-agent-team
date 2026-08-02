@@ -8,9 +8,16 @@ export const REQUIRED_FORBIDDEN_ACTIONS = Object.freeze([
 ]);
 
 export const DISPATCH_PROFILES = Object.freeze({
-  fast: Object.freeze({timeout_seconds_max: 300, max_wait_seconds: 30, response_bytes_max: 16 * 1024, allow_worker: false}),
-  standard: Object.freeze({timeout_seconds_max: 900, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true}),
-  rigorous: Object.freeze({timeout_seconds_max: 1800, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true})
+  fast: Object.freeze({timeout_seconds_max: 300, max_wait_seconds: 30, response_bytes_max: 16 * 1024, allow_worker: false, max_external_lanes: 1, max_replacements: 0}),
+  standard: Object.freeze({timeout_seconds_max: 900, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true, max_external_lanes: 1, max_replacements: 1}),
+  rigorous: Object.freeze({timeout_seconds_max: 1800, max_wait_seconds: 30, response_bytes_max: 64 * 1024, allow_worker: true, max_external_lanes: 2, max_replacements: 2})
+});
+
+const ROUTING_CAPABILITIES = Object.freeze({
+  decision_owner: "codex",
+  external_provider_selection: "explicit",
+  fallback: "forbidden",
+  native_codex_candidates: "policy-only"
 });
 
 export const RESULT_LIMITS = Object.freeze({
@@ -33,6 +40,7 @@ export const CONTRACT_CAPABILITIES = Object.freeze({
   result_version: 2,
   required_forbidden_actions: REQUIRED_FORBIDDEN_ACTIONS,
   dispatch_profiles: DISPATCH_PROFILES,
+  routing: ROUTING_CAPABILITIES,
   continuations: SUPPORTED_CONTINUATIONS,
   session_continuable: false,
   limits: RESULT_LIMITS

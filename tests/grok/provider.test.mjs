@@ -165,7 +165,17 @@ test("health attests the exact Grok build and zero inherited MCP servers", async
     provider_version: "1.2.3",
     model: "grok-4.5",
     protocol: "acp",
-    inherited_mcp_count: 0
+    inherited_mcp_count: 0,
+    candidate_kind: "external-provider",
+    capabilities: {
+      operations: ["readonly", "worker", "ask", "review", "challenge", "x-search"],
+      model_policy: "packet-exact"
+    },
+    health_evidence: {
+      cli_probe: "passed",
+      native_canary: "not_requested",
+      proven_operations: []
+    }
   });
 });
 
@@ -179,6 +189,11 @@ test("native health performs a bounded ACP canary with the same exact identity",
   assert.equal(health.native_canary.attestation.provider, "grok-build");
   assert.equal(health.native_canary.attestation.model, "grok-4.5");
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
+  assert.deepEqual(health.health_evidence, {
+    cli_probe: "passed",
+    native_canary: "passed",
+    proven_operations: ["readonly"]
+  });
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 

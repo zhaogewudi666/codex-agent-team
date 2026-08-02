@@ -43,7 +43,7 @@ test("provider adapter contract names the exact shared exports", async () => {
   for (const phrase of [
     "createClaudeProvider(options = {})",
     "createGrokProvider(options = {})",
-    "health()",
+    "health(options = {})",
     "spawn(request)",
     "poll(request)",
     "send(request)",
@@ -58,4 +58,8 @@ test("provider adapter contract names the exact shared exports", async () => {
   assert.match(contract, /intake_status/);
   assert.match(contract, /restart-with-handoff/);
   assert.match(contract, /continuable.*false/is);
+  assert.match(contract, /candidate_kind/);
+  assert.match(contract, /health_evidence/);
+  assert.match(contract, /max_external_lanes/);
+  assert.match(contract, /max_replacements/);
 });

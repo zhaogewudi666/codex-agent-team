@@ -27,7 +27,7 @@ const workerProperties = {
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
 
 export const TOOL_DEFINITIONS = [
-  {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({})},
+  {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({native: {type: "boolean"}})},
   {name: "agent_team_validate_packet", description: "Validate and digest a frozen task packet without starting a provider.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
@@ -111,7 +111,8 @@ export function createMcpServer({claude, grok, buildInfo}) {
     const target = route(name);
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
     if (target.method === "health") {
-      const [claudeHealth, grokHealth] = await Promise.all([claude.health(), grok.health()]);
+      const healthOptions = args.native === true ? {native: true} : undefined;
+      const [claudeHealth, grokHealth] = await Promise.all([claude.health(healthOptions), grok.health(healthOptions)]);
       return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
     }
     if (target.method === "validate") {

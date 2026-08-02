@@ -10,7 +10,7 @@ model, operation, fallback, or integration action.
 
 Each factory returns an object with exactly these asynchronous methods:
 
-- `health()`
+- `health(options = {})`
 - `spawn(request)`
 - `poll(request)`
 - `send(request)`
@@ -19,6 +19,14 @@ Each factory returns an object with exactly these asynchronous methods:
 - `list()`
 
 `list()` returns the same shape for both providers: `{sessions: [...]}`.
+
+`health(options = {})` performs a cheap CLI version probe by default. Only the
+explicit `{native: true}` option may run an authenticated native canary. Every
+health result declares `candidate_kind: external-provider`, a `capabilities`
+object with `model_policy: packet-exact`, and `health_evidence` that separates
+the CLI probe, native canary, and proven operations. Claude operations are
+`readonly`, `worker`, `ask`, `review`, and `challenge`; Grok additionally
+declares `x-search`. A successful native canary proves only `readonly`.
 
 ## Request contract
 
@@ -34,6 +42,9 @@ minimum of 30 seconds, the packet's `dispatch.max_wait_seconds`, and the
 remaining packet budget, then returns bounded incremental events with `changed`
 or `not_modified`. Version 1 packets retain the legacy 30-second wait and 64 KiB
 response bounds; dispatch profile limits apply only to version 2 packets.
+Dispatch profiles also expose hard `max_external_lanes` and `max_replacements`
+limits: Fast is 1/0, Standard is 1/1, and Rigorous is 2/2. Plan inspection
+rejects a packet count above the highest selected profile lane cap.
 
 This runtime keeps `continuable` false for every session. `send(request)` always
 rejects with a capability error. Continuation uses `restart-with-handoff`: a

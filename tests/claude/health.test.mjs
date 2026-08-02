@@ -27,6 +27,16 @@ test("health probes the official Claude Code CLI and reports zero inherited MCP 
   assert.equal(health.protocol, "stream-json");
   assert.equal(health.inherited_mcp_count, 0);
   assert.equal(health.error ?? null, null);
+  assert.equal(health.candidate_kind, "external-provider");
+  assert.deepEqual(health.capabilities, {
+    operations: ["readonly", "worker", "ask", "review", "challenge"],
+    model_policy: "packet-exact"
+  });
+  assert.deepEqual(health.health_evidence, {
+    cli_probe: "passed",
+    native_canary: "not_requested",
+    proven_operations: []
+  });
 });
 
 test("health honours an explicit CLI path without inventing a fallback binary", async () => {
@@ -98,6 +108,11 @@ test("native health runs a bounded authenticated canary with the exact model and
   assert.equal(health.native_canary.status, "completed");
   assert.equal(health.native_canary.attestation.model, CLAUDE_MODEL);
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
+  assert.deepEqual(health.health_evidence, {
+    cli_probe: "passed",
+    native_canary: "passed",
+    proven_operations: ["readonly"]
+  });
   assert.equal(cli.launches.length, 2);
   assert.deepEqual(await provider.list(), {sessions: []});
 });

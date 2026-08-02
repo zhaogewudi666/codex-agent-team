@@ -35,6 +35,10 @@ import {computePacketDigest, resolvePacketRuntimeLimits} from "../../contract/in
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
 const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
+const ROUTE_CAPABILITIES = Object.freeze({
+  operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge"]),
+  model_policy: "packet-exact"
+});
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -136,6 +140,13 @@ export function createClaudeProvider(options = {}) {
       provider_version: null,
       protocol: PROTOCOL,
       inherited_mcp_count: 0,
+      candidate_kind: "external-provider",
+      capabilities: ROUTE_CAPABILITIES,
+      health_evidence: {
+        cli_probe: "failed",
+        native_canary: native ? "failed" : "not_requested",
+        proven_operations: []
+      },
       error: null
     };
 
@@ -258,6 +269,7 @@ export function createClaudeProvider(options = {}) {
     providerVersion = match[1];
     result.available = true;
     result.provider_version = providerVersion;
+    result.health_evidence.cli_probe = "passed";
     if (!native) {
       result.healthy = true;
       return result;
@@ -315,6 +327,8 @@ export function createClaudeProvider(options = {}) {
         });
         return result;
       }
+      result.health_evidence.native_canary = "passed";
+      result.health_evidence.proven_operations = ["readonly"];
       result.healthy = true;
       return result;
     } catch (error) {

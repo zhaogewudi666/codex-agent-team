@@ -14,6 +14,10 @@ import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 const PROVIDER = "grok-build";
 const PROTOCOL = "acp";
 const READONLY_OPERATIONS = new Set(["readonly", "ask", "review", "challenge", "x-search"]);
+const ROUTE_CAPABILITIES = Object.freeze({
+  operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge", "x-search"]),
+  model_policy: "packet-exact"
+});
 const SECRET_PATTERN = /(authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token)(\s*["']?\s*[:=]\s*["']?)[^\s,"';}]+/gi;
 const PUBLIC_STATUSES = new Set(["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]);
 const TERMINAL_PROVIDER_STATUSES = new Set(["completed", "failed", "cancelled", "closed"]);
@@ -753,10 +757,26 @@ export function createGrokProvider(options = {}) {
     async health({native = false} = {}) {
       let started = null;
       let fixture = null;
+      const healthEvidence = {
+        cli_probe: "failed",
+        native_canary: native ? "failed" : "not_requested",
+        proven_operations: []
+      };
       try {
         const observed = await probeBinary(binary);
         providerVersion = clean(observed?.version || providerVersion, 500);
-        const report = {healthy: true, provider: PROVIDER, provider_version: providerVersion, model: configuredModel, protocol: PROTOCOL, inherited_mcp_count: 0};
+        healthEvidence.cli_probe = "passed";
+        const report = {
+          healthy: true,
+          provider: PROVIDER,
+          provider_version: providerVersion,
+          model: configuredModel,
+          protocol: PROTOCOL,
+          inherited_mcp_count: 0,
+          candidate_kind: "external-provider",
+          capabilities: ROUTE_CAPABILITIES,
+          health_evidence: healthEvidence
+        };
         if (native) {
           fixture = configuredNativeCanaryCwd === null ? await createNativeCanaryFixture("codex-agent-team-grok-") : null;
           const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
@@ -784,6 +804,8 @@ export function createGrokProvider(options = {}) {
           if (fixture && !(await fixture.verifyUnchanged())) {
             throw new GrokProviderError("Native Grok canary modified its read-only fixture.", {kind: "path_boundary", method: "health"});
           }
+          healthEvidence.native_canary = "passed";
+          healthEvidence.proven_operations = ["readonly"];
         }
         return report;
       } catch (error) {
@@ -794,6 +816,9 @@ export function createGrokProvider(options = {}) {
           model: configuredModel,
           protocol: PROTOCOL,
           inherited_mcp_count: 0,
+          candidate_kind: "external-provider",
+          capabilities: ROUTE_CAPABILITIES,
+          health_evidence: healthEvidence,
           error: typedError(error, {kind: "configuration"}).message
         };
       } finally {

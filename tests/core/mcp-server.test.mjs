@@ -134,7 +134,47 @@ test("MCP health exposes the frozen runtime capabilities", async () => {
   assert.deepEqual(payload.contract.packet_versions, [1, 2]);
   assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff"]);
   assert.equal(payload.contract.session_continuable, false);
+  assert.deepEqual(payload.contract.routing, {
+    decision_owner: "codex",
+    external_provider_selection: "explicit",
+    fallback: "forbidden",
+    native_codex_candidates: "policy-only"
+  });
   assert.deepEqual(payload.contract.required_forbidden_actions, ["commit", "merge", "push", "publish", "deploy", "credential changes"]);
+});
+
+test("MCP health keeps the default probe cheap and forwards only explicit native opt-in", async () => {
+  const calls = {claude: [], grok: []};
+  const claude = fakeProvider("claude-code");
+  const grok = fakeProvider("grok-build");
+  claude.health = async (options) => { calls.claude.push(options); return {provider: "claude-code", healthy: true}; };
+  grok.health = async (options) => { calls.grok.push(options); return {provider: "grok-build", healthy: true}; };
+  const server = createMcpServer({
+    claude,
+    grok,
+    buildInfo: {version: "0.2.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const healthTool = (await server.handle({jsonrpc: "2.0", id: 13, method: "tools/list", params: {}}))
+    .result.tools.find(({name}) => name === "agent_team_health");
+  assert.deepEqual(healthTool.inputSchema.properties.native, {type: "boolean"});
+
+  await server.handle({
+    jsonrpc: "2.0",
+    id: 14,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {}}
+  });
+  await server.handle({
+    jsonrpc: "2.0",
+    id: 15,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: true}}
+  });
+
+  assert.deepEqual(calls, {
+    claude: [undefined, {native: true}],
+    grok: [undefined, {native: true}]
+  });
 });
 
 test("MCP bounds oversized provider values as valid JSON", async () => {
