@@ -608,7 +608,7 @@ function redactQuarantinedOutput(session, value, {final = false} = {}) {
   while (cursor < value.length) {
     const character = value[cursor];
     if (session.redactionQuarantine === "ambiguous") {
-      if (/[\s"'A-Za-z0-9_-]/.test(character)) {
+      if (/[\s"']/.test(character)) {
         cursor += 1;
         continue;
       }

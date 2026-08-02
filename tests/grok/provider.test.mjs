@@ -765,6 +765,27 @@ test("Grok resumes ordinary output after an ambiguous carry deadline", async (t)
   assert.equal(full.response, "[REDACTED]. ordinary-tail-must-remain");
 });
 
+test("Grok resumes alphanumeric output after an ambiguous carry deadline", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "token"}});
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  fake.emit({
+    sessionUpdate: "agent_message_chunk",
+    content: {text: "ization ordinary-tail-must-remain"}
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  const full = await provider.poll({session_id: started.session_id});
+
+  assert.equal(full.status, "completed");
+  assert.equal(full.response, "[REDACTED]ization ordinary-tail-must-remain");
+});
+
 test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
