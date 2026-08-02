@@ -18,7 +18,8 @@ const ROUTE_CAPABILITIES = Object.freeze({
   operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge", "x-search"]),
   model_policy: "packet-exact"
 });
-const SECRET_PATTERN = /(authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token)(\s*["']?\s*[:=]\s*["']?)[^\s,"';}]+/gi;
+const SECRET_KEYS = "authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token";
+const SECRET_PATTERN = new RegExp(`(${SECRET_KEYS})(\\s*["']?\\s*[:=]\\s*["']?)[^\\s,"';}]+`, "gi");
 const PUBLIC_STATUSES = new Set(["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]);
 const TERMINAL_PROVIDER_STATUSES = new Set(["completed", "failed", "cancelled", "closed"]);
 const GROK_ENV_ALLOWLIST = Object.freeze([
@@ -31,6 +32,15 @@ const FORBIDDEN_COMMAND = /(?:^|\s)(?:git\s+(?:commit|merge|push|tag)|npm\s+publ
 const SAFE_STRING_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const OUTPUT_BATCH_BYTES = 4 * 1024;
 const OUTPUT_BATCH_WAIT_MS = 25;
+const OUTPUT_SECRET_PREFIX_PATTERN = new RegExp(`(${SECRET_KEYS})(\\s*["']?\\s*[:=]\\s*["']?)`, "i");
+const OUTPUT_SECRET_CARRY_PATTERN = new RegExp(`(?:${SECRET_KEYS})[\\s"':=]*$`, "i");
+const OUTPUT_SECRET_KEY_LITERALS = Object.freeze([
+  "authorization", "apikey", "api-key", "api_key", "api key",
+  "clientsecret", "client-secret", "client_secret", "client secret",
+  "accesstoken", "access-token", "access_token", "access token",
+  "refreshtoken", "refresh-token", "refresh_token", "refresh token",
+  "password", "cookie", "token"
+]);
 
 const clean = (value, limit = 8000) => String(value ?? "").replace(SECRET_PATTERN, "$1$2[REDACTED]").slice(0, limit);
 const execFileAsync = promisify(execFile);
@@ -566,35 +576,69 @@ function takeUtf8Prefix(text, limitBytes) {
 }
 
 function emitOutputBatch(session, text) {
-  const sanitized = clean(text, 200_000);
-  const bytes = Buffer.byteLength(sanitized);
+  const bytes = Buffer.byteLength(text);
   if (bytes === 0) return;
   const fromByte = session.outputBytes;
   const toByte = fromByte + bytes;
-  session.response = `${session.response}${sanitized}`.slice(0, 200_000);
+  session.response = `${session.response}${text}`.slice(0, 200_000);
   session.outputBytes = toByte;
-  session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text: sanitized});
+  session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text});
 }
 
-function flushOutput(session) {
-  clearOutputTimer(session);
-  if (session.pendingOutputBytes === 0) return;
-  emitOutputBatch(session, session.pendingOutput);
-  session.pendingOutput = "";
-  session.pendingOutputBytes = 0;
+function outputCarryStart(text) {
+  let start = text.length;
+  const completeKey = text.match(OUTPUT_SECRET_CARRY_PATTERN);
+  if (completeKey) start = Math.min(start, completeKey.index);
+  const lower = text.toLowerCase();
+  for (const key of OUTPUT_SECRET_KEY_LITERALS) {
+    const maximum = Math.min(key.length - 1, lower.length);
+    for (let length = maximum; length > 0; length -= 1) {
+      if (key.startsWith(lower.slice(-length))) {
+        start = Math.min(start, text.length - length);
+        break;
+      }
+    }
+  }
+  return start;
 }
 
-function armOutputTimer(session) {
-  if (session.outputTimer !== null || session.pendingOutputBytes === 0) return;
-  session.outputTimer = setTimeout(() => {
-    session.outputTimer = null;
-    flushOutput(session);
-  }, OUTPUT_BATCH_WAIT_MS);
-  session.outputTimer.unref?.();
+function redactOutput(session, value, {final = false} = {}) {
+  session.redactionCarry += value;
+  let sanitized = "";
+  while (session.redactionCarry.length > 0) {
+    if (session.redactingValue) {
+      const delimiter = session.redactionCarry.search(/[\s,"';}]/);
+      if (delimiter < 0) {
+        session.redactionCarry = "";
+        break;
+      }
+      sanitized += session.redactionCarry[delimiter];
+      session.redactionCarry = session.redactionCarry.slice(delimiter + 1);
+      session.redactingValue = false;
+      continue;
+    }
+    const secret = session.redactionCarry.match(OUTPUT_SECRET_PREFIX_PATTERN);
+    if (secret) {
+      sanitized += `${session.redactionCarry.slice(0, secret.index)}${secret[0]}[REDACTED]`;
+      session.redactionCarry = session.redactionCarry.slice(secret.index + secret[0].length);
+      session.redactingValue = true;
+      continue;
+    }
+    if (final) {
+      sanitized += session.redactionCarry;
+      session.redactionCarry = "";
+      break;
+    }
+    const carryStart = outputCarryStart(session.redactionCarry);
+    sanitized += session.redactionCarry.slice(0, carryStart);
+    session.redactionCarry = session.redactionCarry.slice(carryStart);
+    break;
+  }
+  if (final) session.redactingValue = false;
+  return sanitized;
 }
 
-function appendOutput(session, value) {
-  const fragment = String(value ?? "").slice(0, 200_000);
+function appendSanitizedOutput(session, fragment) {
   if (fragment.length === 0) return;
   session.pendingOutput += fragment;
   session.pendingOutputBytes += Buffer.byteLength(fragment);
@@ -610,15 +654,41 @@ function appendOutput(session, value) {
   armOutputTimer(session);
 }
 
+function flushOutput(session, {final = false} = {}) {
+  clearOutputTimer(session);
+  if (final) appendSanitizedOutput(session, redactOutput(session, "", {final: true}));
+  clearOutputTimer(session);
+  if (session.pendingOutputBytes > 0) {
+    emitOutputBatch(session, session.pendingOutput);
+    session.pendingOutput = "";
+    session.pendingOutputBytes = 0;
+  }
+}
+
+function armOutputTimer(session) {
+  if (session.outputTimer !== null || session.pendingOutputBytes === 0) return;
+  session.outputTimer = setTimeout(() => {
+    session.outputTimer = null;
+    flushOutput(session);
+  }, OUTPUT_BATCH_WAIT_MS);
+  session.outputTimer.unref?.();
+}
+
+function appendOutput(session, value) {
+  const fragment = String(value ?? "").slice(0, 200_000);
+  if (fragment.length === 0) return;
+  appendSanitizedOutput(session, redactOutput(session, fragment));
+}
+
 function releaseSession(session) {
-  flushOutput(session);
+  flushOutput(session, {final: true});
   session.released = true;
   session.core.release();
 }
 
 function setProviderStatus(session, status) {
   if (session.providerStatus === status) return;
-  if (TERMINAL_PROVIDER_STATUSES.has(status)) flushOutput(session);
+  if (TERMINAL_PROVIDER_STATUSES.has(status)) flushOutput(session, {final: true});
   session.providerStatus = status;
   if (session.intakeStatus !== "rejected") session.status = status;
   session.core.bump("status", {status});
@@ -628,7 +698,7 @@ function setProviderStatus(session, status) {
 }
 
 function beginFinalObservation(session) {
-  flushOutput(session);
+  flushOutput(session, {final: true});
   if (session.observationPromise !== null) return;
   if (session.operation !== "worker") {
     session.observationPromise = Promise.resolve();
@@ -975,6 +1045,8 @@ export function createGrokProvider(options = {}) {
         pendingOutputBytes: 0,
         outputBytes: 0,
         outputTimer: null,
+        redactionCarry: "",
+        redactingValue: false,
         released: false
       };
       sessions.set(id, session);
@@ -1033,7 +1105,7 @@ export function createGrokProvider(options = {}) {
         }, timeoutMs);
         session.turn = turn.then(async (result) => {
           if (terminalStatus(session.providerStatus)) return;
-          flushOutput(session);
+          flushOutput(session, {final: true});
           if (session.operation === "x-search") {
             session.verificationEvidence.push(...xStatusTimestampEvidence(session.response));
           }

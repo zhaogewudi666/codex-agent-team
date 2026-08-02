@@ -611,14 +611,15 @@ test("thousands of tiny Grok chunks produce bounded continuous output and stable
   );
 });
 
-test("Grok redacts a sensitive key and value split across adjacent output chunks", async (t) => {
+test("Grok redacts a sensitive key and value split across an output flush boundary", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
   const provider = createProvider(fake);
   const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
 
-  for (const chunk of ["api_", "key=secret-", "token"]) {
+  const prefix = "x".repeat(4_088);
+  for (const chunk of [`${prefix}api_`, "key=", "secret-", "token"]) {
     fake.emit({sessionUpdate: "agent_message_chunk", content: {text: chunk}});
   }
   fake.prompt.resolve({stopReason: "end_turn"});
@@ -635,8 +636,8 @@ test("Grok redacts a sensitive key and value split across adjacent output chunks
     .join("");
   const full = await provider.poll({session_id: started.session_id});
 
-  assert.equal(publicOutput, "api_key=[REDACTED]");
-  assert.equal(full.response, "api_key=[REDACTED]");
+  assert.equal(publicOutput, `${prefix}api_key=[REDACTED]`);
+  assert.equal(full.response, `${prefix}api_key=[REDACTED]`);
   assert.doesNotMatch(publicOutput, /secret-token/);
   assert.doesNotMatch(full.response, /secret-token/);
 });
