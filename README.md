@@ -81,7 +81,7 @@ Canary 只读取官方 CLI 已有登录状态，在临时只读 fixture 中运�
 
 公开 MCP 工具保持刻意精简：
 
-- Claude：`claude_spawn_readonly`、`claude_spawn_worker`、`claude_poll`、`claude_send`、`claude_cancel`、`claude_close`
+- Claude：`claude_spawn_readonly`、`claude_spawn_worker`、`claude_ask`、`claude_review`、`claude_challenge`、`claude_poll`、`claude_send`、`claude_cancel`、`claude_close`
 - Grok：`grok_spawn_readonly`、`grok_spawn_worker`、`grok_ask`、`grok_review`、`grok_challenge`、`grok_search_x`、`grok_poll`、`grok_send`、`grok_cancel`、`grok_close`
 - Runtime：`agent_team_health`
 

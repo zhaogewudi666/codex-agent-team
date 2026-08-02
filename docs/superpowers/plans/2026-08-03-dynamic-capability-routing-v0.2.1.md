@@ -54,7 +54,7 @@
 - Consumes: existing `DISPATCH_PROFILES`, `CONTRACT_CAPABILITIES`, provider `health(options)`, `inspectPlan(packets)`, and MCP `agent_team_health`.
 - Produces: profile fields `max_external_lanes` and `max_replacements`; `CONTRACT_CAPABILITIES.routing`; provider health fields `candidate_kind`, `capabilities`, and `health_evidence`; MCP health input `{native?: boolean}`.
 
-- [ ] **Deliver and verify route evidence and hard profile caps**
+- [x] **Deliver and verify route evidence and hard profile caps**
 
   1. Add failing tests proving exact profile caps, plan rejection above the effective lane cap, unchanged provider enums/v1-v2 validity, provider operation declarations, cheap default health, and exact `native:true` forwarding.
   2. Run `node --test tests/core/contract-v2.test.mjs tests/core/mcp-server.test.mjs tests/claude/health.test.mjs tests/grok/provider.test.mjs tests/unit/public-contract.test.mjs` and confirm failures are caused by missing fields/forwarding/cap enforcement.
@@ -69,7 +69,7 @@
 
 ### Task 2: Bounded Output Events and Poll Telemetry
 
-**Status:** in progress
+**Status:** verified
 
 **Depends on:** Task 1 verified; session ring semantics frozen.
 
@@ -87,7 +87,7 @@
 - Consumes: `createSessionCore.bump/eventsSince/waitForChange/recordPollResult`, provider snapshot bounding, Grok `agent_message_chunk` updates.
 - Produces: Grok `output` event payload `{from_byte, to_byte, text}`; cursor-poll response inclusion rules; cumulative `overhead.bytes_returned` using response/event payload bytes.
 
-- [ ] **Deliver and verify output coalescing and telemetry**
+- [x] **Deliver and verify output coalescing and telemetry**
 
   1. Add failing tests that stream 17,970 bytes through thousands of tiny Grok chunks and assert fewer than 256 continuous output events, no false reset, no accumulated response on a normal cursor poll, terminal flush, preserved full/reset summary, and non-zero stable byte telemetry for both providers.
   2. Run `node --test tests/grok/provider.test.mjs tests/claude/runtime-v2.test.mjs tests/core/session-core.test.mjs` and confirm the expected event-count/response/telemetry failures.
@@ -97,13 +97,13 @@
 
 **Commit boundary:** Commit the coherent streaming/telemetry change as `fix: coalesce provider output events` after focused verification.
 
-**Completion evidence:** not run
+**Completion evidence:** Commits `919ae6af65a5e0a8964d1806cbc13e3e1f295de0` through `5488e5aa787526d789ec17ea471aa3c1e38ee4ed` implement batching, incremental polling, byte telemetry, terminal/release guards, streaming redaction, bounded carry, deadline flush, and safe ordinary-tail recovery. Controller and independent-review reruns passed the final Task 2 focused matrix 54/54 and the complete Grok suite 40/40. Independent review closed every Critical/Important finding and reported no remaining issue in the bound Task 2 paths. Final report SHA-256: `ff0f0bc52615cd525c0571599875d0894d688b32b1b3122ceea8890f81003beb`.
 
-**Execution updates:** none
+**Execution updates:** Independent review expanded the original tests with cross-chunk and cross-flush redaction, late terminal/release updates, bounded ambiguous carry, 25 ms carry deadlines, and alphanumeric safe-tail recovery. Each demonstrated failure was fixed at the adapter boundary without changing the shared event-ring algorithm.
 
 ### Task 3: Dynamic Routing Skill, Release Identity, and Integration
 
-**Status:** worker verified; controller behavior samples and independent review pending
+**Status:** verified
 
 **Depends on:** Tasks 1 and 2 verified and independently reviewed.
 
@@ -136,6 +136,6 @@
 
 **Commit boundary:** Commit the integrated verified change as `feat: add dynamic capability routing` only after the whole-change review is clean.
 
-**Completion evidence:** Worker-observed RED was 21/29 passing with eight expected failures across routing policy, ignored local-state ownership, and `0.2.1` release identity. Focused GREEN was 29/29; a supplemental design-bound packet-boundary proof was also observed RED then GREEN. The final worker tree passed `npm test` (184/184), `npm run test:unit` (3/3), `npm run test:integration` (12/12), `npm run validate:plugin` (all nine checks), and `git diff --check`. Current Skill SHA-256 is `9ee5830625e4b1f50e33c30a7a7ee999634690f0fadbaa3aacbeabbc3c196aa0`. Per the task brief, the controller still owns five fresh behavior samples and independent whole-change review before integration acceptance.
+**Completion evidence:** Worker-observed RED was 21/29 passing with eight expected failures across routing policy, ignored-local-state ownership, and `0.2.1` release identity. Focused GREEN was 29/29, and seven fresh behavior samples (five evidence-routing cases plus two controls) all preserved the required direct/overlap controls and selected or vetoed routes from current evidence. Current Skill SHA-256 is `9ee5830625e4b1f50e33c30a7a7ee999634690f0fadbaa3aacbeabbc3c196aa0`. Independent whole-change review found four Important issues: tracked `.superpowers` scan bypass, ambiguous-output deadline starvation, deadline tail over-redaction, and unreachable declared Claude operations. Commits through `c24f6050a22a57fcf1582fe3105f75c507272e27` closed all four with RED/GREEN regressions. The controller exact-tree matrix then passed `npm test` (190/190), `npm run test:unit` (3/3), `npm run test:integration` (12/12), `npm run validate:plugin` (all nine checks), and `git diff --check`; independent review reported no remaining Critical or Important issue. No authenticated native canary, installation, activation, merge, push, publication, or tag was performed.
 
-**Execution updates:** Added `scripts/validate-plugin.mjs` and `tests/core/cli.test.mjs` after the required SDD ledger reproduced a publishable-scan false positive. The root cause is the validator walking ignored local process state; excluding `.superpowers` is the smallest fix and preserves rejection in actual package content. Replaced fixed provider-role guidance with the approved per-node decision order, audit record, exact profile caps, class-local cooldown, and visible same-scope replacement controls. Bound package and plugin metadata plus release assertions to `0.2.1`; unrelated fixture versions remain unchanged.
+**Execution updates:** Added `scripts/validate-plugin.mjs` and `tests/core/cli.test.mjs` after the required SDD ledger reproduced a publishable-scan false positive. The final boundary skips only specific `.superpowers` files that Git confirms are ignored in the exact worktree root; tracked, force-added, non-Git, and nested archive content remains scanned. Replaced fixed provider-role guidance with the approved per-node decision order, audit record, exact profile caps, class-local cooldown, and visible same-scope replacement controls. Exposed Claude `ask`, `review`, and `challenge` tools so every declared health capability has a provider-prefixed MCP materialization path. Bound package and plugin metadata plus release assertions to `0.2.1`; unrelated fixture versions remain unchanged.
