@@ -678,6 +678,40 @@ test("Grok bounds pathological ambiguous secret carry across many chunks", async
   assert.doesNotMatch(JSON.stringify(full), /real-sensitive-value/);
 });
 
+test("Grok resumes ordinary output after bounded ambiguous secret carry", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacketV2(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "safe token"}});
+  for (let index = 0; index < 8; index += 1) {
+    fake.emit({sessionUpdate: "agent_message_chunk", content: {text: " ".repeat(64)}});
+  }
+  fake.emit({
+    sessionUpdate: "agent_message_chunk",
+    content: {text: ". ordinary-tail-must-remain"}
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const changed = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  const publicOutput = changed.events
+    .filter((event) => event.kind === "output")
+    .map((event) => event.payload.text)
+    .join("");
+  const full = await provider.poll({session_id: started.session_id});
+
+  assert.equal(changed.status, "completed");
+  assert.equal(publicOutput, "safe [REDACTED]. ordinary-tail-must-remain");
+  assert.equal(full.response, "safe [REDACTED]. ordinary-tail-must-remain");
+});
+
 test("a reset-required Grok cursor poll includes the bounded response summary", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);

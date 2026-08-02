@@ -603,10 +603,47 @@ function outputCarryStart(text) {
   return start;
 }
 
+function redactQuarantinedOutput(session, value, {final = false} = {}) {
+  let cursor = 0;
+  while (cursor < value.length) {
+    const character = value[cursor];
+    if (session.redactionQuarantine === "ambiguous") {
+      if (/[\s"']/.test(character)) {
+        cursor += 1;
+        continue;
+      }
+      if (character === ":" || character === "=") {
+        session.redactionQuarantine = "before_value";
+        cursor += 1;
+        continue;
+      }
+      session.redactionQuarantine = null;
+      return redactOutput(session, value.slice(cursor), {final});
+    }
+    if (session.redactionQuarantine === "before_value") {
+      if (/[\s"']/.test(character)) {
+        cursor += 1;
+        continue;
+      }
+      session.redactionQuarantine = "value";
+      continue;
+    }
+    const remainder = value.slice(cursor);
+    const delimiter = remainder.search(/[\s,"';}]/);
+    if (delimiter < 0) {
+      cursor = value.length;
+      break;
+    }
+    session.redactionQuarantine = null;
+    return `${remainder[delimiter]}${redactOutput(session, remainder.slice(delimiter + 1), {final})}`;
+  }
+  if (final) session.redactionQuarantine = null;
+  return "";
+}
+
 function redactOutput(session, value, {final = false} = {}) {
-  if (session.redactionQuarantined) {
-    if (final) session.redactionQuarantined = false;
-    return "";
+  if (session.redactionQuarantine !== null) {
+    return redactQuarantinedOutput(session, value, {final});
   }
   session.redactionCarry += value;
   let sanitized = "";
@@ -640,7 +677,7 @@ function redactOutput(session, value, {final = false} = {}) {
     if (Buffer.byteLength(session.redactionCarry) > OUTPUT_REDACTION_CARRY_BYTES) {
       sanitized += "[REDACTED]";
       session.redactionCarry = "";
-      session.redactionQuarantined = true;
+      session.redactionQuarantine = "ambiguous";
     }
     break;
   }
@@ -1057,7 +1094,7 @@ export function createGrokProvider(options = {}) {
         outputTimer: null,
         redactionCarry: "",
         redactingValue: false,
-        redactionQuarantined: false,
+        redactionQuarantine: null,
         released: false
       };
       sessions.set(id, session);
