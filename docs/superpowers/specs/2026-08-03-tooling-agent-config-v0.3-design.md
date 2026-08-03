@@ -87,7 +87,12 @@ uses npm to resolve one `package-lock.json` in a task-owned staging directory,
 records its SHA-256, audits every resolved artifact identity, and then installs
 with `npm ci --ignore-scripts --omit=dev`. The lock and its digest remain in the
 versioned private install directory so the transitive dependency closure cannot
-float on later starts.
+float on later starts. Because `@mendable/firecrawl-js@4.25.2` fixes its Axios
+dependency at vulnerable `1.16.1`, the retained root manifest and lock apply the
+smallest security override, exact `axios@1.18.0` with npm integrity
+`sha512-E32NzpYKp++W7XRe52rHiXV2ehxmh3wbdgO7MHeFM+vqxLBYHzt0ElkiImtOBxtOmyp0yoC8C6uESVV84Y2/hw==`.
+The override is accepted only when `npm ci`, `npm ls`, a zero-finding audit, and
+the authenticated search and scrape canaries all pass.
 
 The bridge sets `FIRECRAWL_NO_SEARCH_FEEDBACK=1`. The optional feedback tool is
 therefore not registered and no search-quality feedback is submitted. This
@@ -103,7 +108,8 @@ avoids the wrapper's post-install download and background update behavior.
 | --- | --- |
 | Repository | `alibaba/open-code-review` |
 | Release | `v1.8.6` |
-| Tag commit | `a17e884c2bb2f460f694cf757deb2bf3d93dcd82` |
+| Annotated tag object | `a17e884c2bb2f460f694cf757deb2bf3d93dcd82` |
+| Peeled commit | `1b193db3587e4d3f429bd8c8213479d63e3b4f21` |
 | Asset | macOS arm64 release binary |
 | Asset size | `44,711,298` bytes |
 | Asset SHA-256 | `1f977293beef63b499b4a6ca8e66a174bb983ad74290924ff2fc1df65744c2b2` |
