@@ -31,8 +31,24 @@ test("third-party attribution binds the reviewed Grok baseline", async () => {
 });
 
 test("release tag is bound to package and plugin manifest versions", async () => {
-  assert.deepEqual(await verifyReleaseTag("v0.2.1"), {tag: "v0.2.1", version: "0.2.1"});
-  await assert.rejects(verifyReleaseTag("v0.2.0"), /must be v0\.2\.1/);
+  assert.deepEqual(await verifyReleaseTag("v0.2.2"), {tag: "v0.2.2", version: "0.2.2"});
+  await assert.rejects(verifyReleaseTag("v0.2.1"), /must be v0\.2\.2/);
+  await assert.rejects(verifyReleaseTag("v0.2.0"), /must be v0\.2\.2/);
+});
+
+test("public documentation installs the immutable v0.2.2 release tag", async () => {
+  const [packageJson, chinese, english] = await Promise.all([
+    read("package.json").then(JSON.parse),
+    read("README.md"),
+    read("README.en.md")
+  ]);
+  assert.equal(packageJson.version, "0.2.2");
+  assert.match(chinese, /0\.2\.2/);
+  assert.match(english, /0\.2\.2/);
+  assert.match(chinese, /--ref v0\.2\.2/);
+  assert.match(english, /--ref v0\.2\.2/);
+  assert.doesNotMatch(chinese, /未发布的源码候选版本/);
+  assert.doesNotMatch(english, /unpublished source candidate/);
 });
 
 test("native release attestation binds both providers to the exact commit", () => {

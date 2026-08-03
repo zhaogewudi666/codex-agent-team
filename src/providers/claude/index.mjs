@@ -132,7 +132,7 @@ export function createClaudeProvider(options = {}) {
     });
   };
 
-  async function health({ native = false } = {}) {
+  async function health({ native = false, model } = {}) {
     const result = {
       provider: PROVIDER_NAME,
       healthy: false,
@@ -275,7 +275,11 @@ export function createClaudeProvider(options = {}) {
       return result;
     }
 
-    if (nativeModel === null) {
+    // Per-call model overrides the provider/env default for this canary only.
+    const canaryModel = typeof model === "string" && model.trim().length > 0
+      ? model.trim()
+      : nativeModel;
+    if (canaryModel === null) {
       return unavailable({
         errorClass: "configuration",
         providerErrorCode: "native_model_required",
@@ -291,7 +295,7 @@ export function createClaudeProvider(options = {}) {
       const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
       started = await spawn({
         operation: "readonly",
-        packet: buildNativeCanaryPacket({cwd: nativeCanaryCwd, model: nativeModel, timeoutSeconds: nativeTimeoutSeconds})
+        packet: buildNativeCanaryPacket({cwd: nativeCanaryCwd, model: canaryModel, timeoutSeconds: nativeTimeoutSeconds})
       });
       const deadline = Date.now() + nativeTimeoutSeconds * 1000;
       let snapshot = started;

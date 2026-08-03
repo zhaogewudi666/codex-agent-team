@@ -552,6 +552,34 @@ test("revision poll wakes on ACP updates and avoids repeated accumulated output"
   assert.equal(notModified.overhead.poll_not_modified_count, 1);
 });
 
+test("terminal Grok session supports compact incremental poll then full retained response", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const retained = "terminal-full-response";
+  const fake = fakeTransportFactory({responseOnPrompt: retained});
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const incremental = await provider.poll({
+    session_id: started.session_id,
+    after_revision: started.revision,
+    wait_seconds: 0
+  });
+  assert.equal(incremental.terminal, true);
+  assert.equal(incremental.poll_outcome, "changed");
+  assert.equal(Object.hasOwn(incremental, "response"), false);
+  assert.ok(Array.isArray(incremental.events));
+  assert.ok(incremental.events.length > 0);
+
+  const full = await provider.poll({session_id: started.session_id});
+  assert.equal(full.terminal, true);
+  assert.equal(full.response, retained);
+  assert.equal(Object.hasOwn(full, "poll_outcome"), false);
+  assert.equal(Object.hasOwn(full, "events"), false);
+});
+
 test("thousands of tiny Grok chunks produce bounded continuous output and stable poll telemetry", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);

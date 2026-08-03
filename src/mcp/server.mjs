@@ -27,14 +27,21 @@ const workerProperties = {
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
 
 export const TOOL_DEFINITIONS = [
-  {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({native: {type: "boolean"}})},
+  {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({
+    native: {type: "boolean"},
+    claude_model: {
+      type: "string",
+      minLength: 1,
+      description: "Exact Claude model for the native Claude canary only. Valid only with native=true; never becomes a routing default."
+    }
+  })},
   {name: "agent_team_validate_packet", description: "Validate and digest a frozen task packet without starting a provider.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
   {name: "claude_ask", description: "Ask Claude for an independent read-only answer.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_review", description: "Ask Claude to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_challenge", description: "Ask Claude to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "claude_poll", description: "Poll a Claude Code session, optionally waiting for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
+  {name: "claude_poll", description: "Poll a Claude Code session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
   {name: "claude_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "claude_cancel", description: "Cancel a Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "claude_close", description: "Close a terminal Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
@@ -44,7 +51,7 @@ export const TOOL_DEFINITIONS = [
   {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
-  {name: "grok_poll", description: "Poll a Grok Build ACP session, optionally waiting for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
+  {name: "grok_poll", description: "Poll a Grok Build ACP session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
   {name: "grok_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])}
@@ -114,8 +121,34 @@ export function createMcpServer({claude, grok, buildInfo}) {
     const target = route(name);
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
     if (target.method === "health") {
-      const healthOptions = args.native === true ? {native: true} : undefined;
-      const [claudeHealth, grokHealth] = await Promise.all([claude.health(healthOptions), grok.health(healthOptions)]);
+      const hasClaudeModel = Object.hasOwn(args, "claude_model");
+      if (hasClaudeModel && args.native !== true) {
+        throw Object.assign(
+          new Error("claude_model is valid only with native=true for agent_team_health."),
+          {kind: "configuration", parameterKeys: ["claude_model", "native"]}
+        );
+      }
+      let claudeModel = null;
+      if (hasClaudeModel) {
+        if (typeof args.claude_model !== "string" || args.claude_model.trim().length === 0) {
+          throw Object.assign(
+            new Error("claude_model must be a non-empty exact Claude model id."),
+            {kind: "configuration", parameterKeys: ["claude_model"]}
+          );
+        }
+        claudeModel = args.claude_model.trim();
+      }
+      if (args.native === true) {
+        const claudeHealthOptions = claudeModel === null
+          ? {native: true}
+          : {native: true, model: claudeModel};
+        const [claudeHealth, grokHealth] = await Promise.all([
+          claude.health(claudeHealthOptions),
+          grok.health({native: true})
+        ]);
+        return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
+      }
+      const [claudeHealth, grokHealth] = await Promise.all([claude.health(undefined), grok.health(undefined)]);
       return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
     }
     if (target.method === "validate") {

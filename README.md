@@ -32,12 +32,16 @@
 
 凭据只由对应官方 CLI 管理。请勿把 token、cookie、私钥或完整环境变量写入仓库、命令参数或 Issue。
 
+## 版本
+
+当前发布身份是 **0.2.2**（`package.json` / `.codex-plugin/plugin.json`）。公开安装固定到不可变标签 `v0.2.2`；活动进程仍需按下文的构建身份检查单独验收。
+
 ## 安装
 
-使用固定版本安装公开 Git Marketplace：
+使用固定、已存在的发布标签安装公开 Git Marketplace：
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.1
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.2.2
 codex plugin add codex-agent-team@codex-agent-team
 ```
 

@@ -111,6 +111,32 @@ test("Claude cursor polls return only incremental data and record stable byte te
   );
 });
 
+test("terminal Claude session supports compact incremental poll then full retained response", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  const retained = "terminal-full-response";
+  await child.emitEvent(streamEvents.resultSuccess({result: retained}));
+  await child.exit(0);
+  await flush();
+
+  const incremental = await provider.poll({
+    session_id: spawned.session_id,
+    after_revision: spawned.revision,
+    wait_seconds: 0
+  });
+  assert.equal(incremental.terminal, true);
+  assert.equal(incremental.poll_outcome, "changed");
+  assert.equal(Object.hasOwn(incremental, "response"), false);
+  assert.ok(Array.isArray(incremental.events));
+  assert.ok(incremental.events.length > 0);
+  assert.ok(incremental.events.some((event) => event.kind === "status"));
+
+  const full = await provider.poll({session_id: spawned.session_id});
+  assert.equal(full.terminal, true);
+  assert.equal(full.response, retained);
+  assert.equal(Object.hasOwn(full, "poll_outcome"), false);
+  assert.equal(Object.hasOwn(full, "events"), false);
+});
+
 test("v2 dispatch max_wait_seconds clamps Claude long polls", async (t) => {
   const {provider, spawned} = await startSession(t, {
     emitInit: false,

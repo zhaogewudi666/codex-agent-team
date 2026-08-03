@@ -7,7 +7,7 @@ const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
 test("plugin manifest exposes the portable MCP and skill package", async () => {
   const manifest = await readJson(new URL("../../.codex-plugin/plugin.json", import.meta.url));
   assert.equal(manifest.name, "codex-agent-team");
-  assert.equal(manifest.version, "0.2.1");
+  assert.equal(manifest.version, "0.2.2");
   assert.equal(manifest.author.name, "zhaogewudi666");
   assert.equal(manifest.repository, "https://github.com/zhaogewudi666/codex-agent-team");
   assert.equal(manifest.license, "MIT");

@@ -62,4 +62,18 @@ test("provider adapter contract names the exact shared exports", async () => {
   assert.match(contract, /health_evidence/);
   assert.match(contract, /max_external_lanes/);
   assert.match(contract, /max_replacements/);
+  assert.match(contract, /incremental events/i);
+  assert.match(contract, /full bounded snapshot/i);
+});
+
+test("MCP poll tools describe complementary incremental and full retrieval", async () => {
+  const {TOOL_DEFINITIONS} = await import("../../src/mcp/server.mjs");
+  for (const name of ["claude_poll", "grok_poll"]) {
+    const tool = TOOL_DEFINITIONS.find((entry) => entry.name === name);
+    assert.ok(tool, `${name} must exist`);
+    assert.match(tool.description, /after_revision/i);
+    assert.match(tool.description, /compact incremental/i);
+    assert.match(tool.description, /retained full response/i);
+    assert.match(tool.inputSchema.properties.after_revision.description, /compact incremental/i);
+  }
 });

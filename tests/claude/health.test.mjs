@@ -117,6 +117,103 @@ test("native health runs a bounded authenticated canary with the exact model and
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 
+test("native health accepts a per-call model without mutating provider defaults", async () => {
+  const perCallModel = "claude-per-call-canary-model";
+  const cli = new FakeClaudeCli();
+  const scriptNativeCanary = () => {
+    cli.scriptVersion("2.1.220");
+    cli.onLaunch(async (child, launch) => {
+      await child.emitEvent(streamEvents.init({
+        model: flagValue(launch.args, "--model"),
+        cwd: launch.cwd,
+        mcpServers: [],
+        agents: ["bounded-reader"]
+      }));
+      await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
+      await child.exit(0);
+    });
+  };
+  scriptNativeCanary();
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeModel: CLAUDE_MODEL,
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30
+  });
+
+  const health = await provider.health({native: true, model: perCallModel});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.native_canary.attestation.model, perCallModel);
+  assert.equal(flagValue(cli.launches[1].args, "--model"), perCallModel);
+
+  scriptNativeCanary();
+  const fallback = await provider.health({native: true});
+  assert.equal(fallback.healthy, true);
+  assert.equal(fallback.native_canary.attestation.model, CLAUDE_MODEL);
+  assert.equal(flagValue(cli.launches[3].args, "--model"), CLAUDE_MODEL);
+});
+
+test("native health falls back to environment model when per-call model is absent", async () => {
+  const envModel = "claude-env-canary-model";
+  const previous = process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
+  process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL = envModel;
+  try {
+    const cli = new FakeClaudeCli();
+    cli.scriptVersion("2.1.220");
+    cli.onLaunch(async (child, launch) => {
+      await child.emitEvent(streamEvents.init({
+        model: flagValue(launch.args, "--model"),
+        cwd: launch.cwd,
+        mcpServers: [],
+        agents: ["bounded-reader"]
+      }));
+      await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
+      await child.exit(0);
+    });
+    const provider = await createProviderUnderTest({
+      cli,
+      nativeCanaryCwd: process.cwd(),
+      nativeTimeoutSeconds: 30
+    });
+
+    const health = await provider.health({native: true});
+
+    assert.equal(health.healthy, true);
+    assert.equal(health.native_canary.attestation.model, envModel);
+    assert.equal(process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL, envModel);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
+    else process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL = previous;
+  }
+});
+
+test("native health remains native_model_required when no exact model is available", async () => {
+  const previous = process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
+  delete process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
+  try {
+    const cli = new FakeClaudeCli();
+    cli.scriptVersion("2.1.220");
+    const provider = await createProviderUnderTest({
+      cli,
+      nativeCanaryCwd: process.cwd(),
+      nativeTimeoutSeconds: 30
+    });
+
+    const health = await provider.health({native: true});
+
+    assert.equal(health.healthy, false);
+    assert.equal(health.available, true);
+    assert.equal(health.error.provider_error_code, "native_model_required");
+    assert.equal(health.health_evidence.cli_probe, "passed");
+    assert.equal(health.health_evidence.native_canary, "failed");
+    assert.equal(cli.launches.length, 1, "native canary must not launch without an exact model");
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
+    else process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL = previous;
+  }
+});
+
 test("provider maps release buildInfo into every Claude attestation", async () => {
   const cli = new FakeClaudeCli();
   const provider = await createProviderUnderTest({

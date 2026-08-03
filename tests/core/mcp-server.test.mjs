@@ -87,6 +87,17 @@ test("MCP surface contains only the approved tools", async () => {
   for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["claude_ask", "claude_review", "claude_challenge", "grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
     assert.ok(tool.inputSchema.required.includes("packet"), `${tool.name} must require a frozen task packet`);
   }
+  for (const pollName of ["claude_poll", "grok_poll"]) {
+    const poll = response.result.tools.find(({name}) => name === pollName);
+    assert.match(poll.description, /after_revision/i, `${pollName} must document after_revision`);
+    assert.match(poll.description, /incremental|compact/i, `${pollName} must document compact incremental retrieval`);
+    assert.match(poll.description, /full|retained/i, `${pollName} must document full retained response retrieval`);
+    assert.match(
+      poll.inputSchema.properties.after_revision.description || "",
+      /incremental|compact/i,
+      `${pollName}.after_revision must describe compact incremental events`
+    );
+  }
 });
 
 test("MCP validates a packet without dispatching a provider", async () => {
@@ -160,6 +171,12 @@ test("MCP health keeps the default probe cheap and forwards only explicit native
   const healthTool = (await server.handle({jsonrpc: "2.0", id: 13, method: "tools/list", params: {}}))
     .result.tools.find(({name}) => name === "agent_team_health");
   assert.deepEqual(healthTool.inputSchema.properties.native, {type: "boolean"});
+  assert.equal(healthTool.inputSchema.properties.claude_model.type, "string");
+  assert.equal(healthTool.inputSchema.properties.claude_model.minLength, 1);
+  assert.match(
+    healthTool.inputSchema.properties.claude_model.description,
+    /native=true|native canary/i
+  );
 
   await server.handle({
     jsonrpc: "2.0",
@@ -177,6 +194,58 @@ test("MCP health keeps the default probe cheap and forwards only explicit native
   assert.deepEqual(calls, {
     claude: [undefined, {native: true}],
     grok: [undefined, {native: true}]
+  });
+});
+
+test("MCP health accepts claude_model only with native=true and forwards it only to Claude", async () => {
+  const calls = {claude: [], grok: []};
+  const claude = fakeProvider("claude-code");
+  const grok = fakeProvider("grok-build");
+  claude.health = async (options) => { calls.claude.push(options); return {provider: "claude-code", healthy: true}; };
+  grok.health = async (options) => { calls.grok.push(options); return {provider: "grok-build", healthy: true}; };
+  const server = createMcpServer({
+    claude,
+    grok,
+    buildInfo: {version: "0.2.2", commit: "test", digest: "a".repeat(64)}
+  });
+
+  const rejectedAbsentNative = await server.handle({
+    jsonrpc: "2.0",
+    id: 16,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {claude_model: "claude-exact-model"}}
+  });
+  const rejectedFalseNative = await server.handle({
+    jsonrpc: "2.0",
+    id: 17,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: false, claude_model: "claude-exact-model"}}
+  });
+  const rejectedEmpty = await server.handle({
+    jsonrpc: "2.0",
+    id: 18,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: true, claude_model: "   "}}
+  });
+  const accepted = await server.handle({
+    jsonrpc: "2.0",
+    id: 19,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: true, claude_model: "  claude-exact-model  "}}
+  });
+
+  const parseError = (response) => JSON.parse(response.result.content[0].text).error;
+  assert.equal(rejectedAbsentNative.result.isError, true);
+  assert.equal(parseError(rejectedAbsentNative).kind, "configuration");
+  assert.match(parseError(rejectedAbsentNative).message, /claude_model|native/i);
+  assert.equal(rejectedFalseNative.result.isError, true);
+  assert.equal(parseError(rejectedFalseNative).kind, "configuration");
+  assert.equal(rejectedEmpty.result.isError, true);
+  assert.equal(parseError(rejectedEmpty).kind, "configuration");
+  assert.equal(accepted.result.isError ?? false, false);
+  assert.deepEqual(calls, {
+    claude: [{native: true, model: "claude-exact-model"}],
+    grok: [{native: true}]
   });
 });
 

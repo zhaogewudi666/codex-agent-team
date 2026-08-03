@@ -32,12 +32,16 @@ The plugin never commits, merges, pushes, publishes, deploys, or changes your Co
 
 Credentials stay with the official provider CLIs. Never place tokens, cookies, private keys, or full environment dumps in the repository, command arguments, or issues.
 
+## Version
+
+The current release identity is **0.2.2** (`package.json` / `.codex-plugin/plugin.json`). Public installation is pinned to the immutable `v0.2.2` tag; the active process still requires the separate build-identity check below.
+
 ## Install
 
-Install the public Git marketplace at an immutable release:
+Install the public Git marketplace at an immutable published tag that already exists:
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.1.1
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.2.2
 codex plugin add codex-agent-team@codex-agent-team
 ```
 
