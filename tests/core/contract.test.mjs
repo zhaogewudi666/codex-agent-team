@@ -148,6 +148,14 @@ test("worker result attestation must match the packet and include evidence", () 
       inherited_mcp_count: 0
     },
     changed_paths: [],
+    worktree_state: {
+      observation: "not_applicable",
+      disposition: "not_applicable",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: null,
+      final_digest: null
+    },
     verification_evidence: [{command: "review", exit_code: 0}],
     remaining_risks: []
   };

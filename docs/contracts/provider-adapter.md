@@ -50,7 +50,9 @@ This runtime keeps `continuable` false for every session. `send(request)` always
 rejects with a capability error. Continuation uses `restart-with-handoff`: a
 bounded, digest-bound handoff is placed in a new task packet and starts a new
 visible session. `cancel` is idempotent. `close` removes retained session state
-only after the provider child has reached a terminal state.
+only after the provider child has reached a terminal state and returns the last
+settled terminal evidence. It is a retention operation: it must not overwrite
+a completed, failed, or cancelled provider or intake outcome with `closed`.
 
 ## Lifecycle contract
 
@@ -68,6 +70,25 @@ Every externally visible state change increments `revision`. Events are kept in
 a bounded ring; a cursor older than the ring receives `reset_required` and a
 same-response bounded snapshot rather than silent data loss.
 
+Every meaningful provider event also updates bounded activity telemetry:
+`timings.last_activity_ms`, `timings.silence_ms`,
+`timings.deadline_remaining_ms`, `overhead.activity_event_count`, and
+`overhead.activity_wake_count`. Activity means only that the adapter observed a
+valid event; it is never evidence of hidden model reasoning. An event that did
+not otherwise advance revision may publish at most one `activity` wake per ten
+seconds. Existing output and status events do not publish a duplicate wake.
+
+`not_modified`, silence, and process liveness never cancel a session. The
+packet's immutable `budget.timeout_seconds` is the only execution deadline, and
+activity never resets or extends it.
+
+All terminal paths enter one idempotent finalization barrier: stop accepting
+updates, request provider cancellation or termination at most once, await
+bounded transport/process quiescence, capture stable evidence when applicable,
+resolve intake, then return the terminal snapshot. Stable worktree observation
+takes at most three snapshots 25 ms apart and requires two consecutive equal
+digests. If quiescence or stability cannot be proved, the result fails closed.
+
 ## Worker intake contract
 
 A worker captures its Git-visible worktree baseline before the provider starts.
@@ -79,6 +100,14 @@ Snapshots keep `provider_status` and `intake_status` separate. Provider success
 with owned-only changes yields `intake_status: accepted`. Provider success with
 outside-owned changes preserves `provider_status: completed`, but the public
 status is `failed`, `intake_status` is `rejected`, and `accepted` is false.
+
+Every snapshot includes a bounded `worktree_state` with observation,
+disposition, quarantine/recovery flags, and baseline/final digests. A terminal
+worker never remains `pending`. Failed or cancelled workers with no changes are
+rejected without quarantine; any changed, outside-owned, unstable, failed, or
+unknown worktree is rejected and quarantined for explicit recovery. Quarantine
+is evidence only: adapters never create markers or automatically reset,
+checkout, clean, stash, delete, or release an overlapping write lease.
 
 ## Attestation contract
 
@@ -102,3 +131,13 @@ The sanitized error payload contains provider, operation, failed protocol
 method, provider error code when present, safe parameter keys, and remediation.
 It never contains credentials, complete environment variables, cookies,
 authorization headers, raw settings, or private key material.
+
+Both providers also expose the same normalized `failure_reason` and
+`retryability` fields. Reasons are `authentication`, `balance_exhausted`,
+`quota_exhausted`, `rate_limited`, `budget_timeout`, `transport`, `protocol`,
+`permission`, or `provider_unknown`; retryability is
+`after_external_resolution`, `backoff`, `fresh_session`, `not_retryable`, or
+`unknown`. Classification uses exact provider codes first and conservative
+in-memory diagnostic patterns second. Balance/quota failures require external
+account resolution, rate limits permit bounded backoff, and none causes an
+automatic provider replacement or scope expansion.

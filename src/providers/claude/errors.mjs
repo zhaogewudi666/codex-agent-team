@@ -47,11 +47,67 @@ const SAFE_TOKEN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 
 export const safeToken = (value) => (typeof value === "string" && SAFE_TOKEN.test(value) ? value : null);
 
+const EXACT_FAILURE_CODES = new Map([
+  ["authentication_error", "authentication"],
+  ["invalid_api_key", "authentication"],
+  ["insufficient_balance", "balance_exhausted"],
+  ["insufficient_credits", "balance_exhausted"],
+  ["balance_exhausted", "balance_exhausted"],
+  ["quota_exceeded", "quota_exhausted"],
+  ["quota_exhausted", "quota_exhausted"],
+  ["usage_limit_reached", "quota_exhausted"],
+  ["rate_limit_error", "rate_limited"],
+  ["rate_limited", "rate_limited"],
+  ["too_many_requests", "rate_limited"],
+  ["budget_timeout", "budget_timeout"],
+  ["econnreset", "transport"],
+  ["etimedout", "transport"],
+  ["transport_error", "transport"]
+]);
+
+const DIAGNOSTIC_FAILURE_PATTERNS = Object.freeze([
+  ["authentication", /invalid api key|not logged in|please sign in|authentication failed|unauthenticated|unauthorized|oauth token (?:expired|revoked|invalid)|\b(?:401|403)\b/i],
+  ["balance_exhausted", /(?:insufficient|low|empty|depleted|exhausted).{0,32}(?:balance|credits?)|(?:balance|credits?).{0,32}(?:insufficient|low|empty|depleted|exhausted)/i],
+  ["quota_exhausted", /(?:quota|usage limit).{0,32}(?:exceeded|exhausted|reached)|(?:exceeded|exhausted|reached).{0,32}(?:quota|usage limit)/i],
+  ["rate_limited", /rate[ -]?limit(?:ed| exceeded)?|too many requests|\b429\b/i]
+]);
+
+const RETRYABILITY_BY_REASON = Object.freeze({
+  authentication: "after_external_resolution",
+  budget_timeout: "fresh_session",
+  balance_exhausted: "after_external_resolution",
+  quota_exhausted: "after_external_resolution",
+  rate_limited: "backoff",
+  protocol: "not_retryable",
+  permission: "fresh_session",
+  transport: "backoff"
+});
+
+function classifyFailure(errorClass, providerErrorCode, diagnosticText) {
+  const normalizedCode = typeof providerErrorCode === "string" ? providerErrorCode.toLowerCase() : null;
+  let failureReason = normalizedCode === null ? null : EXACT_FAILURE_CODES.get(normalizedCode) ?? null;
+  if (failureReason === null && typeof diagnosticText === "string") {
+    failureReason = DIAGNOSTIC_FAILURE_PATTERNS.find(([, pattern]) => pattern.test(diagnosticText))?.[0] ?? null;
+  }
+  failureReason ??= ({
+    authentication: "authentication",
+    timeout: "budget_timeout",
+    protocol: "protocol",
+    permission: "permission",
+    path_boundary: "permission"
+  })[errorClass] ?? "provider_unknown";
+  return {
+    failureReason,
+    retryability: RETRYABILITY_BY_REASON[failureReason] ?? "unknown"
+  };
+}
+
 export function buildErrorPayload({
   errorClass,
   operation = null,
   method,
   providerErrorCode = null,
+  diagnosticText = null,
   safeParameterKeys = [],
   remediation,
   message
@@ -59,6 +115,9 @@ export function buildErrorPayload({
   if (!ERROR_CLASSES.includes(errorClass)) {
     throw new Error(`unknown provider error class: ${String(errorClass)}`);
   }
+
+  const {failureReason, retryability} = classifyFailure(errorClass, providerErrorCode, diagnosticText);
+
   return Object.freeze({
     class: errorClass,
     provider: PROVIDER_NAME,
@@ -69,7 +128,9 @@ export function buildErrorPayload({
       (Array.isArray(safeParameterKeys) ? safeParameterKeys : []).filter((key) => typeof key === "string")
     ),
     remediation: redact(String(remediation)),
-    message: redact(String(message))
+    message: redact(String(message)),
+    failure_reason: failureReason,
+    retryability: retryability
   });
 }
 

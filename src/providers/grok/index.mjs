@@ -4,7 +4,7 @@ import {stat, realpath} from "node:fs/promises";
 import {basename, dirname, isAbsolute, relative, resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
-import {computePacketDigest, resolvePacketRuntimeLimits, validateTaskPacket} from "../../contract/index.mjs";
+import {computePacketDigest, resolvePacketRuntimeLimits, resolveTerminalIntake, validateTaskPacket} from "../../contract/index.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {createNativeCanaryFixture} from "../../shared/native-canary.mjs";
@@ -46,10 +46,111 @@ const OUTPUT_SECRET_KEY_LITERALS = Object.freeze([
 const clean = (value, limit = 8000) => String(value ?? "").replace(SECRET_PATTERN, "$1$2[REDACTED]").slice(0, limit);
 const execFileAsync = promisify(execFile);
 
+const EXACT_FAILURE_CODES = new Map([
+  ["authentication_error", "authentication"],
+  ["invalid_api_key", "authentication"],
+  ["insufficient_balance", "balance_exhausted"],
+  ["insufficient_credits", "balance_exhausted"],
+  ["balance_exhausted", "balance_exhausted"],
+  ["quota_exceeded", "quota_exhausted"],
+  ["quota_exhausted", "quota_exhausted"],
+  ["usage_limit_reached", "quota_exhausted"],
+  ["rate_limit_error", "rate_limited"],
+  ["rate_limited", "rate_limited"],
+  ["too_many_requests", "rate_limited"],
+  ["budget_timeout", "budget_timeout"],
+  ["econnreset", "transport"],
+  ["etimedout", "transport"],
+  ["transport_error", "transport"]
+]);
+
+const DIAGNOSTIC_FAILURE_PATTERNS = Object.freeze([
+  ["authentication", /invalid api key|not logged in|please sign in|authentication failed|unauthenticated|unauthorized|oauth token (?:expired|revoked|invalid)|\b(?:401|403)\b/i],
+  ["balance_exhausted", /(?:insufficient|low|empty|depleted|exhausted).{0,32}(?:balance|credits?)|(?:balance|credits?).{0,32}(?:insufficient|low|empty|depleted|exhausted)/i],
+  ["quota_exhausted", /(?:quota|usage limit).{0,32}(?:exceeded|exhausted|reached)|(?:exceeded|exhausted|reached).{0,32}(?:quota|usage limit)/i],
+  ["rate_limited", /rate[ -]?limit(?:ed| exceeded)?|too many requests|\b429\b/i]
+]);
+
+const RETRYABILITY_BY_REASON = Object.freeze({
+  authentication: "after_external_resolution",
+  budget_timeout: "fresh_session",
+  balance_exhausted: "after_external_resolution",
+  quota_exhausted: "after_external_resolution",
+  rate_limited: "backoff",
+  protocol: "not_retryable",
+  permission: "fresh_session",
+  transport: "backoff"
+});
+
+const FIXED_FAILURE_MESSAGES = Object.freeze({
+  authentication: "Grok authentication failed.",
+  balance_exhausted: "Grok account balance is exhausted.",
+  quota_exhausted: "Grok usage quota is exhausted.",
+  rate_limited: "Grok rate limit was reached.",
+  budget_timeout: "The provider run exceeded its immutable budget.",
+  transport: "Grok transport failed.",
+  protocol: "Grok ACP protocol failed.",
+  permission: "Grok requested permission outside the packet-bound policy.",
+  provider_unknown: "Grok provider failed."
+});
+
+const PRESERVE_MESSAGE_KINDS = new Set([
+  "configuration",
+  "capability",
+  "path_boundary",
+  "stale_activation",
+  "cancelled"
+]);
+
 function normalizeProviderCode(code) {
   if (Number.isInteger(code)) return code;
   if (typeof code === "string" && SAFE_STRING_CODE.test(code)) return code;
   return null;
+}
+
+function classifyFailure(kind, providerErrorCode, diagnosticText) {
+  const normalizedCode = typeof providerErrorCode === "string" ? providerErrorCode.toLowerCase() : null;
+  let failureReason = normalizedCode === null ? null : EXACT_FAILURE_CODES.get(normalizedCode) ?? null;
+  if (failureReason === null && typeof diagnosticText === "string") {
+    failureReason = DIAGNOSTIC_FAILURE_PATTERNS.find(([, pattern]) => pattern.test(diagnosticText))?.[0] ?? null;
+  }
+  failureReason ??= ({
+    authentication: "authentication",
+    timeout: "budget_timeout",
+    protocol: "protocol",
+    permission: "permission",
+    path_boundary: "permission"
+  })[kind] ?? "provider_unknown";
+  return {
+    failureReason,
+    retryability: RETRYABILITY_BY_REASON[failureReason] ?? "unknown"
+  };
+}
+
+function publicFailureMessage(kind, failureReason, cleanedMessage) {
+  if (PRESERVE_MESSAGE_KINDS.has(kind)) return cleanedMessage;
+  return FIXED_FAILURE_MESSAGES[failureReason] || cleanedMessage;
+}
+
+function defaultWorktreeState(operation) {
+  if (operation === "worker") {
+    return {
+      observation: "pending",
+      disposition: "not_applicable",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: null,
+      final_digest: null
+    };
+  }
+  return {
+    observation: "not_applicable",
+    disposition: "not_applicable",
+    quarantined: false,
+    recovery_required: false,
+    baseline_digest: null,
+    final_digest: null
+  };
 }
 
 function buildChildEnvironment(source = process.env) {
@@ -61,26 +162,46 @@ function buildChildEnvironment(source = process.env) {
 }
 
 export class GrokProviderError extends Error {
-  constructor(message, {kind = "provider", code = null, method = null, parameterKeys = [], remediation = null} = {}) {
-    super(clean(message));
+  constructor(message, {
+    kind = "provider",
+    code = null,
+    method = null,
+    parameterKeys = [],
+    remediation = null,
+    diagnosticText = null
+  } = {}) {
+    const rawDiagnostic = diagnosticText ?? message;
+    const cleanedMessage = clean(message);
+    const {failureReason, retryability} = classifyFailure(kind, code, rawDiagnostic);
+    super(publicFailureMessage(kind, failureReason, cleanedMessage));
     this.name = "GrokProviderError";
     this.kind = kind;
     this.code = normalizeProviderCode(code);
     this.method = method ? clean(method, 200) : null;
     this.parameterKeys = parameterKeys.map((key) => clean(key, 100)).slice(0, 40);
     this.remediation = remediation ? clean(remediation) : null;
+    this.failure_reason = failureReason;
+    this.retryability = retryability;
   }
 }
 
 function typedError(error, defaults = {}) {
-  if (error instanceof GrokProviderError) return error;
-  const message = clean(error?.message || error || "Unknown Grok failure");
-  return new GrokProviderError(message, {
+  if (error instanceof GrokProviderError) {
+    if (!error.failure_reason || !error.retryability) {
+      const {failureReason, retryability} = classifyFailure(error.kind, error.code, error.message);
+      error.failure_reason = error.failure_reason || failureReason;
+      error.retryability = error.retryability || retryability;
+    }
+    return error;
+  }
+  const rawMessage = error?.message || error || "Unknown Grok failure";
+  return new GrokProviderError(clean(rawMessage), {
     kind: error?.kind || defaults.kind || "provider",
     code: normalizeProviderCode(error?.code) ?? normalizeProviderCode(defaults.code),
     method: error?.method || defaults.method,
     parameterKeys: error?.parameterKeys || defaults.parameterKeys || [],
-    remediation: error?.remediation || defaults.remediation || "Verify the official Grok CLI, authentication, ACP protocol, and exact model."
+    remediation: error?.remediation || defaults.remediation || "Verify the official Grok CLI, authentication, ACP protocol, and exact model.",
+    diagnosticText: String(rawMessage)
   });
 }
 
@@ -459,26 +580,52 @@ function xStatusTimestampEvidence(text) {
 function createLegacyCollectChangedPathsObserver(collectChangedPaths) {
   return ({worktree, ownedPaths}) => {
     const normalizedOwned = normalizeOwnedPaths(ownedPaths || []);
+    const captureFinal = async () => {
+      const changedPaths = await collectChangedPaths(worktree);
+      const list = Array.isArray(changedPaths)
+        ? [...new Set(changedPaths.map(String))].sort()
+        : [];
+      const ownedChanges = [];
+      const outsideOwnedChanges = [];
+      for (const path of list) {
+        if (changedPathIsOwned(path, normalizedOwned)) ownedChanges.push(path);
+        else outsideOwnedChanges.push(path);
+      }
+      return {
+        changed_paths: list,
+        owned_changes: ownedChanges,
+        outside_owned_changes: outsideOwnedChanges,
+        records: [],
+        remaining_risks: [],
+        final_digest: null,
+        stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}
+      };
+    };
     return {
       async captureBaseline() {
-        return {observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}};
-      },
-      async captureFinal() {
-        const changedPaths = await collectChangedPaths(worktree);
-        const list = Array.isArray(changedPaths) ? changedPaths.map(String) : [];
-        const ownedChanges = [];
-        const outsideOwnedChanges = [];
-        for (const path of list) {
-          if (changedPathIsOwned(path, normalizedOwned)) ownedChanges.push(path);
-          else outsideOwnedChanges.push(path);
-        }
         return {
-          changed_paths: list,
-          owned_changes: ownedChanges,
-          outside_owned_changes: outsideOwnedChanges,
+          observed_paths: 0,
+          baseline_digest: null,
+          stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}
+        };
+      },
+      captureFinal,
+      async captureStableFinal() {
+        // A path list is not content-bound evidence. Invoke the legacy hook
+        // once so Git/status failures stay observable, then refuse acceptance.
+        const latest = await captureFinal();
+        return {
+          observation: "failed",
+          snapshot_count: 1,
+          baseline_digest: null,
+          final_digest: null,
+          changed_paths: [],
+          owned_changes: [],
+          outside_owned_changes: [],
           records: [],
           remaining_risks: [],
-          stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}
+          stats: latest?.stats ?? {hashed_files: 0, hashed_bytes: 0, observation_ms: 0},
+          observation_error_code: "legacy_observer_content_unproved"
         };
       }
     };
@@ -503,7 +650,9 @@ function serializeGrokError(error) {
     code: typed.code,
     method: typed.method,
     parameterKeys: [...typed.parameterKeys],
-    remediation: typed.remediation
+    remediation: typed.remediation,
+    failure_reason: typed.failure_reason,
+    retryability: typed.retryability
   };
 }
 
@@ -534,6 +683,7 @@ function createSnapshot(session, {compact = false, pollOutcome = null, events = 
       inherited_mcp_count: 0
     },
     changed_paths: compact ? [] : [...session.changedPaths],
+    worktree_state: structuredClone(session.worktreeState),
     verification_evidence: compact ? [] : [...session.verificationEvidence],
     remaining_risks: compact ? [] : [...session.remainingRisks],
     timings: session.core.timings,
@@ -584,6 +734,8 @@ function emitOutputBatch(session, text) {
   session.response = `${session.response}${text}`.slice(0, 200_000);
   session.outputBytes = toByte;
   session.core.bump("output", {from_byte: fromByte, to_byte: toByte, text});
+  // Output already advances revision and wakes poll; count activity without a second wakeup.
+  session.core.touchActivity({revisionAlreadyAdvanced: true});
 }
 
 function outputCarryStart(text) {
@@ -729,6 +881,9 @@ function armOutputTimer(session) {
 }
 
 function appendOutput(session, value) {
+  if (session.finalizing || session.released || terminalStatus(session.providerStatus) || terminalStatus(session.status)) {
+    return;
+  }
   const fragment = String(value ?? "").slice(0, 200_000);
   if (fragment.length === 0) return;
   appendSanitizedOutput(session, redactOutput(session, fragment));
@@ -742,37 +897,97 @@ function releaseSession(session) {
 }
 
 function setProviderStatus(session, status) {
-  if (session.providerStatus === status) return;
+  if (session.providerStatus === status) return false;
   if (TERMINAL_PROVIDER_STATUSES.has(status)) flushOutput(session, {final: true});
   session.providerStatus = status;
   if (session.intakeStatus !== "rejected") session.status = status;
   session.core.bump("status", {status});
+  // Status already advances revision and wakes poll; count activity without a second wakeup.
+  session.core.touchActivity({revisionAlreadyAdvanced: true});
   if (session.operation !== "worker" && status === "completed") {
     session.accepted = true;
   }
+  return true;
 }
 
-function beginFinalObservation(session) {
+function requestSessionCancel(session) {
+  if (session.cancelSent || !session.nativeSessionId) return;
+  session.cancelSent = true;
+  transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
+}
+
+function beginFinalization(session) {
+  if (session.finalizationPromise) return session.finalizationPromise;
+  session.finalizing = true;
   flushOutput(session, {final: true});
-  if (session.observationPromise !== null) return;
-  if (session.operation !== "worker") {
-    session.observationPromise = Promise.resolve();
-    return;
-  }
-  if (!session.observer) {
-    session.observationPromise = Promise.resolve().then(() => rejectObservation(session, new GrokProviderError(
-      "Worktree observation is unavailable for this worker.",
-      {kind: "provider", method: "result/intake", code: "observation_unavailable"}
-    )));
-    return;
-  }
-  session.observationPromise = Promise.resolve(session.observer.captureFinal())
-    .then((observation) => applyObservation(session, observation))
-    .catch((error) => rejectObservation(session, error));
+  session.finalizationPromise = finalizeSession(session);
+  session.observationPromise = session.finalizationPromise;
+  return session.finalizationPromise;
 }
 
-function applyObservation(session, observation) {
-  session.changedPaths = Array.isArray(observation?.changed_paths) ? observation.changed_paths.map(String) : [];
+async function finalizeSession(session) {
+  try {
+    // Live failed/timed-out/cancelled prompts get exactly one session/cancel.
+    if (session.providerStatus === "failed" || session.providerStatus === "cancelled") {
+      requestSessionCancel(session);
+    }
+    if (!session.transportClosed) {
+      await session.transport.close().catch(() => {});
+      session.transportClosed = true;
+    }
+    const quiescent = session.transport.processExited === true;
+
+    if (session.operation !== "worker") {
+      const resolved = resolveTerminalIntake({
+        operation: session.operation,
+        providerStatus: session.providerStatus,
+        observation: null
+      });
+      session.status = resolved.status;
+      session.intakeStatus = resolved.intake_status;
+      session.accepted = resolved.accepted;
+      session.changedPaths = resolved.changed_paths;
+      session.violations = resolved.violations;
+      session.worktreeState = resolved.worktree_state;
+      return;
+    }
+
+    if (!session.observer || typeof session.observer.captureStableFinal !== "function") {
+      rejectObservation(session, new GrokProviderError(
+        "Worktree observation is unavailable for this worker.",
+        {kind: "provider", method: "result/intake", code: "observation_unavailable"}
+      ));
+      return;
+    }
+
+    if (!quiescent) {
+      applyStableObservation(session, {
+        observation: "failed",
+        snapshot_count: 0,
+        baseline_digest: null,
+        final_digest: null,
+        changed_paths: [],
+        owned_changes: [],
+        outside_owned_changes: [],
+        records: [],
+        stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0},
+        observation_error_code: "quiescence_unproved"
+      });
+      return;
+    }
+
+    try {
+      const observation = await session.observer.captureStableFinal();
+      applyStableObservation(session, observation);
+    } catch (error) {
+      rejectObservation(session, error);
+    }
+  } finally {
+    ensureHandoff(session);
+  }
+}
+
+function applyStableObservation(session, observation) {
   session.remainingRisks = Array.isArray(observation?.remaining_risks) ? observation.remaining_risks.map(String) : [];
   const stats = observation?.stats || {};
   session.core.recordPollResult({
@@ -782,41 +997,68 @@ function applyObservation(session, observation) {
   });
   session.verificationEvidence.push({
     method: "worktree-observer",
-    observed_paths: session.changedPaths.length,
+    observed_paths: observation?.changed_paths?.length ?? 0,
     hashed_files: Math.max(0, Number(stats.hashed_files) || 0),
-    hashed_bytes: Math.max(0, Number(stats.hashed_bytes) || 0)
+    hashed_bytes: Math.max(0, Number(stats.hashed_bytes) || 0),
+    observation: observation?.observation,
+    snapshot_count: observation?.snapshot_count
   });
-  const outside = Array.isArray(observation?.outside_owned_changes)
-    ? observation.outside_owned_changes.map(String).sort()
-    : [];
-  if (outside.length > 0) {
-    session.intakeStatus = "rejected";
-    session.accepted = false;
-    session.status = "failed";
-    session.violations = outside.map((path) => ({
-      code: "outside_owned_path",
-      path,
-      message: "The worktree changed outside the frozen owned paths."
-    }));
+
+  const resolved = resolveTerminalIntake({
+    operation: session.operation,
+    providerStatus: session.providerStatus,
+    observation
+  });
+
+  session.status = resolved.status;
+  session.intakeStatus = resolved.intake_status;
+  session.accepted = resolved.accepted;
+  session.changedPaths = resolved.changed_paths;
+  session.violations = resolved.violations;
+  session.worktreeState = resolved.worktree_state;
+
+  if (resolved.worktree_state?.disposition === "outside_owned_changes") {
     session.error = new GrokProviderError("The worker changed paths outside its frozen ownership set.", {
       kind: "path_boundary",
       method: "result/intake",
       parameterKeys: ["packet.ownership.owned_paths"],
       remediation: "Discard or manually isolate the out-of-scope changes; do not integrate this result."
     });
-  } else if (session.providerStatus === "completed") {
-    session.intakeStatus = "accepted";
-    session.accepted = true;
-    session.status = "completed";
-    session.violations = [];
+  } else if (resolved.status === "failed" && session.providerStatus === "completed" && session.error === null) {
+    session.error = new GrokProviderError("Final worktree evidence could not be accepted safely.", {
+      kind: "provider",
+      method: "result/intake",
+      code: observation?.observation_error_code || "observation_failed",
+      parameterKeys: ["packet.ownership.owned_paths"],
+      remediation: "Restore stable worktree observation before accepting provider output."
+    });
   }
   session.core.bump("intake", {status: session.intakeStatus, accepted: session.accepted});
+  session.core.touchActivity({revisionAlreadyAdvanced: true});
 }
 
 function rejectObservation(session, error) {
-  session.intakeStatus = "rejected";
-  session.accepted = false;
-  session.status = "failed";
+  const resolved = resolveTerminalIntake({
+    operation: session.operation,
+    providerStatus: session.providerStatus,
+    observation: {
+      observation: "failed",
+      baseline_digest: null,
+      final_digest: null,
+      observation_error_code: error?.code || "observation_failed"
+    }
+  });
+  session.intakeStatus = resolved.intake_status;
+  session.accepted = resolved.accepted;
+  session.status = resolved.status;
+  session.changedPaths = resolved.changed_paths;
+  session.worktreeState = resolved.worktree_state;
+  session.verificationEvidence.push({
+    method: "worktree-observer",
+    observation: "failed",
+    code: String(normalizeProviderCode(error?.code) ?? "observation_failed"),
+    snapshot_count: 0
+  });
   // Preserve git/status attribution from legacy collectChangedPaths failures.
   const gitStatusFailure = error?.method === "git/status" || /git/i.test(error?.message || "");
   session.error = typedError(error, {
@@ -829,16 +1071,17 @@ function rejectObservation(session, error) {
   session.violations = [{
     code: String(session.error.code || error?.code || "observation_failed"),
     message: session.error.message
-  }];
+  }, ...resolved.violations];
   session.core.bump("intake", {status: "rejected", accepted: false});
+  session.core.touchActivity({revisionAlreadyAdvanced: true});
 }
 
 async function settleObservation(session) {
   if (terminalStatus(session.providerStatus) || terminalStatus(session.status)) {
-    beginFinalObservation(session);
+    beginFinalization(session);
   }
-  if (session.observationPromise) await session.observationPromise;
-  ensureHandoff(session);
+  if (session.finalizationPromise) await session.finalizationPromise;
+  else if (session.observationPromise) await session.observationPromise;
 }
 
 function ensureHandoff(session) {
@@ -1052,7 +1295,7 @@ export function createGrokProvider(options = {}) {
       if (validated.operation === "worker") {
         try {
           observer = worktreeObserverFactory({worktree: validated.worktree, ownedPaths: validated.ownedPaths});
-          if (!observer || typeof observer.captureBaseline !== "function" || typeof observer.captureFinal !== "function") {
+          if (!observer || typeof observer.captureBaseline !== "function" || typeof observer.captureStableFinal !== "function") {
             throw new GrokProviderError("Invalid worktree observer.", {
               kind: "configuration",
               code: "observation_unavailable",
@@ -1076,6 +1319,10 @@ export function createGrokProvider(options = {}) {
         transport,
         observer,
         observationPromise: null,
+        finalizationPromise: null,
+        finalizing: false,
+        cancelSent: false,
+        transportClosed: false,
         core: createSessionCore({
           id,
           budgetMs: timeoutSeconds * 1000,
@@ -1091,6 +1338,7 @@ export function createGrokProvider(options = {}) {
         intakeStatus: validated.operation === "worker" ? "pending" : "not_applicable",
         accepted: false,
         violations: [],
+        worktreeState: defaultWorktreeState(validated.operation),
         response: "",
         changedPaths: [],
         verificationEvidence: [],
@@ -1107,29 +1355,45 @@ export function createGrokProvider(options = {}) {
       };
       sessions.set(id, session);
       transport.onUpdate((update) => {
-        if (update?.sessionUpdate === "agent_message_chunk"
-          && !session.released
-          && !terminalStatus(session.providerStatus)
-          && !terminalStatus(session.status)) {
+        if (session.released || session.finalizing
+          || terminalStatus(session.providerStatus)
+          || terminalStatus(session.status)) {
+          return;
+        }
+        if (update?.sessionUpdate === "agent_message_chunk") {
           appendOutput(session, update.content?.text || "");
+          return;
         }
-        if (update?.sessionUpdate === "waiting_permission" && !terminalStatus(session.providerStatus)) {
-          setProviderStatus(session, "waiting_permission");
+        if (update?.sessionUpdate === "waiting_permission") {
+          const advanced = setProviderStatus(session, "waiting_permission");
+          if (!advanced) session.core.touchActivity({revisionAlreadyAdvanced: false});
+          return;
         }
-        if (update?.sessionUpdate === "permission_allowed" && !terminalStatus(session.providerStatus)) {
-          setProviderStatus(session, "waiting_permission");
-          session.verificationEvidence.push({method: "session/request_permission", outcome: "allow_once", tool_call_id: update.toolCallId, reason: update.reason});
+        if (update?.sessionUpdate === "permission_allowed") {
+          const advanced = setProviderStatus(session, "waiting_permission");
+          session.verificationEvidence.push({
+            method: "session/request_permission",
+            outcome: "allow_once",
+            tool_call_id: update.toolCallId,
+            reason: update.reason
+          });
+          if (!advanced) session.core.touchActivity({revisionAlreadyAdvanced: false});
+          return;
         }
-        if (update?.sessionUpdate === "permission_denied" && !terminalStatus(session.providerStatus)) {
+        if (update?.sessionUpdate === "permission_denied") {
           session.error = new GrokProviderError("Grok requested permission outside the packet-bound policy.", {
             kind: "permission",
             method: "session/request_permission",
             remediation: "Narrow the task or update the frozen packet before starting a new session."
           });
-          session.verificationEvidence.push({method: "session/request_permission", outcome: "denied", tool_call_id: update.toolCallId, reason: update.reason});
+          session.verificationEvidence.push({
+            method: "session/request_permission",
+            outcome: "denied",
+            tool_call_id: update.toolCallId,
+            reason: update.reason
+          });
           setProviderStatus(session, "failed");
-          if (session.nativeSessionId) transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
-          beginFinalObservation(session);
+          beginFinalization(session);
         }
       });
       try {
@@ -1160,21 +1424,24 @@ export function createGrokProvider(options = {}) {
           prompt: [{type: "text", text: taskBriefing(validated, request.packet)}]
         }, timeoutMs);
         session.turn = turn.then(async (result) => {
-          if (terminalStatus(session.providerStatus)) return;
+          if (session.finalizing || terminalStatus(session.providerStatus)) return;
           flushOutput(session, {final: true});
           if (session.operation === "x-search") {
             session.verificationEvidence.push(...xStatusTimestampEvidence(session.response));
           }
           session.verificationEvidence.push({kind: "provider_result", method: "session/prompt", stop_reason: clean(result?.stopReason || "completed", 200)});
           setProviderStatus(session, "completed");
-          beginFinalObservation(session);
+          beginFinalization(session);
           await settleObservation(session);
         }).catch(async (error) => {
           if (session.providerStatus === "cancelled" || session.providerStatus === "closed") return;
-          if (terminalStatus(session.providerStatus)) return;
-          session.error = typedError(error, {kind: "protocol", method: error?.method || "session/prompt"});
+          if (session.finalizing || terminalStatus(session.providerStatus)) return;
+          session.error = typedError(error, {
+            kind: error?.kind || "protocol",
+            method: error?.method || "session/prompt"
+          });
           setProviderStatus(session, "failed");
-          beginFinalObservation(session);
+          beginFinalization(session);
           await settleObservation(session);
         });
         session.turn.catch(() => {});
@@ -1213,14 +1480,13 @@ export function createGrokProvider(options = {}) {
 
     async cancel(request) {
       const session = getSession(request);
-      if (terminalStatus(session.providerStatus) || terminalStatus(session.status)) {
+      if (terminalStatus(session.providerStatus) || terminalStatus(session.status) || session.finalizing) {
         await settleObservation(session);
         return createSnapshot(session);
       }
-      if (session.nativeSessionId) transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
       session.error = null;
       setProviderStatus(session, "cancelled");
-      beginFinalObservation(session);
+      beginFinalization(session);
       await settleObservation(session);
       return createSnapshot(session);
     },
@@ -1229,13 +1495,23 @@ export function createGrokProvider(options = {}) {
       if (!request) {
         const failures = [];
         for (const session of sessions.values()) {
-          if (!terminalStatus(session.providerStatus) && !terminalStatus(session.status)) {
-            transportNotification(session.transport, "session/cancel", {sessionId: session.nativeSessionId});
+          if (!terminalStatus(session.providerStatus) && !terminalStatus(session.status) && !session.finalizing) {
             setProviderStatus(session, "cancelled");
           }
-          beginFinalObservation(session);
-          await settleObservation(session);
-          try { await session.transport.close(); } catch (error) { failures.push(error); }
+          beginFinalization(session);
+          try {
+            await settleObservation(session);
+          } catch (error) {
+            failures.push(error);
+          }
+          if (!session.transportClosed) {
+            try {
+              await session.transport.close();
+              session.transportClosed = true;
+            } catch (error) {
+              failures.push(error);
+            }
+          }
           releaseSession(session);
           released.add(session.id);
         }
@@ -1248,8 +1524,10 @@ export function createGrokProvider(options = {}) {
         throw new GrokProviderError("Only terminal sessions can be closed.", {kind: "capability", parameterKeys: ["session_id"]});
       }
       await settleObservation(session);
-      await session.transport.close();
-      setProviderStatus(session, "closed");
+      if (!session.transportClosed) {
+        await session.transport.close().catch(() => {});
+        session.transportClosed = true;
+      }
       const snapshot = createSnapshot(session);
       releaseSession(session);
       sessions.delete(session.id);

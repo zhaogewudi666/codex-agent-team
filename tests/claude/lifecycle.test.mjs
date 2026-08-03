@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {validateWorkerResult} from "../../src/contract/index.mjs";
 import { flush, streamEvents, toolNames } from "./helpers/fake-claude-cli.mjs";
 import { assertSnapshot, rejectsWith, startSession } from "./helpers/provider.mjs";
 
@@ -229,13 +230,16 @@ test("close is refused until the provider child reaches a terminal state", async
 });
 
 test("close releases retained state after a terminal session", async (t) => {
-  const { provider, spawned, child } = await startSession(t);
+  const { provider, spawned, child, packet } = await startSession(t, {operation: "worker"});
 
   await child.emitEvent(streamEvents.resultSuccess({}));
   await child.exit(0);
 
   const closed = await provider.close({ sessionId: spawned.session_id });
-  await assertSnapshot(closed, { status: "closed", terminal: true, continuable: false });
+  await assertSnapshot(closed, { status: "completed", terminal: true, continuable: false });
+  assert.doesNotThrow(() => validateWorkerResult(packet, closed));
+  assert.equal(closed.provider_status, "completed");
+  assert.equal(closed.accepted, true);
 
   await rejectsWith(
     provider.poll({ sessionId: spawned.session_id }),
@@ -263,4 +267,156 @@ test("provider-wide close cancels live children and releases all retained state"
   assert.deepEqual(await provider.close(), {closed: true});
   assert.equal(child.killed, true);
   assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("terminal worker with changed files resolves intake instead of leaving it pending", async (t) => {
+  const {provider, spawned, child} = await startSession(t, {
+    operation: "worker",
+    providerOptions: {
+      worktreeObserverFactory: () => ({
+        async captureBaseline() {
+          return {observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0}};
+        },
+        async captureStableFinal() {
+          return {
+            observation: "stable",
+            snapshot_count: 2,
+            baseline_digest: "a".repeat(64),
+            final_digest: "b".repeat(64),
+            changed_paths: ["tests/claude/owned.mjs"],
+            owned_changes: ["tests/claude/owned.mjs"],
+            outside_owned_changes: [],
+            records: [],
+            stats: {hashed_files: 1, hashed_bytes: 100, porcelain_bytes: 50, observed_paths: 1}
+          };
+        }
+      })
+    }
+  });
+
+  await child.emitEvent(streamEvents.resultError({subtype: "error_during_execution"}));
+  await child.exit(1);
+  await flush();
+
+  const failed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.intake_status, "rejected", "terminal failed worker with changes must resolve intake");
+  assert.notEqual(failed.intake_status, "pending", "terminal worker must never remain pending");
+  assert.equal(failed.worktree_state.quarantined, true, "failed worker with changes must be quarantined");
+  assert.equal(failed.worktree_state.recovery_required, true);
+});
+
+test("finalization waits for child exit before stable worktree observation", async (t) => {
+  let exitHandled = false;
+  const observerCalls = [];
+  const {provider, spawned, child} = await startSession(t, {
+    operation: "worker",
+    providerOptions: {
+      worktreeObserverFactory: () => ({
+        async captureBaseline() {
+          observerCalls.push("baseline");
+          return {observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0}};
+        },
+        async captureStableFinal() {
+          observerCalls.push(`stable-final-after-exit:${exitHandled}`);
+          return {
+            observation: "stable",
+            snapshot_count: 2,
+            baseline_digest: "a".repeat(64),
+            final_digest: "a".repeat(64),
+            changed_paths: [],
+            owned_changes: [],
+            outside_owned_changes: [],
+            records: [],
+            stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0}
+          };
+        }
+      })
+    }
+  });
+
+  const originalExit = child.exit.bind(child);
+  child.exit = async (code, signal) => {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    exitHandled = true;
+    return originalExit(code, signal);
+  };
+
+  await child.emitEvent(streamEvents.resultSuccess({result: "done"}));
+  await child.exit(0);
+  await flush();
+
+  const completed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(completed.status, "completed");
+  assert.ok(observerCalls.some(call => call.includes("stable-final-after-exit:true")),
+    "captureStableFinal must wait for child exit");
+});
+
+test("repeated cancellation is idempotent and does not escalate termination twice", async (t) => {
+  const signals = [];
+  const {provider, spawned, child} = await startSession(t, {
+    providerOptions: {killGraceMs: 100}
+  });
+
+  child.kill = (signal = "SIGTERM") => {
+    signals.push(signal);
+    child.killed = true;
+    if (signal === "SIGKILL") void child.exit(null, signal);
+    return true;
+  };
+
+  await provider.cancel({session_id: spawned.session_id});
+  await provider.cancel({session_id: spawned.session_id});
+  await provider.cancel({session_id: spawned.session_id});
+
+  // Wait for potential escalation
+  await new Promise(resolve => setTimeout(resolve, 150));
+
+  const cancelled = await provider.poll({session_id: spawned.session_id});
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(signals.filter(s => s === "SIGTERM").length, 1, "SIGTERM should be sent exactly once");
+  assert.ok(signals.filter(s => s === "SIGKILL").length <= 1, "SIGKILL should be sent at most once");
+});
+
+test("unproved child quiescence rejects and quarantines without observing a live worktree", async (t) => {
+  let observationCalled = false;
+  const {provider, spawned, child} = await startSession(t, {
+    operation: "worker",
+    providerOptions: {
+      killGraceMs: 5,
+      worktreeObserverFactory: () => ({
+        async captureBaseline() {
+          return {observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0}};
+        },
+        async captureStableFinal() {
+          observationCalled = true;
+          throw new Error("must not observe before process quiescence");
+        }
+      })
+    }
+  });
+
+  child.kill = () => {
+    child.killed = true;
+    return true;
+  };
+  await child.emitEvent(streamEvents.resultError({message: "provider failed"}));
+  const pollPromise = provider.poll({session_id: spawned.session_id});
+  let snapshot;
+  try {
+    snapshot = await Promise.race([
+      pollPromise,
+      new Promise((resolve) => setTimeout(() => resolve("still-pending"), 50))
+    ]);
+    assert.notEqual(snapshot, "still-pending", "quiescence proof must have a bounded failure path");
+  } finally {
+    await child.exit(null, "SIGKILL");
+    await pollPromise;
+  }
+
+  assert.equal(observationCalled, false);
+  assert.equal(snapshot.intake_status, "rejected");
+  assert.equal(snapshot.worktree_state.observation, "failed");
+  assert.equal(snapshot.worktree_state.disposition, "unknown");
+  assert.equal(snapshot.worktree_state.quarantined, true);
 });

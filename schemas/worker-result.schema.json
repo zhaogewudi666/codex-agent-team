@@ -16,6 +16,7 @@
     "continuable",
     "attestation",
     "changed_paths",
+    "worktree_state",
     "verification_evidence",
     "remaining_risks"
   ],
@@ -87,6 +88,19 @@
       }
     },
     "changed_paths": {"type": "array", "items": {"type": "string"}},
+    "worktree_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation", "disposition", "quarantined", "recovery_required", "baseline_digest", "final_digest"],
+      "properties": {
+        "observation": {"enum": ["not_applicable", "pending", "stable", "unstable", "failed"]},
+        "disposition": {"enum": ["not_applicable", "unchanged", "owned_changes", "outside_owned_changes", "unknown"]},
+        "quarantined": {"type": "boolean"},
+        "recovery_required": {"type": "boolean"},
+        "baseline_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "final_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "changed_paths_summary": {
       "type": "object",
       "additionalProperties": false,
@@ -103,6 +117,13 @@
     "timings": {"type": "object"},
     "overhead": {"type": "object"},
     "handoff": {"type": ["object", "null"]},
-    "error": {"type": ["object", "null"]}
+    "error": {
+      "type": ["object", "null"],
+      "required": ["failure_reason", "retryability"],
+      "properties": {
+        "failure_reason": {"enum": ["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown"]},
+        "retryability": {"enum": ["after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"]}
+      }
+    }
   }
 }

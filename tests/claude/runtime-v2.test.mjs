@@ -5,13 +5,13 @@ import {FakeClaudeCli, flush, streamEvents} from "./helpers/fake-claude-cli.mjs"
 import {assertSnapshot, createProviderUnderTest, rejectsWith, startSession} from "./helpers/provider.mjs";
 import {buildTaskPacket} from "./helpers/task-packet.mjs";
 import {createRepositoryFixture} from "./helpers/workspace.mjs";
-import {computePacketDigest} from "../../src/contract/index.mjs";
+import {computePacketDigest, validateWorkerResult} from "../../src/contract/index.mjs";
 
 function observerDouble({outside = false, calls = []} = {}) {
   return () => ({
     async captureBaseline() {
       calls.push("baseline");
-      return {observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 1}};
+      return {observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 1}};
     },
     async captureFinal() {
       calls.push("final");
@@ -21,7 +21,23 @@ function observerDouble({outside = false, calls = []} = {}) {
         outside_owned_changes: outside ? ["foreign/outside.mjs"] : [],
         records: [],
         remaining_risks: [],
+        baseline_digest: "a".repeat(64),
+        final_digest: "b".repeat(64),
         stats: {hashed_files: 1, hashed_bytes: 12, observation_ms: 2}
+      };
+    },
+    async captureStableFinal() {
+      calls.push("stable-final");
+      return {
+        observation: "stable",
+        snapshot_count: 2,
+        baseline_digest: "a".repeat(64),
+        final_digest: outside ? "b".repeat(64) : "a".repeat(64),
+        changed_paths: outside ? ["foreign/outside.mjs", "tests/claude/owned.mjs"] : ["tests/claude/owned.mjs"],
+        owned_changes: ["tests/claude/owned.mjs"],
+        outside_owned_changes: outside ? ["foreign/outside.mjs"] : [],
+        records: [],
+        stats: {hashed_files: 1, hashed_bytes: 12, porcelain_bytes: 50, observed_paths: outside ? 2 : 1}
       };
     }
   });
@@ -187,7 +203,7 @@ test("worker captures its baseline before launch and accepts owned changes", asy
     accepted: true,
     terminal: true
   });
-  assert.deepEqual(calls, ["baseline", "final"]);
+  assert.deepEqual(calls, ["baseline", "stable-final"]);
   assert.deepEqual(completed.changed_paths, ["tests/claude/owned.mjs"]);
   assert.deepEqual(completed.violations, []);
   assert.ok(completed.verification_evidence.some((item) => item.method === "worktree-observer"));
@@ -230,4 +246,90 @@ test("restart-with-handoff produces a bounded digest-bound terminal handoff", as
   assert.equal(completed.handoff.provider, "claude-code");
   assert.ok(Buffer.byteLength(completed.handoff.response_excerpt) <= 8 * 1024);
   assert.ok(completed.verification_evidence.some((item) => item.kind === "provider_result"));
+});
+
+test("observer exceptions produce contract-valid bounded failure evidence", async (t) => {
+  const {provider, spawned, child, packet} = await startSession(t, {
+    operation: "worker",
+    providerOptions: {
+      worktreeObserverFactory: () => ({
+        async captureBaseline() {
+          return {observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0}};
+        },
+        async captureStableFinal() {
+          const error = new Error("observer exploded");
+          error.code = "observation_failed";
+          throw error;
+        }
+      })
+    }
+  });
+
+  await child.exit(1);
+  await flush();
+  const failed = await provider.poll({session_id: spawned.session_id});
+
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.worktree_state.observation, "failed");
+  assert.ok(failed.verification_evidence.some((item) =>
+    item.method === "worktree-observer" && item.observation === "failed"));
+  assert.doesNotThrow(() => validateWorkerResult(packet, failed));
+});
+
+test("stream-json protocol activity advances last_activity_ms telemetry", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  const initial = await provider.poll({session_id: spawned.session_id});
+  assert.ok(initial.timings.last_activity_ms !== null, "init event should record activity");
+  const baseActivity = initial.timings.last_activity_ms;
+
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await child.emitEvent(streamEvents.assistant({text: "thinking"}));
+  await flush();
+  const afterAssistant = await provider.poll({session_id: spawned.session_id});
+  assert.ok(afterAssistant.timings.last_activity_ms > baseActivity, "assistant event should advance activity");
+
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await child.emitEvent({type: "stream_event", event: {type: "content_block_delta"}});
+  await flush();
+  const afterStream = await provider.poll({session_id: spawned.session_id});
+  assert.ok(afterStream.timings.last_activity_ms > afterAssistant.timings.last_activity_ms, "stream_event should advance activity");
+  assert.ok(afterStream.overhead.activity_event_count > 0, "activity event count should be tracked");
+});
+
+test("unknown stream-json activity wakes a long poll after the coalescing window", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  const initial = await provider.poll({session_id: spawned.session_id});
+  const realDateNow = Date.now;
+  let now = realDateNow() + 10_001;
+  Date.now = () => now;
+  t.after(() => { Date.now = realDateNow; });
+
+  await child.emitEvent({type: "future_protocol_activity", payload: {phase: "working"}});
+  await flush();
+  const changed = await provider.poll({
+    session_id: spawned.session_id,
+    after_revision: initial.revision,
+    wait_seconds: 0
+  });
+
+  assert.equal(changed.poll_outcome, "changed");
+  assert.ok(changed.events.some((event) => event.kind === "activity"));
+  now += 1;
+});
+
+test("coalesced activity wakes at most once per 10 seconds without revision changes", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  const initial = await provider.poll({session_id: spawned.session_id});
+  const baseRevision = initial.revision;
+
+  // Emit multiple protocol events that don't advance revision
+  for (let i = 0; i < 5; i++) {
+    await child.emitEvent({type: "stream_event", event: {type: "content_block_delta"}});
+  }
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  assert.ok(snapshot.overhead.activity_event_count >= 5, "all activity touches should be counted");
+  assert.ok(snapshot.overhead.activity_wake_count <= Math.ceil(snapshot.timings.last_activity_ms / 10000) + 1,
+    "activity wakes should be coalesced to at most once per 10 seconds");
 });

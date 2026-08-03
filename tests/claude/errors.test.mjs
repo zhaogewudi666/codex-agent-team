@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FakeClaudeCli, flush } from "./helpers/fake-claude-cli.mjs";
+import {buildErrorPayload} from "../../src/providers/claude/errors.mjs";
+import { FakeClaudeCli, flush, streamEvents } from "./helpers/fake-claude-cli.mjs";
 import {
   assertSanitizedErrorPayload,
   assertSnapshot,
@@ -90,6 +91,108 @@ test("malformed protocol output is a typed protocol failure", async (t) => {
   await assertSnapshot(snapshot, { status: "failed", terminal: true, continuable: false });
   assertSanitizedErrorPayload(snapshot.error, { operation: "readonly", errorClass: "protocol" });
   assert.doesNotMatch(JSON.stringify(snapshot.error), /this is not json/, "raw protocol material must not be echoed");
+});
+
+test("an authentication failure is classified with normalized failure fields", async (t) => {
+  const { provider, spawned, child } = await startSession(t);
+
+  await child.emitStderr(`Invalid API key · Please run /login (ANTHROPIC_API_KEY=${API_KEY})\n`);
+  await child.exit(1);
+  await flush();
+
+  const failed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(failed.error.class, "authentication");
+  assert.equal(failed.error.failure_reason, "authentication", "authentication failure must normalize to authentication reason");
+  assert.equal(failed.error.retryability, "after_external_resolution", "authentication requires external resolution");
+  assert.doesNotMatch(JSON.stringify(failed.error), new RegExp(API_KEY.replace(/[-]/g, "\\-")),
+    "sanitized error must not echo credentials");
+});
+
+test("budget timeout is classified with normalized failure fields", () => {
+  const error = buildErrorPayload({
+    errorClass: "timeout",
+    operation: "readonly",
+    method: "spawn",
+    providerErrorCode: "budget_timeout",
+    remediation: "Start a fresh bounded session.",
+    message: "The provider run exceeded its immutable budget."
+  });
+
+  assert.equal(error.failure_reason, "budget_timeout");
+  assert.equal(error.retryability, "fresh_session");
+});
+
+for (const fixture of [
+  {
+    label: "exact balance code",
+    subtype: "insufficient_balance",
+    message: "Provider request failed.",
+    failureReason: "balance_exhausted",
+    retryability: "after_external_resolution"
+  },
+  {
+    label: "quota diagnostic",
+    subtype: "error_during_execution",
+    message: "Monthly usage quota has been reached.",
+    failureReason: "quota_exhausted",
+    retryability: "after_external_resolution"
+  },
+  {
+    label: "rate-limit diagnostic",
+    subtype: "error_during_execution",
+    message: "429 too many requests; rate limit exceeded.",
+    failureReason: "rate_limited",
+    retryability: "backoff"
+  },
+  {
+    label: "unknown provider wording",
+    subtype: "error_during_execution",
+    message: "The upstream provider returned an unfamiliar failure.",
+    failureReason: "provider_unknown",
+    retryability: "unknown"
+  }
+]) {
+  test(`${fixture.label} is normalized without serializing raw diagnostics`, async (t) => {
+    const {provider, spawned, child} = await startSession(t);
+    await child.emitEvent(streamEvents.resultError({
+      subtype: fixture.subtype,
+      message: `${fixture.message} ANTHROPIC_API_KEY=${API_KEY}`
+    }));
+    await child.exit(1);
+
+    const failed = await provider.poll({session_id: spawned.session_id});
+    assert.equal(failed.error.failure_reason, fixture.failureReason);
+    assert.equal(failed.error.retryability, fixture.retryability);
+    assert.doesNotMatch(JSON.stringify(failed.error), new RegExp(API_KEY.replace(/[-]/g, "\\-")));
+    assert.doesNotMatch(JSON.stringify(failed.error), /Monthly usage quota|too many requests|unfamiliar failure/i);
+  });
+}
+
+test("protocol failures are normalized without exposing raw diagnostics", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+  const rawProtocolError = "INTERNAL_STREAM_CORRUPTION_SECRET_TOKEN_xyz123";
+
+  await child.emitRawLine(rawProtocolError);
+  await flush();
+
+  const failed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(failed.error.class, "protocol");
+  assert.equal(failed.error.failure_reason, "protocol");
+  assert.ok(["not_retryable", "unknown"].includes(failed.error.retryability));
+  assert.doesNotMatch(JSON.stringify(failed.error), /INTERNAL_STREAM_CORRUPTION_SECRET_TOKEN_xyz123/,
+    "raw protocol diagnostics must not leak into sanitized error");
+});
+
+test("permission failures are normalized with actionable classification", async (t) => {
+  const {provider, spawned, child} = await startSession(t);
+
+  await child.emitEvent(streamEvents.permissionRequest({toolName: "Bash", input: {command: "rm -rf /"}}));
+  await flush();
+
+  const failed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(failed.error.class, "permission");
+  assert.equal(failed.error.failure_reason, "permission");
+  assert.equal(failed.error.retryability, "fresh_session");
 });
 
 test("an authentication failure is classified and never echoes credentials", async (t) => {

@@ -17,6 +17,7 @@ import { buildUserMessage } from "./invocation.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
+import {resolveTerminalIntake} from "../../contract/index.mjs";
 
 const MAX_LINE_LENGTH = 1_048_576;
 const MAX_DIAGNOSTIC_LENGTH = 16_384;
@@ -67,6 +68,7 @@ export class ClaudeSession {
   #requiredAgentName;
   #observer;
   #observationPromise = null;
+  #exitWaiters = new Set();
   #core;
   #packetDigest;
   #continuation;
@@ -89,6 +91,21 @@ export class ClaudeSession {
     this.changedPaths = [];
     this.verificationEvidence = [];
     this.remainingRisks = [];
+    this.worktreeState = operation === "worker" ? {
+      observation: "pending",
+      disposition: "not_applicable",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: null,
+      final_digest: null
+    } : {
+      observation: "not_applicable",
+      disposition: "not_applicable",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: null,
+      final_digest: null
+    };
 
     this.#child = child;
     this.#allowedTools = new Set(allowedTools.map(baseToolName).filter((name) => name.length > 0));
@@ -125,6 +142,7 @@ export class ClaudeSession {
       continuable: this.continuable,
       attestation: { ...this.attestation },
       changed_paths: compact ? [] : [...this.changedPaths],
+      worktree_state: structuredClone(this.worktreeState),
       verification_evidence: compact ? [] : structuredClone(this.verificationEvidence),
       remaining_risks: compact ? [] : [...this.remainingRisks],
       timings: this.#core.timings,
@@ -188,7 +206,6 @@ export class ClaudeSession {
    * can never orphan a provider process.
    */
   release() {
-    this.#setProviderStatus(STATUS.CLOSED);
     this.#stop({ kill: true });
     this.#core.release();
   }
@@ -269,15 +286,17 @@ export class ClaudeSession {
       } catch {
         // The child is already gone.
       }
-      this.#killTimer = setTimeout(() => {
-        if (this.#exitHandled) return;
-        try {
-          this.#child.kill?.("SIGKILL");
-        } catch {
-          // The child exited during escalation.
-        }
-      }, this.killGraceMs);
-      this.#killTimer.unref?.();
+      if (this.#killTimer === null) {
+        this.#killTimer = setTimeout(() => {
+          if (this.#exitHandled) return;
+          try {
+            this.#child.kill?.("SIGKILL");
+          } catch {
+            // The child exited during escalation.
+          }
+        }, this.killGraceMs);
+        this.#killTimer.unref?.();
+      }
     }
   }
 
@@ -285,9 +304,11 @@ export class ClaudeSession {
 
   #running() {
     if (this.terminal) {
-      return;
+      return false;
     }
+    const changed = this.providerStatus !== STATUS.RUNNING;
     this.#setProviderStatus(STATUS.RUNNING);
+    return changed;
   }
 
   #fail(options) {
@@ -325,29 +346,78 @@ export class ClaudeSession {
     }
   }
 
+  async #waitForChildExit() {
+    if (this.#exitHandled) return true;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (quiescent) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#exitWaiters.delete(onExit);
+        resolve(quiescent);
+      };
+      const onExit = () => finish(true);
+      const timer = setTimeout(() => finish(false), Math.min(60_000, Math.max(2, this.killGraceMs * 2)));
+      this.#exitWaiters.add(onExit);
+      // JavaScript run-to-completion prevents an exit callback from
+      // interleaving above, but keep the proof robust if registration later
+      // gains an asynchronous seam.
+      if (this.#exitHandled) onExit();
+    });
+  }
+
   #beginFinalObservation() {
     if (this.#observationPromise !== null) return;
-    if (this.operation !== "worker") {
-      this.#observationPromise = Promise.resolve();
-      return;
-    }
-    if (!this.#observer) {
+    if (this.operation === "worker" && !this.#observer) {
       this.#observationPromise = Promise.resolve().then(() => this.#rejectObservation(
         "observation_unavailable",
         "Worktree observation is unavailable for this worker."
       ));
       return;
     }
-    this.#observationPromise = Promise.resolve(this.#observer.captureFinal())
-      .then((observation) => this.#applyObservation(observation))
+    this.#observationPromise = this.#waitForChildExit()
+      .then((quiescent) => {
+        if (!quiescent) {
+          if (this.operation === "worker") {
+            return {
+              observation: "failed",
+              snapshot_count: 0,
+              baseline_digest: null,
+              final_digest: null,
+              changed_paths: [],
+              owned_changes: [],
+              outside_owned_changes: [],
+              records: [],
+              stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0},
+              observation_error_code: "quiescence_unproved"
+            };
+          }
+          if (this.providerStatus === STATUS.COMPLETED) {
+            this.status = STATUS.FAILED;
+            this.accepted = false;
+            this.error = buildErrorPayload({
+              errorClass: "provider",
+              operation: this.operation,
+              method: "result/finalize",
+              providerErrorCode: "quiescence_unproved",
+              safeParameterKeys: ["operation"],
+              remediation: "Start a fresh bounded session after confirming the provider process has stopped.",
+              message: "Provider process quiescence could not be proved."
+            });
+          }
+          return null;
+        }
+        return this.operation === "worker" ? this.#observer.captureStableFinal() : null;
+      })
+      .then((observation) => observation === null ? undefined : this.#applyStableObservation(observation))
       .catch((error) => this.#rejectObservation(
         error?.code || "observation_failed",
         "Worktree observation failed; the worker result cannot be accepted."
       ));
   }
 
-  #applyObservation(observation) {
-    this.changedPaths = Array.isArray(observation?.changed_paths) ? observation.changed_paths.map(String) : [];
+  #applyStableObservation(observation) {
     this.remainingRisks = Array.isArray(observation?.remaining_risks) ? observation.remaining_risks.map(String) : [];
     const stats = observation?.stats || {};
     this.#core.recordPollResult({
@@ -357,36 +427,62 @@ export class ClaudeSession {
     });
     this.verificationEvidence.push({
       method: "worktree-observer",
-      observed_paths: this.changedPaths.length,
+      observed_paths: observation?.changed_paths?.length ?? 0,
       hashed_files: Math.max(0, Number(stats.hashed_files) || 0),
-      hashed_bytes: Math.max(0, Number(stats.hashed_bytes) || 0)
+      hashed_bytes: Math.max(0, Number(stats.hashed_bytes) || 0),
+      observation: observation?.observation,
+      snapshot_count: observation?.snapshot_count
     });
-    const outside = Array.isArray(observation?.outside_owned_changes)
-      ? observation.outside_owned_changes.map(String).sort()
-      : [];
-    if (outside.length > 0) {
-      this.intakeStatus = "rejected";
-      this.accepted = false;
-      this.status = STATUS.FAILED;
-      this.violations = outside.map((path) => ({
-        code: "outside_owned_path",
-        path,
-        message: "The worktree changed outside the frozen owned paths."
-      }));
-    } else if (this.providerStatus === STATUS.COMPLETED) {
-      this.intakeStatus = "accepted";
-      this.accepted = true;
-      this.status = STATUS.COMPLETED;
-      this.violations = [];
+
+    const resolved = resolveTerminalIntake({
+      operation: this.operation,
+      providerStatus: this.providerStatus,
+      observation
+    });
+
+    this.status = resolved.status;
+    this.intakeStatus = resolved.intake_status;
+    this.accepted = resolved.accepted;
+    this.changedPaths = resolved.changed_paths;
+    this.violations = resolved.violations;
+    this.worktreeState = resolved.worktree_state;
+    if (resolved.status === STATUS.FAILED && this.providerStatus === STATUS.COMPLETED && this.error === null) {
+      this.error = buildErrorPayload({
+        errorClass: "provider",
+        operation: this.operation,
+        method: "result/intake",
+        providerErrorCode: safeToken(observation?.observation_error_code) ?? "observation_failed",
+        safeParameterKeys: ["packet.ownership.owned_paths"],
+        remediation: "Restore stable worktree observation before accepting provider output.",
+        message: "Final worktree evidence could not be accepted safely."
+      });
     }
     this.#core.bump("intake", {status: this.intakeStatus, accepted: this.accepted});
   }
 
   #rejectObservation(code, message) {
-    this.intakeStatus = "rejected";
-    this.accepted = false;
-    this.status = STATUS.FAILED;
-    this.violations = [{code: String(code), message}];
+    const resolved = resolveTerminalIntake({
+      operation: this.operation,
+      providerStatus: this.providerStatus,
+      observation: {
+        observation: "failed",
+        baseline_digest: null,
+        final_digest: null,
+        observation_error_code: safeToken(code)
+      }
+    });
+    this.intakeStatus = resolved.intake_status;
+    this.accepted = resolved.accepted;
+    this.status = resolved.status;
+    this.changedPaths = resolved.changed_paths;
+    this.violations = [{code: String(code), message}, ...resolved.violations];
+    this.worktreeState = resolved.worktree_state;
+    this.verificationEvidence.push({
+      method: "worktree-observer",
+      observation: "failed",
+      code: safeToken(code) ?? "observation_failed",
+      snapshot_count: 0
+    });
     this.error = buildErrorPayload({
       errorClass: "provider",
       operation: this.operation,
@@ -486,7 +582,7 @@ export class ClaudeSession {
       case "assistant":
       case "user":
       case "stream_event":
-        this.#running();
+        this.#core.touchActivity({revisionAlreadyAdvanced: this.#running()});
         return;
       case "control_request":
         this.#onControlRequest(event);
@@ -495,7 +591,7 @@ export class ClaudeSession {
         this.#onResult(event);
         return;
       default:
-        this.#running();
+        this.#core.touchActivity({revisionAlreadyAdvanced: this.#running()});
     }
   }
 
@@ -554,7 +650,7 @@ export class ClaudeSession {
       return;
     }
 
-    this.#running();
+    this.#core.touchActivity({revisionAlreadyAdvanced: this.#running()});
   }
 
   #onControlRequest(event) {
@@ -562,6 +658,8 @@ export class ClaudeSession {
     if (typeof request !== "object" || request === null || request.subtype !== "can_use_tool") {
       return;
     }
+
+    const revisionBefore = this.#core.revision;
 
     const requestId = event.request_id;
     const toolName = baseToolName(request.tool_name);
@@ -581,6 +679,7 @@ export class ClaudeSession {
           ? "The CLI requested a tool outside the explicit allowlist."
           : `The CLI requested the tool ${named} outside the explicit allowlist.`
       });
+      this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
       return;
     }
 
@@ -596,6 +695,7 @@ export class ClaudeSession {
         remediation: REMEDIATION.path_escape,
         message: "The CLI requested a write outside the frozen owned paths."
       });
+      this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
       return;
     }
 
@@ -611,6 +711,7 @@ export class ClaudeSession {
         remediation: REMEDIATION.path_escape,
         message: "The CLI requested a file read outside the frozen repository cwd."
       });
+      this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
       return;
     }
 
@@ -621,6 +722,7 @@ export class ClaudeSession {
     if (!this.terminal) {
       this.#setProviderStatus(STATUS.WAITING_PERMISSION);
     }
+    this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
   }
 
   #writeRequestStaysOwned(toolName, input) {
@@ -662,8 +764,11 @@ export class ClaudeSession {
     const subtype = safeToken(event.subtype);
     const isError = event.is_error === true || (typeof event.subtype === "string" && event.subtype !== "success");
 
+    const revisionBefore = this.#core.revision;
+
     if (!isError) {
       this.#complete(typeof event.result === "string" ? event.result : "");
+      this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
       return;
     }
 
@@ -674,12 +779,14 @@ export class ClaudeSession {
     this.#fail({
       errorClass: authenticationFailure ? "authentication" : "provider",
       providerErrorCode: subtype ?? "error",
+      diagnosticText: `${typeof event.result === "string" ? event.result : ""}\n${this.#diagnostics}`,
       safeParameterKeys: ["operation"],
       remediation: authenticationFailure ? REMEDIATION.authentication : REMEDIATION.provider_failure,
       message: authenticationFailure
         ? "The Claude Code CLI reported an authentication failure."
         : "The Claude Code CLI reported a failed run."
     });
+    this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
   }
 
   #onLaunchError(error) {
@@ -700,6 +807,7 @@ export class ClaudeSession {
       return;
     }
     this.#exitHandled = true;
+    for (const waiter of [...this.#exitWaiters]) waiter();
 
     if (this.#killTimer !== null) {
       clearTimeout(this.#killTimer);
@@ -712,6 +820,8 @@ export class ClaudeSession {
       clearTimeout(this.#timer);
       this.#timer = null;
     }
+
+    this.#core.touchActivity({revisionAlreadyAdvanced: false});
 
     if (this.terminal) {
       return;
@@ -732,6 +842,7 @@ export class ClaudeSession {
     this.#fail({
       errorClass: authenticationFailure ? "authentication" : "provider",
       providerErrorCode,
+      diagnosticText: this.#diagnostics,
       safeParameterKeys: ["operation"],
       remediation: authenticationFailure ? REMEDIATION.authentication : REMEDIATION.provider_failure,
       message: authenticationFailure

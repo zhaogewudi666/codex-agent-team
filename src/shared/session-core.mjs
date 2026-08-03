@@ -4,6 +4,8 @@ const defaultClock = Object.freeze({
   clearTimeout: (timer) => clearTimeout(timer)
 });
 
+const ACTIVITY_WAKE_INTERVAL_MS = 10_000;
+
 function sessionError(message, code) {
   return Object.assign(new Error(message), {name: "SessionCoreError", kind: "configuration", code});
 }
@@ -38,6 +40,8 @@ export function createSessionCore({
   let released = false;
   let events = [];
   let bufferedBytes = 0;
+  let lastActivityMs = null;
+  let lastActivitySignalMs = null;
   const waiters = new Set();
   const timings = {
     spawn_ms: 0,
@@ -51,7 +55,9 @@ export function createSessionCore({
     poll_wait_ms_total: 0,
     bytes_returned: 0,
     hashed_files: 0,
-    hashed_bytes: 0
+    hashed_bytes: 0,
+    activity_event_count: 0,
+    activity_wake_count: 0
   };
 
   const elapsed = () => Math.max(0, clock.now() - startedAt);
@@ -66,6 +72,27 @@ export function createSessionCore({
   const wakeChanged = () => {
     for (const waiter of [...waiters]) settle(waiter, "changed");
   };
+  const appendEvent = (kind, payload = null) => {
+    revision += 1;
+    if (timings.first_event_ms === null) timings.first_event_ms = elapsed();
+    const event = {revision, kind, payload: structuredClone(payload)};
+    let size = eventBytes(event);
+    if (size > maxEventBytes) {
+      event.payload = {truncated: true, sha256: null, total_bytes: size};
+      size = eventBytes(event);
+    }
+    events.push(event);
+    bufferedBytes += size;
+    while (events.length > maxEvents || bufferedBytes > maxEventBytes) {
+      const removed = events.shift();
+      bufferedBytes -= eventBytes(removed);
+    }
+    if (kind === "status" && ["completed", "failed", "cancelled", "closed"].includes(payload?.status)) {
+      timings.terminal_ms ??= elapsed();
+    }
+    wakeChanged();
+    return revision;
+  };
 
   const api = {
     get revision() {
@@ -75,32 +102,36 @@ export function createSessionCore({
       return waiters.size;
     },
     get timings() {
-      return structuredClone(timings);
+      const now = elapsed();
+      return {
+        ...structuredClone(timings),
+        last_activity_ms: lastActivityMs,
+        silence_ms: Math.max(0, now - (lastActivityMs ?? 0)),
+        deadline_remaining_ms: Math.max(0, Number(budgetMs) - now)
+      };
     },
     get overhead() {
       return structuredClone(overhead);
     },
     bump(kind, payload = null) {
       if (released) throw sessionError("session core is released", "session_released");
-      revision += 1;
-      if (timings.first_event_ms === null) timings.first_event_ms = elapsed();
-      const event = {revision, kind, payload: structuredClone(payload)};
-      let size = eventBytes(event);
-      if (size > maxEventBytes) {
-        event.payload = {truncated: true, sha256: null, total_bytes: size};
-        size = eventBytes(event);
+      return appendEvent(kind, payload);
+    },
+    touchActivity({revisionAlreadyAdvanced = false} = {}) {
+      if (released) throw sessionError("session core is released", "session_released");
+      const now = elapsed();
+      lastActivityMs = now;
+      overhead.activity_event_count += 1;
+      if (revisionAlreadyAdvanced) {
+        lastActivitySignalMs = now;
+        return revision;
       }
-      events.push(event);
-      bufferedBytes += size;
-      while (events.length > maxEvents || bufferedBytes > maxEventBytes) {
-        const removed = events.shift();
-        bufferedBytes -= eventBytes(removed);
+      if (lastActivitySignalMs !== null && now - lastActivitySignalMs < ACTIVITY_WAKE_INTERVAL_MS) {
+        return revision;
       }
-      if (kind === "status" && ["completed", "failed", "cancelled", "closed"].includes(payload?.status)) {
-        timings.terminal_ms ??= elapsed();
-      }
-      wakeChanged();
-      return revision;
+      lastActivitySignalMs = now;
+      overhead.activity_wake_count += 1;
+      return appendEvent("activity", {last_activity_ms: now});
     },
     eventsSince(afterRevision) {
       if (!Number.isInteger(afterRevision) || afterRevision < 0) throw sessionError("after revision must be a non-negative integer", "revision_invalid");

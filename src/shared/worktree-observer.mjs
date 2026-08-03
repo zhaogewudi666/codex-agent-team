@@ -10,6 +10,10 @@ const DEFAULT_MAX_PATHS = 10_000;
 const DEFAULT_MAX_PORCELAIN_BYTES = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const STABLE_INTERVAL_MS = 25;
+const MAX_STABLE_SNAPSHOTS = 3;
+
+const defaultWait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function observerError(message, code, extras = {}) {
   return Object.assign(new Error(message), {
@@ -38,6 +42,12 @@ function pathIsOwned(relativePath, ownedPaths) {
 
 function sha256(data) {
   return createHash("sha256").update(data).digest("hex");
+}
+
+function safeErrorCode(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value)
+    ? value
+    : "observation_failed";
 }
 
 function entryType(stats) {
@@ -218,7 +228,10 @@ async function captureSnapshot({worktree, ownedPaths, collectPorcelain, limitCod
     observed_paths: records.size,
     porcelain_bytes: porcelainBytes,
     records,
-    stats
+    stats,
+    digest: sha256(JSON.stringify([...records.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([path, record]) => [path, lightIdentity(record), record.content_sha256])))
   };
 }
 
@@ -244,7 +257,8 @@ function publicRecordView(record) {
  *   ownedPaths: string[],
  *   maxPaths?: number,
  *   maxPorcelainBytes?: number,
- *   collectPorcelain?: (worktree: string) => Promise<Buffer>
+ *   collectPorcelain?: (worktree: string) => Promise<Buffer>,
+ *   wait?: (milliseconds: number) => Promise<void>
  * }} options
  */
 export function createWorktreeObserver({
@@ -252,7 +266,8 @@ export function createWorktreeObserver({
   ownedPaths,
   maxPaths = DEFAULT_MAX_PATHS,
   maxPorcelainBytes = DEFAULT_MAX_PORCELAIN_BYTES,
-  collectPorcelain = defaultGitStatus
+  collectPorcelain = defaultGitStatus,
+  wait = defaultWait
 } = {}) {
   if (!worktree || typeof worktree !== "string") {
     throw observerError("worktree is required", "worktree_required");
@@ -273,7 +288,8 @@ export function createWorktreeObserver({
       return {
         observed_paths: baseline.observed_paths,
         porcelain_bytes: baseline.porcelain_bytes,
-        stats: {...baseline.stats}
+        stats: {...baseline.stats},
+        baseline_digest: baseline.digest
       };
     },
 
@@ -320,12 +336,57 @@ export function createWorktreeObserver({
         owned_changes: ownedChanges,
         outside_owned_changes: outsideOwnedChanges,
         records: changeRecords,
+        baseline_digest: baseline.digest,
+        final_digest: finalSnap.digest,
         stats: {
           hashed_files: finalSnap.stats.hashed_files,
           hashed_bytes: finalSnap.stats.hashed_bytes,
           porcelain_bytes: finalSnap.stats.porcelain_bytes,
           observed_paths: finalSnap.observed_paths
         }
+      };
+    },
+
+    async captureStableFinal() {
+      if (!baseline) {
+        throw observerError("captureBaseline must run before captureStableFinal", "baseline_required");
+      }
+      let previous = null;
+      let latest = null;
+      for (let index = 0; index < MAX_STABLE_SNAPSHOTS; index += 1) {
+        try {
+          latest = await this.captureFinal();
+        } catch (error) {
+          return {
+            observation: "failed",
+            snapshot_count: index + 1,
+            baseline_digest: baseline.digest,
+            final_digest: null,
+            changed_paths: [],
+            owned_changes: [],
+            outside_owned_changes: [],
+            records: [],
+            stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0},
+            observation_error_code: safeErrorCode(error?.code)
+          };
+        }
+        if (previous?.final_digest === latest.final_digest) {
+          return {...latest, observation: "stable", snapshot_count: index + 1};
+        }
+        previous = latest;
+        if (index < MAX_STABLE_SNAPSHOTS - 1) await wait(STABLE_INTERVAL_MS);
+      }
+      return {
+        observation: "unstable",
+        snapshot_count: MAX_STABLE_SNAPSHOTS,
+        baseline_digest: baseline.digest,
+        final_digest: null,
+        changed_paths: [],
+        owned_changes: [],
+        outside_owned_changes: [],
+        records: [],
+        stats: latest?.stats ?? {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0},
+        observation_error_code: null
       };
     }
   };

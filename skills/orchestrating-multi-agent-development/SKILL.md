@@ -104,7 +104,10 @@ one workflow is faster.
    receive write grants.
 6. Dispatch only ready nodes whose write sets are disjoint.
 7. Poll with `after_revision` and bounded `wait_seconds`; consume incremental
-   events instead of repeatedly requesting accumulated snapshots.
+   events instead of repeatedly requesting accumulated snapshots. Continue
+   through `not_modified` and silence while the session is non-terminal.
+   Observable activity is telemetry, not proof of reasoning, and never extends
+   the packet's immutable deadline.
 8. Intake each result independently: inspect the exact worktree, recompute
    digests, run required tests, and reject out-of-scope changes.
 9. Obtain independent task review for material R3 work.
@@ -121,9 +124,19 @@ successful explicit probe or Codex-accepted task restores eligibility.
 
 A replacement is never a silent fallback. Make it visible and same-scope, use a
 fresh packet and session, and identify `replacement_of` plus the failure class.
-Resolve the failed writer lease before reuse and record its lease disposition.
+Use normalized `failure_reason` and `retryability`: authentication,
+balance/quota exhaustion, and credential state require external resolution;
+rate limiting permits bounded backoff; timeout or transport may require a fresh
+session; unknown remains unknown. Resolve the failed writer lease before reuse
+and record its lease disposition.
 Preserve objective, grants, owned paths, forbidden actions, and interfaces exactly; a replacement never expands scope.
 Stay within the selected profile's replacement and external-lane caps.
+
+A terminal worker with `worktree_state.quarantined: true` retains its overlapping
+lease until Codex records recovery or transfers it using the exact worktree,
+owned paths, a fresh task/session identity, and two equal stable digests.
+Quarantine preserves partial files and never authorizes automatic reset,
+checkout, clean, stash, deletion, or integration.
 
 ## Completion
 

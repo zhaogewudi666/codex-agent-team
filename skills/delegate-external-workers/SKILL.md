@@ -46,19 +46,35 @@ Use `spawn`, then `poll` with the last `after_revision` and a bounded
 `wait_seconds`. A changed poll returns bounded incremental events; a
 `not_modified` poll stays compact. There is no public `idle` state.
 
+Keep polling every non-terminal session. `not_modified`, long silence, and
+process liveness are not cancellation evidence. Activity telemetry proves only
+that a valid provider event was observed; it does not reveal hidden reasoning.
+Only the packet's immutable absolute timeout, an explicit user/route decision,
+or a typed terminal failure may end the session. Activity never extends the
+timeout.
+
 `continuable` is always false in this runtime and `send` always rejects with an
 explicit capability error. To continue useful work, create a new frozen packet
 with `restart-with-handoff`; validate its prior packet/session/provider/model
 identity and dispatch a new visible session. A handoff never inherits grants.
 
 Unexpected permission requests are denied immediately and recorded. Cancel or
-close orphaned processes before releasing a lease.
+close orphaned processes before releasing a lease. Terminal intake waits for
+the adapter's idempotent quiescence barrier and stable final observation; never
+inspect or accept a worktree while its provider process can still write.
 
 Capture the writing worktree baseline before provider launch. Intake uses the
 baseline-relative observer result, not the whole pre-dirty worktree. Keep
 `provider_status` separate from `intake_status`: a provider can complete while
 Codex rejects outside-owned changes. Then inspect the exact diff and validate
 the bounded result against `schemas/worker-result.schema.json`.
+
+Treat `worktree_state.quarantined` as a held recovery boundary, not a cleanup
+instruction. Preserve partial files; do not reset, checkout, clean, stash,
+delete, or release the overlapping lease automatically. Balance/quota failures
+wait for external account resolution, rate limits may use bounded backoff, and
+all provider replacements require a visible fresh same-scope packet and a safe
+lease transfer backed by two equal stable digests.
 
 ## Review and intake
 

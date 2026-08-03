@@ -26,6 +26,13 @@ ACP handshake, `session/new` with `mcpServers: []`, read-only sandbox, and zero
 inherited MCP servers. A missing capability or authentication failure is a typed
 hard failure.
 
+Poll with the latest revision until a terminal result. `not_modified` and long
+silence do not justify cancellation; activity reports only observed ACP events,
+not hidden thinking, and never extends the packet's absolute timeout. On a
+typed balance/quota failure wait for external account resolution, and on a
+rate limit use only bounded backoff. Any replacement is a visible fresh packet,
+never a silent provider fallback.
+
 For X search, treat model-returned URLs, authors, timestamps, engagement, and
 quotations as candidates until they are present in actual native tool evidence.
 Decode the timestamp from each public status ID and exclude results outside the

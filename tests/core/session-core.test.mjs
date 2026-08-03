@@ -64,6 +64,97 @@ test("waiters wake on change or return not modified at the deadline", async () =
   assert.equal(clock.activeTimers, 0);
 });
 
+test("observable activity updates telemetry and coalesces revision-neutral wakeups", async () => {
+  const clock = fakeClock();
+  const core = createSessionCore({id: "session-activity", budgetMs: 30_000, clock});
+
+  core.touchActivity();
+  assert.equal(core.revision, 1);
+  assert.deepEqual(core.eventsSince(0).events.map(({kind}) => kind), ["activity"]);
+  assert.deepEqual(core.timings, {
+    spawn_ms: 0,
+    first_event_ms: 0,
+    terminal_ms: null,
+    observation_ms: 0,
+    last_activity_ms: 0,
+    silence_ms: 0,
+    deadline_remaining_ms: 30_000
+  });
+  assert.equal(core.overhead.activity_event_count, 1);
+  assert.equal(core.overhead.activity_wake_count, 1);
+
+  const waiting = core.waitForChange(core.revision, 5_000);
+  clock.tick(1_000);
+  core.touchActivity();
+  assert.equal(core.revision, 1, "activity inside the coalescing window must stay revision-neutral");
+  assert.equal(core.overhead.activity_event_count, 2);
+  assert.equal(core.overhead.activity_wake_count, 1);
+  assert.equal(core.timings.last_activity_ms, 1_000);
+  assert.equal(core.timings.silence_ms, 0);
+
+  clock.tick(4_000);
+  assert.deepEqual(await waiting, {revision: 1, outcome: "not_modified", waited_ms: 5_000});
+  assert.equal(core.revision, 1, "a not-modified poll must not mutate the session");
+
+  clock.tick(5_000);
+  core.touchActivity();
+  assert.equal(core.revision, 2);
+  assert.equal(core.overhead.activity_event_count, 3);
+  assert.equal(core.overhead.activity_wake_count, 2);
+});
+
+test("an already-signalled event records activity without a duplicate wakeup", () => {
+  const clock = fakeClock();
+  const core = createSessionCore({id: "session-output-activity", budgetMs: 30_000, clock});
+
+  core.bump("output", {text: "one"});
+  core.touchActivity({revisionAlreadyAdvanced: true});
+  assert.equal(core.revision, 1);
+  assert.deepEqual(core.eventsSince(0).events.map(({kind}) => kind), ["output"]);
+  assert.equal(core.overhead.activity_event_count, 1);
+  assert.equal(core.overhead.activity_wake_count, 0);
+
+  clock.tick(9_999);
+  core.touchActivity();
+  assert.equal(core.revision, 1, "recent output must suppress a redundant activity wakeup");
+  clock.tick(1);
+  core.touchActivity();
+  assert.equal(core.revision, 2);
+  assert.deepEqual(core.eventsSince(0).events.map(({kind}) => kind), ["output", "activity"]);
+});
+
+test("activity never extends the immutable packet deadline", async () => {
+  const clock = fakeClock();
+  const core = createSessionCore({id: "session-deadline", budgetMs: 10_000, clock});
+
+  clock.tick(9_999);
+  core.touchActivity();
+  assert.equal(core.timings.deadline_remaining_ms, 1);
+  clock.tick(1);
+  core.touchActivity();
+  assert.equal(core.timings.deadline_remaining_ms, 0);
+  assert.deepEqual(await core.waitForChange(core.revision, 1_000), {
+    revision: core.revision,
+    outcome: "not_modified",
+    waited_ms: 0
+  });
+});
+
+test("coalesced activity stays below the retained event ring during a long session", () => {
+  const clock = fakeClock();
+  const core = createSessionCore({id: "session-long-activity", budgetMs: 1_800_000, clock});
+
+  for (let elapsed = 0; elapsed < 1_800_000; elapsed += 10_000) {
+    core.touchActivity();
+    clock.tick(10_000);
+  }
+
+  assert.equal(core.overhead.activity_event_count, 180);
+  assert.equal(core.overhead.activity_wake_count, 180);
+  assert.equal(core.eventsSince(0).reset_required, false);
+  assert.equal(core.eventsSince(0).events.length, 180);
+});
+
 test("packet wait limits clamp a caller requested long poll", async () => {
   const clock = fakeClock();
   const core = createSessionCore({id: "session-limited", budgetMs: 10_000, maxWaitMs: 1000, clock});

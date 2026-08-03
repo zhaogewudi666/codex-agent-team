@@ -364,7 +364,7 @@ export function createClaudeProvider(options = {}) {
     if (isWriteOperation(plan.operation)) {
       try {
         observer = worktreeObserverFactory({worktree: plan.worktree, ownedPaths: plan.ownedPaths});
-        if (!observer || typeof observer.captureBaseline !== "function" || typeof observer.captureFinal !== "function") {
+        if (!observer || typeof observer.captureBaseline !== "function" || typeof observer.captureStableFinal !== "function") {
           throw Object.assign(new Error("Invalid worktree observer."), {code: "observation_unavailable"});
         }
         await observer.captureBaseline();
@@ -535,8 +535,8 @@ export function createClaudeProvider(options = {}) {
       });
     }
     await session.poll();
-    session.release();
     const snapshot = session.snapshot();
+    session.release();
     sessions.delete(session.id);
     released.add(session.id);
     return snapshot;

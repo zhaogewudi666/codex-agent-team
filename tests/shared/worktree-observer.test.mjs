@@ -103,3 +103,100 @@ test("observer fails closed when the final observation exceeds its path cap", as
     (error) => error.code === "observation_limit" && error.kind === "configuration"
   );
 });
+
+test("stable final observation requires two consecutive identical digests", async (t) => {
+  const root = await gitWorkspace(t);
+  let waits = 0;
+  const observer = createWorktreeObserver({
+    worktree: root,
+    ownedPaths: ["owned"],
+    wait: async (milliseconds) => {
+      assert.equal(milliseconds, 25);
+      waits += 1;
+    }
+  });
+  const baseline = await observer.captureBaseline();
+  const result = await observer.captureStableFinal();
+
+  assert.equal(result.observation, "stable");
+  assert.equal(result.snapshot_count, 2);
+  assert.equal(waits, 1);
+  assert.match(baseline.baseline_digest, /^[a-f0-9]{64}$/);
+  assert.equal(result.baseline_digest, baseline.baseline_digest);
+  assert.equal(result.final_digest, baseline.baseline_digest);
+  assert.deepEqual(result.changed_paths, []);
+});
+
+test("stable final observation captures a late write before accepting equality", async (t) => {
+  const root = await gitWorkspace(t);
+  let waits = 0;
+  const observer = createWorktreeObserver({
+    worktree: root,
+    ownedPaths: ["owned"],
+    wait: async () => {
+      waits += 1;
+      if (waits === 1) await writeFile(join(root, "owned", "late.txt"), "late");
+    }
+  });
+  const baseline = await observer.captureBaseline();
+  const result = await observer.captureStableFinal();
+
+  assert.equal(result.observation, "stable");
+  assert.equal(result.snapshot_count, 3);
+  assert.deepEqual(result.changed_paths, ["owned/late.txt"]);
+  assert.notEqual(result.final_digest, baseline.baseline_digest);
+});
+
+test("three disagreeing snapshots report unstable evidence without accepting a digest", async (t) => {
+  const root = await gitWorkspace(t);
+  let writes = 0;
+  const target = join(root, "owned", "moving.txt");
+  await writeFile(target, "zero");
+  const observer = createWorktreeObserver({
+    worktree: root,
+    ownedPaths: ["owned"],
+    wait: async () => {
+      writes += 1;
+      await writeFile(target, `change-${writes}`);
+    }
+  });
+  await observer.captureBaseline();
+  const result = await observer.captureStableFinal();
+
+  assert.equal(result.observation, "unstable");
+  assert.equal(result.snapshot_count, 3);
+  assert.equal(result.final_digest, null);
+  assert.deepEqual(result.changed_paths, []);
+  assert.deepEqual(result.owned_changes, []);
+  assert.deepEqual(result.outside_owned_changes, []);
+});
+
+test("stable final observation converts capture failure into bounded failed evidence", async () => {
+  let calls = 0;
+  const observer = createWorktreeObserver({
+    worktree: "/unused-test-worktree",
+    ownedPaths: ["owned"],
+    collectPorcelain: async () => {
+      calls += 1;
+      if (calls === 1) return Buffer.alloc(0);
+      throw Object.assign(new Error("secret diagnostic must not escape"), {code: "git_status_failed"});
+    },
+    wait: async () => {}
+  });
+  const baseline = await observer.captureBaseline();
+  const result = await observer.captureStableFinal();
+
+  assert.deepEqual(result, {
+    observation: "failed",
+    snapshot_count: 1,
+    baseline_digest: baseline.baseline_digest,
+    final_digest: null,
+    changed_paths: [],
+    owned_changes: [],
+    outside_owned_changes: [],
+    records: [],
+    stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0},
+    observation_error_code: "git_status_failed"
+  });
+  assert.doesNotMatch(JSON.stringify(result), /secret diagnostic/);
+});

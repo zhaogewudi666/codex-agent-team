@@ -66,14 +66,27 @@ export async function createProviderUnderTest({ cli, identity = TEST_IDENTITY, .
     launchProcess: cli ? cli.launchProcess : undefined,
     identity,
     worktreeObserverFactory: () => ({
-      captureBaseline: async () => ({observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}}),
+      captureBaseline: async () => ({observed_paths: 0, baseline_digest: "a".repeat(64), stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}}),
       captureFinal: async () => ({
         changed_paths: [],
         owned_changes: [],
         outside_owned_changes: [],
         records: [],
         remaining_risks: [],
+        baseline_digest: "a".repeat(64),
+        final_digest: "a".repeat(64),
         stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 0}
+      }),
+      captureStableFinal: async () => ({
+        observation: "stable",
+        snapshot_count: 2,
+        baseline_digest: "a".repeat(64),
+        final_digest: "a".repeat(64),
+        changed_paths: [],
+        owned_changes: [],
+        outside_owned_changes: [],
+        records: [],
+        stats: {hashed_files: 0, hashed_bytes: 0, porcelain_bytes: 0, observed_paths: 0}
       })
     }),
     ...rest

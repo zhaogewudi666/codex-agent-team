@@ -7,6 +7,7 @@ import {join} from "node:path";
 import {PassThrough} from "node:stream";
 import test from "node:test";
 
+import {validateWorkerResult} from "../../src/contract/index.mjs";
 import {AcpTransport, createGrokProvider} from "../../src/providers/grok/index.mjs";
 
 const buildInfo = {
@@ -25,7 +26,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null} = {}) {
+function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null, reportProcessExit = true} = {}) {
   const calls = [];
   let updateHandler = () => {};
   const transport = {
@@ -52,8 +53,10 @@ function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null} = {
     },
     async close() {
       calls.push(["close"]);
+      if (reportProcessExit) transport.processExited = true;
     }
   };
+  if (reportProcessExit) transport.processExited = false;
   return {
     calls,
     prompt,
@@ -77,29 +80,58 @@ function createProvider(fake, overrides = {}) {
     createTransport: () => fake.transport,
     probeBinary: async () => ({version: "1.2.3"}),
     verifyLinkedWorktree: async () => true,
-    collectChangedPaths: async () => [],
+    worktreeObserverFactory: observerDouble({changed: false}),
     randomId: () => "public-session",
     env: {PATH: "/usr/bin", HOME: "/tmp", GROK_MCP_CONFIG: "/private/mcp.json", GROK_MODEL: "wrong-model"},
     ...overrides
   });
 }
 
-function observerDouble({outside = false, calls = []} = {}) {
+function stableObservation({outside = false, changed = true} = {}) {
+  const changedPaths = outside
+    ? ["src/a.mjs", "src/foreign.mjs"]
+    : changed ? ["src/a.mjs"] : [];
+  return {
+    observation: "stable",
+    snapshot_count: 2,
+    baseline_digest: "a".repeat(64),
+    final_digest: outside ? "c".repeat(64) : changed ? "b".repeat(64) : "a".repeat(64),
+    changed_paths: changedPaths,
+    owned_changes: changed || outside ? ["src/a.mjs"] : [],
+    outside_owned_changes: outside ? ["src/foreign.mjs"] : [],
+    records: [],
+    remaining_risks: [],
+    stats: {hashed_files: changedPaths.length, hashed_bytes: changedPaths.length * 9, observation_ms: 2}
+  };
+}
+
+function observerDouble({outside = false, changed = true, calls = [], onStableFinal = null} = {}) {
   return () => ({
     async captureBaseline() {
       calls.push("baseline");
-      return {observed_paths: 0, stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 1}};
+      return {
+        observed_paths: 0,
+        baseline_digest: "a".repeat(64),
+        stats: {hashed_files: 0, hashed_bytes: 0, observation_ms: 1}
+      };
     },
     async captureFinal() {
       calls.push("final");
+      const observation = stableObservation({outside, changed});
       return {
-        changed_paths: outside ? ["src/a.mjs", "src/foreign.mjs"] : ["src/a.mjs"],
-        owned_changes: ["src/a.mjs"],
-        outside_owned_changes: outside ? ["src/foreign.mjs"] : [],
+        changed_paths: observation.changed_paths,
+        owned_changes: observation.owned_changes,
+        outside_owned_changes: observation.outside_owned_changes,
         records: [],
         remaining_risks: [],
-        stats: {hashed_files: 1, hashed_bytes: 9, observation_ms: 2}
+        stats: observation.stats,
+        final_digest: observation.final_digest
       };
+    },
+    async captureStableFinal() {
+      calls.push("final");
+      if (typeof onStableFinal === "function") return onStableFinal();
+      return stableObservation({outside, changed});
     }
   });
 }
@@ -285,7 +317,7 @@ test("worker results fail closed when changed paths exceed the frozen ownership 
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
-  const provider = createProvider(fake, {collectChangedPaths: async () => ["src/a.mjs", "src/foreign.mjs"]});
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble({outside: true})});
 
   await provider.spawn({
     operation: "worker",
@@ -309,7 +341,10 @@ test("worker results fail closed when Git cannot enumerate changed paths", async
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
-  const provider = createProvider(fake, {collectChangedPaths: async () => { throw new Error("git status failed"); }});
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: null,
+    collectChangedPaths: async () => { throw new Error("git status failed"); }
+  });
   await provider.spawn({
     operation: "worker",
     task: "Edit",
@@ -331,7 +366,7 @@ test("cancelling a worker still observes its changed paths", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
-  const provider = createProvider(fake, {collectChangedPaths: async () => ["src/a.mjs"]});
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble()});
   await provider.spawn({
     operation: "worker",
     task: "Edit",
@@ -377,7 +412,27 @@ test("terminal sessions reject send, cancel is idempotent, and close removes sta
   assert.equal((await provider.cancel({session_id: "public-session"})).status, "completed");
   assert.equal((await provider.cancel({session_id: "public-session"})).status, "completed");
   const closed = await provider.close({session_id: "public-session"});
-  assert.equal(closed.status, "closed");
+  assert.equal(closed.status, "completed");
+  assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("closing an accepted worker preserves a contract-valid completed terminal snapshot", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble({changed: false})});
+  const packet = grokPacket(await realpath(cwd), "worker");
+  await provider.spawn({packet, operation: "worker", confirm_write_scope: true});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const accepted = await provider.poll({session_id: "public-session"});
+  assert.equal(accepted.accepted, true);
+  const closed = await provider.close({session_id: "public-session"});
+  assert.doesNotThrow(() => validateWorkerResult(packet, closed));
+  assert.equal(closed.status, "completed");
+  assert.equal(closed.provider_status, "completed");
+  assert.equal(closed.accepted, true);
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 
@@ -1008,7 +1063,7 @@ test("terminal Grok errors remain informative after JSON serialization", async (
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
-  const provider = createProvider(fake, {collectChangedPaths: async () => ["src/outside.mjs"]});
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble({outside: true})});
   await provider.spawn({
     operation: "worker",
     task: "Edit",
@@ -1025,6 +1080,75 @@ test("terminal Grok errors remain informative after JSON serialization", async (
   assert.equal(serialized.error.kind, "path_boundary");
   assert.match(serialized.error.message, /outside/i);
   assert.equal(serialized.error.method, "result/intake");
+});
+
+test("legacy path-only observation never proves content stability", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const snapshots = [["src/a.mjs"], ["src/a.mjs"], ["src/a.mjs"]];
+  let captures = 0;
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: null,
+    collectChangedPaths: async () => snapshots[Math.min(captures++, snapshots.length - 1)]
+  });
+  await provider.spawn({
+    operation: "worker",
+    task: "Edit",
+    cwd,
+    worktree: cwd,
+    owned_paths: ["src"],
+    confirm_write_scope: true,
+    model: "grok-4.5"
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.ok(captures >= 1);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.accepted, false);
+  assert.equal(failed.worktree_state.observation, "failed");
+  assert.equal(failed.worktree_state.disposition, "unknown");
+  assert.equal(failed.worktree_state.quarantined, true);
+  assert.equal(failed.error.code, "legacy_observer_content_unproved");
+});
+
+test("legacy path-only observation quarantines even when path snapshots disagree", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const snapshots = [
+    ["src/a.mjs"],
+    ["src/a.mjs", "src/b.mjs"],
+    ["src/a.mjs", "src/b.mjs", "src/c.mjs"]
+  ];
+  let captures = 0;
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: null,
+    collectChangedPaths: async () => snapshots[Math.min(captures++, snapshots.length - 1)]
+  });
+  await provider.spawn({
+    operation: "worker",
+    task: "Edit",
+    cwd,
+    worktree: cwd,
+    owned_paths: ["src"],
+    confirm_write_scope: true,
+    model: "grok-4.5"
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.ok(captures >= 1);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.intake_status, "rejected");
+  assert.equal(failed.worktree_state.observation, "failed");
+  assert.equal(failed.worktree_state.disposition, "unknown");
+  assert.equal(failed.worktree_state.quarantined, true);
+  assert.equal(failed.error.code, "legacy_observer_content_unproved");
+  assert.equal(failed.worktree_state.quarantined, true);
 });
 
 function fakeAcpProcess() {
@@ -1132,4 +1256,341 @@ test("ACP transport rejects unexpected permission requests immediately", async (
   assert.equal(reply.result.outcome.optionId, "reject");
   assert.equal(updates.at(-1).sessionUpdate, "permission_denied");
   await transport.close();
+});
+
+// --- Failure-safe external sessions (Task 4) ---
+
+test("ACP output and permission activity advance common activity telemetry without duplicate wakes", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+  const initial = await provider.poll({session_id: started.session_id});
+  assert.ok(initial.timings.last_activity_ms !== null, "spawn/running should record activity");
+  const baseActivity = initial.timings.last_activity_ms;
+  const baseWake = initial.overhead.activity_wake_count ?? 0;
+  const baseCount = initial.overhead.activity_event_count ?? 0;
+
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "delta"}});
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const afterOutput = await provider.poll({
+    session_id: started.session_id,
+    after_revision: initial.revision,
+    wait_seconds: 0
+  });
+  assert.ok(afterOutput.timings.last_activity_ms > baseActivity, "output batch should advance last_activity_ms");
+  assert.ok(afterOutput.overhead.activity_event_count > baseCount, "output should count activity events");
+  assert.ok(afterOutput.events.some((event) => event.kind === "output"), "output batch should still wake via output event");
+  assert.equal(
+    afterOutput.events.filter((event) => event.kind === "activity").length,
+    0,
+    "output events must not emit a duplicate public activity event"
+  );
+  assert.equal(
+    afterOutput.overhead.activity_wake_count ?? 0,
+    baseWake,
+    "output already advances revision; activity wake count must not increase"
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  fake.emit({sessionUpdate: "waiting_permission"});
+  const afterPermission = await provider.poll({session_id: started.session_id});
+  assert.ok(afterPermission.timings.last_activity_ms >= afterOutput.timings.last_activity_ms);
+  assert.ok(afterPermission.overhead.activity_event_count > afterOutput.overhead.activity_event_count);
+  assert.equal(afterPermission.status, "waiting_permission");
+  await provider.cancel({session_id: started.session_id});
+  await provider.close({session_id: started.session_id});
+});
+
+test("live prompt failure sends session/cancel exactly once and closes transport before observation", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const order = [];
+  const fake = fakeTransportFactory();
+  const originalClose = fake.transport.close.bind(fake.transport);
+  fake.transport.close = async () => {
+    order.push("close");
+    return originalClose();
+  };
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({
+      calls: order,
+      onStableFinal: async () => {
+        order.push("stable-final");
+        return stableObservation({changed: true});
+      }
+    })
+  });
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+  fake.prompt.reject(new Error("insufficient balance for request GROK_API_KEY=secret-token-xyz"));
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await provider.poll({session_id: "public-session"});
+
+  assert.equal(failed.status, "failed");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1,
+    "live prompt failure must send session/cancel exactly once");
+  const closeIndex = order.indexOf("close");
+  const observeIndex = order.indexOf("stable-final");
+  assert.ok(closeIndex >= 0, "transport must close during finalization");
+  assert.ok(observeIndex >= 0, "stable final observation must run");
+  assert.ok(closeIndex < observeIndex, "transport must settle before stable final observation");
+});
+
+test("missing process-exit evidence quarantines a worker without observing the worktree", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  let observationCalled = false;
+  const fake = fakeTransportFactory({reportProcessExit: false});
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({
+      onStableFinal: async () => {
+        observationCalled = true;
+        return stableObservation({changed: false});
+      }
+    })
+  });
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.equal(observationCalled, false);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.intake_status, "rejected");
+  assert.equal(failed.worktree_state.observation, "failed");
+  assert.equal(failed.worktree_state.quarantined, true);
+});
+
+test("observer exceptions produce contract-valid bounded failure evidence", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const canonicalCwd = await realpath(cwd);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({
+      onStableFinal: async () => {
+        const error = new Error("observer exploded");
+        error.code = "observation_failed";
+        throw error;
+      }
+    })
+  });
+  const packet = grokPacket(canonicalCwd, "worker");
+  await provider.spawn({packet, operation: "worker", confirm_write_scope: true});
+  fake.prompt.reject(new Error("provider failed before result evidence"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.worktree_state.observation, "failed");
+  assert.ok(failed.verification_evidence.some((item) =>
+    item.method === "worktree-observer" && item.observation === "failed"));
+  assert.doesNotThrow(() => validateWorkerResult(packet, failed));
+});
+
+test("budget timeout finalizes with one cancel and normalized budget_timeout classification", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  await provider.spawn({packet: grokPacket(cwd), operation: "readonly", timeout_seconds: 30});
+  const timeoutError = new Error("session/prompt timed out.");
+  timeoutError.kind = "timeout";
+  timeoutError.method = "session/prompt";
+  fake.prompt.reject(timeoutError);
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await provider.poll({session_id: "public-session"});
+
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.kind, "timeout");
+  assert.equal(failed.error.failure_reason, "budget_timeout");
+  assert.equal(failed.error.retryability, "fresh_session");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+});
+
+test("repeated cancellation is idempotent and notifies ACP only once", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {worktreeObserverFactory: observerDouble()});
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+  await provider.cancel({session_id: "public-session"});
+  await provider.cancel({session_id: "public-session"});
+  await provider.cancel({session_id: "public-session"});
+  const cancelled = await provider.poll({session_id: "public-session"});
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+});
+
+test("late ACP output after finalization cannot race worktree observation", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const order = [];
+  let releaseObservation;
+  const observationGate = new Promise((resolve) => { releaseObservation = resolve; });
+  const fake = fakeTransportFactory();
+  const originalClose = fake.transport.close.bind(fake.transport);
+  fake.transport.close = async () => {
+    order.push("close");
+    return originalClose();
+  };
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({
+      onStableFinal: async () => {
+        order.push("observation-start");
+        await observationGate;
+        order.push("observation-end");
+        return stableObservation({changed: true});
+      }
+    })
+  });
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+  const pollPromise = provider.cancel({session_id: "public-session"});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(order.includes("close"), "finalization must close transport before observation waits");
+  assert.ok(order.includes("observation-start"));
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "late-write-marker"}});
+  releaseObservation();
+  const cancelled = await pollPromise;
+  assert.equal(cancelled.status, "cancelled");
+  assert.doesNotMatch(JSON.stringify(cancelled), /late-write-marker/);
+  assert.ok(order.indexOf("close") < order.indexOf("observation-start"));
+});
+
+test("terminal failed worker with owned changes resolves intake and quarantines", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({
+      onStableFinal: async () => stableObservation({changed: true})
+    })
+  });
+  await provider.spawn({packet: grokPacket(cwd, "worker"), operation: "worker", confirm_write_scope: true});
+  fake.prompt.reject(new Error("provider execution failed"));
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await provider.poll({session_id: "public-session"});
+
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.intake_status, "rejected");
+  assert.notEqual(failed.intake_status, "pending");
+  assert.equal(failed.accepted, false);
+  assert.equal(failed.worktree_state.quarantined, true);
+  assert.equal(failed.worktree_state.recovery_required, true);
+  assert.equal(failed.worktree_state.disposition, "owned_changes");
+  assert.equal(failed.worktree_state.observation, "stable");
+  assert.deepEqual(failed.changed_paths, ["src/a.mjs"]);
+});
+
+for (const fixtureCase of [
+  {
+    label: "authentication",
+    message: "Invalid API key · Please sign in (GROK_API_KEY=secret-token-xyz)",
+    kind: "authentication",
+    failureReason: "authentication",
+    retryability: "after_external_resolution"
+  },
+  {
+    label: "balance exhausted",
+    message: "insufficient balance for this request token=secret-token-xyz",
+    kind: "provider",
+    failureReason: "balance_exhausted",
+    retryability: "after_external_resolution"
+  },
+  {
+    label: "quota exhausted",
+    message: "Monthly usage quota has been reached token=secret-token-xyz",
+    kind: "provider",
+    failureReason: "quota_exhausted",
+    retryability: "after_external_resolution"
+  },
+  {
+    label: "rate limited",
+    message: "429 too many requests; rate limit exceeded token=secret-token-xyz",
+    kind: "provider",
+    failureReason: "rate_limited",
+    retryability: "backoff"
+  },
+  {
+    label: "transport",
+    message: "ECONNRESET from upstream token=secret-token-xyz",
+    code: "econnreset",
+    kind: "provider",
+    failureReason: "transport",
+    retryability: "backoff"
+  },
+  {
+    label: "unknown provider wording",
+    message: "The upstream provider returned an unfamiliar failure token=secret-token-xyz",
+    kind: "provider",
+    failureReason: "provider_unknown",
+    retryability: "unknown"
+  }
+]) {
+  test(`${fixtureCase.label} is normalized without serializing raw diagnostics`, async (t) => {
+    const {cwd, cleanup} = await fixture();
+    t.after(cleanup);
+    const fake = fakeTransportFactory();
+    const provider = createProvider(fake);
+    await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+    const error = new Error(fixtureCase.message);
+    error.kind = fixtureCase.kind;
+    error.method = "session/prompt";
+    if (fixtureCase.code) error.code = fixtureCase.code;
+    fake.prompt.reject(error);
+    await new Promise((resolve) => setImmediate(resolve));
+    const failed = await provider.poll({session_id: "public-session"});
+
+    assert.equal(failed.error.failure_reason, fixtureCase.failureReason);
+    assert.equal(failed.error.retryability, fixtureCase.retryability);
+    assert.doesNotMatch(JSON.stringify(failed.error), /secret-token-xyz/);
+    assert.doesNotMatch(JSON.stringify(failed.error), /Monthly usage quota|too many requests|unfamiliar failure|insufficient balance/i);
+  });
+}
+
+test("permission failures normalize to permission failure_reason", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+  fake.emit({
+    sessionUpdate: "permission_denied",
+    toolCallId: "call-1",
+    reason: "path_outside_owned_paths"
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.kind, "permission");
+  assert.equal(failed.error.failure_reason, "permission");
+  assert.equal(failed.error.retryability, "fresh_session");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+});
+
+test("protocol failures normalize without exposing raw diagnostics", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  await provider.spawn({packet: grokPacket(cwd), operation: "readonly"});
+  const error = new Error("INTERNAL_STREAM_CORRUPTION_SECRET_TOKEN_xyz123");
+  error.kind = "protocol";
+  error.method = "session/prompt";
+  fake.prompt.reject(error);
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.equal(failed.error.kind, "protocol");
+  assert.equal(failed.error.failure_reason, "protocol");
+  assert.ok(["not_retryable", "unknown"].includes(failed.error.retryability));
+  assert.doesNotMatch(JSON.stringify(failed.error), /INTERNAL_STREAM_CORRUPTION_SECRET_TOKEN_xyz123/);
+});
+
+test("factory still exposes exactly seven provider methods after failure-safe wiring", () => {
+  const provider = createProvider(fakeTransportFactory());
+  assert.deepEqual(Object.keys(provider).sort(), ["cancel", "close", "health", "list", "poll", "send", "spawn"].sort());
 });

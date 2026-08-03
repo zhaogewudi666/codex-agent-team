@@ -6,8 +6,13 @@ import {
   CONTRACT_CAPABILITIES,
   DISPATCH_PROFILES,
   REQUIRED_FORBIDDEN_ACTIONS,
+  acquireLease,
   inspectPlan,
   inspectTaskPacket,
+  quarantineLease,
+  releaseLease,
+  resolveTerminalIntake,
+  transferLease,
   validateWorkerResult
 } from "../../src/contract/index.mjs";
 import {boundWorkerResult} from "../../src/contract/result.mjs";
@@ -45,6 +50,30 @@ const basePacket = (version = 2) => ({
   output: {required_statuses: ["DONE", "NEEDS_CONTEXT"], require_verification_evidence: true},
   ...(version === 2 ? {dispatch: {profile: "fast", max_wait_seconds: 30, review_of: null}} : {})
 });
+
+const workerPacket = () => {
+  const packet = basePacket(2);
+  packet.task_id = "contract-worker";
+  packet.mode = "EXECUTE";
+  packet.dispatch.profile = "standard";
+  packet.repository.worktree = "/tmp/project-worker";
+  packet.ownership.owned_paths = ["src/provider.mjs"];
+  packet.worker_grants.allow_file_edits = true;
+  packet.environment.operation = "worker";
+  return packet;
+};
+
+const stableObservation = ({owned = [], outside = []} = {}) => {
+  const changed = owned.length > 0 || outside.length > 0;
+  return {
+    observation: "stable",
+    baseline_digest: "1".repeat(64),
+    final_digest: (changed ? "2" : "1").repeat(64),
+    changed_paths: [...outside, ...owned].sort(),
+    owned_changes: [...owned].sort(),
+    outside_owned_changes: [...outside].sort()
+  };
+};
 
 test("packet inspection returns every stable JSON Pointer diagnostic at once", () => {
   const packet = basePacket();
@@ -156,6 +185,32 @@ test("task packet schema requires the same forbidden actions as runtime", async 
   assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff"]);
 });
 
+test("worker result schema requires bounded worktree and normalized failure evidence", async () => {
+  const schema = JSON.parse(await readFile(new URL("../../schemas/worker-result.schema.json", import.meta.url), "utf8"));
+
+  assert.ok(schema.required.includes("worktree_state"));
+  assert.deepEqual(schema.properties.worktree_state.properties.observation.enum, ["not_applicable", "pending", "stable", "unstable", "failed"]);
+  assert.deepEqual(schema.properties.worktree_state.properties.disposition.enum, ["not_applicable", "unchanged", "owned_changes", "outside_owned_changes", "unknown"]);
+  assert.deepEqual(schema.properties.error.properties.failure_reason.enum, [
+    "authentication",
+    "balance_exhausted",
+    "quota_exhausted",
+    "rate_limited",
+    "budget_timeout",
+    "transport",
+    "protocol",
+    "permission",
+    "provider_unknown"
+  ]);
+  assert.deepEqual(schema.properties.error.properties.retryability.enum, [
+    "after_external_resolution",
+    "backoff",
+    "fresh_session",
+    "not_retryable",
+    "unknown"
+  ]);
+});
+
 test("plan inspection exposes every overlapping writer before dispatch", () => {
   const left = basePacket(2);
   Object.assign(left, {task_id: "left", mode: "EXECUTE"});
@@ -195,6 +250,187 @@ test("worker results are bounded with independently reproducible summaries", () 
   assert.doesNotMatch(unicode.response, /�/);
 });
 
+test("terminal worker intake resolves the complete stable and fail-closed matrix", () => {
+  assert.deepEqual(resolveTerminalIntake({
+    operation: "worker",
+    providerStatus: "completed",
+    observation: stableObservation()
+  }), {
+    status: "completed",
+    intake_status: "accepted",
+    accepted: true,
+    changed_paths: [],
+    violations: [],
+    worktree_state: {
+      observation: "stable",
+      disposition: "unchanged",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: "1".repeat(64),
+      final_digest: "1".repeat(64)
+    }
+  });
+
+  const failedClean = resolveTerminalIntake({
+    operation: "worker",
+    providerStatus: "failed",
+    observation: stableObservation()
+  });
+  assert.deepEqual({
+    status: failedClean.status,
+    intake_status: failedClean.intake_status,
+    accepted: failedClean.accepted,
+    disposition: failedClean.worktree_state.disposition,
+    quarantined: failedClean.worktree_state.quarantined
+  }, {
+    status: "failed",
+    intake_status: "rejected",
+    accepted: false,
+    disposition: "unchanged",
+    quarantined: false
+  });
+
+  const failedOwned = resolveTerminalIntake({
+    operation: "worker",
+    providerStatus: "failed",
+    observation: stableObservation({owned: ["src/provider.mjs"]})
+  });
+  assert.equal(failedOwned.intake_status, "rejected");
+  assert.equal(failedOwned.worktree_state.disposition, "owned_changes");
+  assert.equal(failedOwned.worktree_state.quarantined, true);
+  assert.equal(failedOwned.worktree_state.recovery_required, true);
+
+  const completedOutside = resolveTerminalIntake({
+    operation: "worker",
+    providerStatus: "completed",
+    observation: stableObservation({outside: ["foreign/outside.mjs"]})
+  });
+  assert.equal(completedOutside.status, "failed");
+  assert.equal(completedOutside.intake_status, "rejected");
+  assert.equal(completedOutside.worktree_state.disposition, "outside_owned_changes");
+  assert.deepEqual(completedOutside.violations.map(({code, path}) => [code, path]), [["outside_owned_path", "foreign/outside.mjs"]]);
+
+  for (const observation of ["unstable", "failed"]) {
+    const unknown = resolveTerminalIntake({
+      operation: "worker",
+      providerStatus: "failed",
+      observation: {
+        observation,
+        baseline_digest: "1".repeat(64),
+        final_digest: null,
+        changed_paths: [],
+        owned_changes: [],
+        outside_owned_changes: []
+      }
+    });
+    assert.equal(unknown.intake_status, "rejected");
+    assert.equal(unknown.worktree_state.disposition, "unknown");
+    assert.equal(unknown.worktree_state.quarantined, true);
+    assert.equal(unknown.worktree_state.recovery_required, true);
+    assert.equal(unknown.worktree_state.final_digest, null);
+  }
+});
+
+test("terminal worker validation rejects pending or contradictory acceptance", () => {
+  const packet = workerPacket();
+  const accepted = {
+    session_id: "worker-session",
+    status: "completed",
+    provider_status: "completed",
+    intake_status: "accepted",
+    accepted: true,
+    violations: [],
+    terminal: true,
+    continuable: false,
+    attestation: {
+      provider: "claude-code",
+      model: "exact-model",
+      operation: "worker",
+      cwd: "/tmp/project",
+      worktree: "/tmp/project-worker",
+      inherited_mcp_count: 0
+    },
+    changed_paths: ["src/provider.mjs"],
+    worktree_state: {
+      observation: "stable",
+      disposition: "owned_changes",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: "1".repeat(64),
+      final_digest: "2".repeat(64)
+    },
+    verification_evidence: [{kind: "worktree-observer"}],
+    remaining_risks: []
+  };
+
+  assert.equal(validateWorkerResult(packet, accepted), accepted);
+  const pending = structuredClone(accepted);
+  pending.intake_status = "pending";
+  pending.accepted = false;
+  assert.throws(() => validateWorkerResult(packet, pending), /terminal worker intake cannot remain pending/i);
+
+  const quarantined = structuredClone(accepted);
+  quarantined.worktree_state.quarantined = true;
+  quarantined.worktree_state.recovery_required = true;
+  assert.throws(() => validateWorkerResult(packet, quarantined), /quarantined result cannot be accepted/i);
+
+  const providerFailed = structuredClone(accepted);
+  providerFailed.provider_status = "failed";
+  assert.throws(() => validateWorkerResult(packet, providerFailed), /accepted result requires provider completion/i);
+
+  const impossibleUnchanged = structuredClone(accepted);
+  impossibleUnchanged.changed_paths = [];
+  impossibleUnchanged.worktree_state.disposition = "unchanged";
+  assert.throws(() => validateWorkerResult(packet, impossibleUnchanged), /unchanged worktree state requires matching digests/i);
+});
+
+test("quarantined leases block release and transfer atomically to an exact replacement", () => {
+  const packet = workerPacket();
+  const acquired = acquireLease([], packet, "session-1");
+  const worktreeState = {
+    observation: "stable",
+    disposition: "owned_changes",
+    quarantined: true,
+    recovery_required: true,
+    baseline_digest: "1".repeat(64),
+    final_digest: "2".repeat(64)
+  };
+  const quarantined = quarantineLease(acquired, {
+    taskId: packet.task_id,
+    sessionId: "session-1",
+    worktreeState
+  });
+
+  assert.equal(quarantined[0].state, "quarantined");
+  assert.throws(() => releaseLease(quarantined, {
+    taskId: packet.task_id,
+    sessionStatus: "failed",
+    snapshots: ["2".repeat(64), "2".repeat(64)]
+  }), /quarantined/i);
+  assert.throws(() => acquireLease(quarantined, {...packet, task_id: "overlap"}, "session-overlap"), /overlap/i);
+  assert.throws(() => transferLease(quarantined, {
+    taskId: packet.task_id,
+    replacementTaskId: "replacement",
+    replacementSessionId: "session-2",
+    worktree: packet.repository.worktree,
+    ownedPaths: packet.ownership.owned_paths,
+    stableSnapshots: ["first", "second"]
+  }), /identical stable digests/i);
+
+  const transferred = transferLease(quarantined, {
+    taskId: packet.task_id,
+    replacementTaskId: "replacement",
+    replacementSessionId: "session-2",
+    worktree: packet.repository.worktree,
+    ownedPaths: packet.ownership.owned_paths,
+    stableSnapshots: ["2".repeat(64), "2".repeat(64)]
+  });
+  assert.deepEqual(transferred.map(({task_id, session_id, state, replacement_of}) => ({task_id, session_id, state, replacement_of})), [
+    {task_id: "contract-worker", session_id: "session-1", state: "superseded", replacement_of: undefined},
+    {task_id: "replacement", session_id: "session-2", state: "active", replacement_of: "contract-worker"}
+  ]);
+});
+
 test("intake rejection may report outside-owned paths without becoming a contract error", () => {
   const packet = basePacket(2);
   packet.mode = "EXECUTE";
@@ -222,6 +458,14 @@ test("intake rejection may report outside-owned paths without becoming a contrac
       inherited_mcp_count: 0
     },
     changed_paths: ["foreign/outside.mjs", "src/provider.mjs"],
+    worktree_state: {
+      observation: "stable",
+      disposition: "outside_owned_changes",
+      quarantined: true,
+      recovery_required: true,
+      baseline_digest: "1".repeat(64),
+      final_digest: "2".repeat(64)
+    },
     verification_evidence: [{kind: "worktree-observer"}],
     remaining_risks: []
   };
@@ -231,10 +475,18 @@ test("intake rejection may report outside-owned paths without becoming a contrac
   const acceptedParentChange = structuredClone(result);
   Object.assign(acceptedParentChange, {
     status: "completed",
-    intake_status: "accepted",
-    accepted: true,
-    violations: [],
-    changed_paths: ["src"]
+      intake_status: "accepted",
+      accepted: true,
+      violations: [],
+      changed_paths: ["src"],
+      worktree_state: {
+        observation: "stable",
+        disposition: "owned_changes",
+        quarantined: false,
+        recovery_required: false,
+        baseline_digest: "1".repeat(64),
+        final_digest: "2".repeat(64)
+      }
   });
   assert.throws(
     () => validateWorkerResult(packet, acceptedParentChange),
@@ -249,6 +501,15 @@ test("handoff binds packet and provider identity without reusing a session", () 
       session_id: "old-session",
       provider_status: "completed",
       intake_status: "accepted",
+      worktree_state: {
+        observation: "stable",
+        disposition: "owned_changes",
+        quarantined: false,
+        recovery_required: false,
+        baseline_digest: "1".repeat(64),
+        final_digest: "2".repeat(64)
+      },
+      error: {failure_reason: "provider_unknown", retryability: "unknown"},
       response: "verified",
       changed_paths: ["src/a.mjs"],
       verification_evidence: [{kind: "provider_result"}],
@@ -260,6 +521,16 @@ test("handoff binds packet and provider identity without reusing a session", () 
   });
 
   assert.equal(handoff.prior_session_id, "old-session");
+  assert.equal(handoff.failure_reason, "provider_unknown");
+  assert.equal(handoff.final_digest, "2".repeat(64));
+  assert.deepEqual(handoff.worktree_state, {
+    observation: "stable",
+    disposition: "owned_changes",
+    quarantined: false,
+    recovery_required: false,
+    baseline_digest: "1".repeat(64),
+    final_digest: "2".repeat(64)
+  });
   assert.ok(Buffer.byteLength(handoff.response_excerpt) <= 8192);
   assert.equal(validateHandoff(handoff, {
     packet_digest: "c".repeat(64),

@@ -28,6 +28,11 @@ const PRIVILEGED_GRANTS = [
 const PROVIDERS = new Set(["claude-code", "grok-build"]);
 const WRITE_OPERATION = "worker";
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "closed"]);
+const WORKTREE_OBSERVATIONS = new Set(["not_applicable", "pending", "stable", "unstable", "failed"]);
+const WORKTREE_DISPOSITIONS = new Set(["not_applicable", "unchanged", "owned_changes", "outside_owned_changes", "unknown"]);
+const FAILURE_REASONS = new Set(["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown"]);
+const RETRYABILITIES = new Set(["after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"]);
+const SHA256 = /^[0-9a-f]{64}$/;
 
 export class ContractError extends Error {
   constructor(message, details = {}) {
@@ -68,6 +73,47 @@ const changedPathIsOwned = (owned, changed) =>
   changed === owned || changed.startsWith(`${owned}/`);
 
 const clone = (value) => structuredClone(value);
+
+const canonicalizePath = (path, label = "path") => {
+  const tail = [];
+  let cursor = resolve(requireString(path, label));
+  while (true) {
+    try {
+      return resolve(realpathSync(cursor), ...tail.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw new ContractError(`${label} cannot be resolved`, {path});
+      const parent = dirname(cursor);
+      if (parent === cursor) return resolve(path);
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+};
+
+const notApplicableWorktreeState = () => ({
+  observation: "not_applicable",
+  disposition: "not_applicable",
+  quarantined: false,
+  recovery_required: false,
+  baseline_digest: null,
+  final_digest: null
+});
+
+function validateWorktreeState(value) {
+  const state = requireObject(value, "result.worktree_state");
+  if (!WORKTREE_OBSERVATIONS.has(state.observation)) throw new ContractError("worktree observation is invalid");
+  if (!WORKTREE_DISPOSITIONS.has(state.disposition)) throw new ContractError("worktree disposition is invalid");
+  if (typeof state.quarantined !== "boolean" || typeof state.recovery_required !== "boolean") {
+    throw new ContractError("worktree quarantine flags must be boolean");
+  }
+  for (const key of ["baseline_digest", "final_digest"]) {
+    if (state[key] !== null && !SHA256.test(state[key] || "")) throw new ContractError(`${key} must be SHA-256 or null`);
+  }
+  if (state.quarantined !== state.recovery_required) {
+    throw new ContractError("quarantined worktree state must require recovery");
+  }
+  return state;
+}
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -327,7 +373,7 @@ export function acquireLease(leases, packet, sessionId) {
   validateTaskPacket(packet);
   requireString(sessionId, "sessionId");
   if (!packet.worker_grants.allow_file_edits) throw new ContractError("read-only tasks do not acquire write leases");
-  const active = leases.filter((lease) => lease.state !== "released");
+  const active = leases.filter((lease) => ["active", "quarantined"].includes(lease.state));
   for (const lease of active) {
     for (const left of lease.owned_paths) {
       for (const right of packet.ownership.owned_paths) {
@@ -355,32 +401,154 @@ export function releaseLease(leases, {taskId, sessionStatus, snapshots}) {
   const updated = clone(leases).map((lease) => {
     if (lease.task_id !== taskId) return lease;
     found = true;
+    if (lease.state === "quarantined") throw new ContractError("quarantined lease cannot be released");
+    if (lease.state !== "active") throw new ContractError("lease is not active");
     return {...lease, state: "released", terminal_status: sessionStatus, final_snapshot: snapshots.at(-1)};
   });
   if (!found) throw new ContractError(`unknown lease task: ${taskId}`);
   return updated;
 }
 
+export function quarantineLease(leases, {taskId, sessionId, worktreeState}) {
+  requireString(taskId, "taskId");
+  requireString(sessionId, "sessionId");
+  const state = validateWorktreeState(worktreeState);
+  if (!state.quarantined || state.observation === "pending" || state.observation === "not_applicable") {
+    throw new ContractError("lease quarantine requires terminal quarantined worktree evidence");
+  }
+  let found = false;
+  const updated = clone(leases).map((lease) => {
+    if (lease.task_id !== taskId) return lease;
+    found = true;
+    if (lease.session_id !== sessionId) throw new ContractError("lease session mismatch");
+    if (lease.state !== "active") throw new ContractError("only an active lease can be quarantined");
+    return {...lease, state: "quarantined", worktree_state: clone(state)};
+  });
+  if (!found) throw new ContractError(`unknown lease task: ${taskId}`);
+  return updated;
+}
+
+export function transferLease(leases, {
+  taskId,
+  replacementTaskId,
+  replacementSessionId,
+  worktree,
+  ownedPaths,
+  stableSnapshots
+}) {
+  requireString(taskId, "taskId");
+  requireString(replacementTaskId, "replacementTaskId");
+  requireString(replacementSessionId, "replacementSessionId");
+  if (replacementTaskId === taskId) throw new ContractError("replacement task identity must be fresh");
+  if (!Array.isArray(ownedPaths) || ownedPaths.length === 0) throw new ContractError("replacement owned paths are required");
+  if (!Array.isArray(stableSnapshots)
+    || stableSnapshots.length < 2
+    || stableSnapshots.at(-1) !== stableSnapshots.at(-2)
+    || !SHA256.test(stableSnapshots.at(-1) || "")) {
+    throw new ContractError("lease transfer requires two identical stable digests");
+  }
+  const source = leases.find((lease) => lease.task_id === taskId);
+  if (!source) throw new ContractError(`unknown lease task: ${taskId}`);
+  if (source.state !== "quarantined") throw new ContractError("lease transfer requires quarantined state");
+  if (source.session_id === replacementSessionId) throw new ContractError("replacement session identity must be fresh");
+  if (canonicalizePath(source.worktree, "lease worktree") !== canonicalizePath(worktree, "replacement worktree")) {
+    throw new ContractError("replacement worktree must match quarantined lease");
+  }
+  const sourceOwned = source.owned_paths.map(normalizeOwnedPath).sort();
+  const replacementOwned = ownedPaths.map(normalizeOwnedPath).sort();
+  if (canonicalJson(sourceOwned) !== canonicalJson(replacementOwned)) {
+    throw new ContractError("replacement owned paths must exactly match quarantined lease");
+  }
+  if (source.worktree_state?.final_digest !== stableSnapshots.at(-1)) {
+    throw new ContractError("stable digest must match quarantined worktree evidence");
+  }
+  const updated = clone(leases).map((lease) => lease.task_id === taskId
+    ? {...lease, state: "superseded", replacement_task_id: replacementTaskId, replacement_session_id: replacementSessionId}
+    : lease);
+  updated.push({
+    task_id: replacementTaskId,
+    session_id: replacementSessionId,
+    worktree: source.worktree,
+    owned_paths: clone(source.owned_paths),
+    state: "active",
+    replacement_of: taskId,
+    transferred_snapshot: stableSnapshots.at(-1)
+  });
+  return updated;
+}
+
+export function resolveTerminalIntake({operation, providerStatus, observation}) {
+  if (!TERMINAL_STATUSES.has(providerStatus)) throw new ContractError("terminal intake requires terminal provider state");
+  if (operation !== WRITE_OPERATION) {
+    return {
+      status: providerStatus,
+      intake_status: "not_applicable",
+      accepted: providerStatus === "completed",
+      changed_paths: [],
+      violations: [],
+      worktree_state: notApplicableWorktreeState()
+    };
+  }
+  const candidate = observation && typeof observation === "object" ? observation : {};
+  const stable = candidate.observation === "stable"
+    && SHA256.test(candidate.baseline_digest || "")
+    && SHA256.test(candidate.final_digest || "");
+  if (!stable) {
+    const observationName = ["unstable", "failed"].includes(candidate.observation) ? candidate.observation : "failed";
+    return {
+      status: providerStatus === "completed" ? "failed" : providerStatus,
+      intake_status: "rejected",
+      accepted: false,
+      changed_paths: [],
+      violations: [{
+        code: observationName === "unstable" ? "worktree_unstable" : "worktree_observation_failed",
+        message: observationName === "unstable"
+          ? "Final worktree evidence did not reach two identical snapshots."
+          : "Final worktree evidence could not be captured safely."
+      }],
+      worktree_state: {
+        observation: observationName,
+        disposition: "unknown",
+        quarantined: true,
+        recovery_required: true,
+        baseline_digest: SHA256.test(candidate.baseline_digest || "") ? candidate.baseline_digest : null,
+        final_digest: null
+      }
+    };
+  }
+  const changedPaths = Array.isArray(candidate.changed_paths) ? [...new Set(candidate.changed_paths.map(String))].sort() : [];
+  const outsidePaths = Array.isArray(candidate.outside_owned_changes) ? [...new Set(candidate.outside_owned_changes.map(String))].sort() : [];
+  const disposition = outsidePaths.length > 0
+    ? "outside_owned_changes"
+    : changedPaths.length > 0 ? "owned_changes" : "unchanged";
+  const accepted = providerStatus === "completed" && outsidePaths.length === 0;
+  const quarantined = outsidePaths.length > 0 || (!accepted && changedPaths.length > 0);
+  return {
+    status: outsidePaths.length > 0 ? "failed" : providerStatus,
+    intake_status: accepted ? "accepted" : "rejected",
+    accepted,
+    changed_paths: changedPaths,
+    violations: outsidePaths.map((path) => ({
+      code: "outside_owned_path",
+      path,
+      message: "The final worktree observation includes a path outside the frozen ownership set."
+    })),
+    worktree_state: {
+      observation: "stable",
+      disposition,
+      quarantined,
+      recovery_required: quarantined,
+      baseline_digest: candidate.baseline_digest,
+      final_digest: candidate.final_digest
+    }
+  };
+}
+
 export function assertPathWithin(root, target, label = "path") {
   const rootPath = resolve(requireString(root, "root"));
   const targetPath = resolve(requireString(target, label));
-  const canonicalize = (path) => {
-    const tail = [];
-    let cursor = path;
-    while (true) {
-      try {
-        return resolve(realpathSync(cursor), ...tail.reverse());
-      } catch (error) {
-        if (error?.code !== "ENOENT") throw new ContractError(`${label} cannot be resolved`, {path});
-        const parent = dirname(cursor);
-        if (parent === cursor) return resolve(path);
-        tail.push(basename(cursor));
-        cursor = parent;
-      }
-    }
-  };
-  const canonicalRoot = canonicalize(rootPath);
-  const canonicalTarget = canonicalize(targetPath);
+  const canonicalRoot = canonicalizePath(rootPath, label);
+  const canonicalTarget = canonicalizePath(targetPath, label);
   const child = relative(canonicalRoot, canonicalTarget);
   if (child === "" || (!child.startsWith("..") && !isAbsolute(child))) return targetPath;
   throw new ContractError(`${label} escapes root`, {root: canonicalRoot});
@@ -392,6 +560,7 @@ export function validateWorkerResult(packet, result) {
   const terminal = TERMINAL_STATUSES.has(result.status);
   if (result.terminal !== terminal) throw new ContractError("terminal flag contradicts status");
   if (terminal && result.continuable !== false) throw new ContractError("terminal result cannot be continuable");
+  const worktreeState = validateWorktreeState(result.worktree_state);
   const attestation = requireObject(result.attestation, "result.attestation");
   const expected = {
     provider: packet.environment.provider,
@@ -415,6 +584,32 @@ export function validateWorkerResult(packet, result) {
     throw new ContractError("read-only result contains changed paths");
   }
   if (packet.worker_grants.allow_file_edits) {
+    if (worktreeState.observation === "stable" && worktreeState.disposition === "unchanged"
+      && (result.changed_paths.length !== 0 || worktreeState.baseline_digest !== worktreeState.final_digest)) {
+      throw new ContractError("unchanged worktree state requires matching digests and no changed paths");
+    }
+    if (worktreeState.observation === "stable" && ["owned_changes", "outside_owned_changes"].includes(worktreeState.disposition)
+      && result.changed_paths.length === 0) {
+      throw new ContractError("changed worktree disposition requires changed paths");
+    }
+    if (["unstable", "failed"].includes(worktreeState.observation)
+      && (worktreeState.disposition !== "unknown" || !worktreeState.quarantined)) {
+      throw new ContractError("unproved worktree observation must be unknown and quarantined");
+    }
+    if (terminal && result.intake_status === "pending") throw new ContractError("terminal worker intake cannot remain pending");
+    if (result.accepted === true && worktreeState.quarantined) throw new ContractError("quarantined result cannot be accepted");
+    if (result.accepted === true && result.provider_status !== "completed") throw new ContractError("accepted result requires provider completion");
+    if (result.accepted === true && (
+      result.status !== "completed"
+      || result.intake_status !== "accepted"
+      || worktreeState.observation !== "stable"
+      || !["unchanged", "owned_changes"].includes(worktreeState.disposition)
+    )) {
+      throw new ContractError("accepted result requires completed stable owned-only intake");
+    }
+    if (terminal && result.accepted !== true && (result.intake_status !== "rejected" || result.accepted !== false)) {
+      throw new ContractError("terminal rejected worker intake is contradictory");
+    }
     const outsidePaths = [];
     for (const changedPath of result.changed_paths) {
       const normalized = normalizeOwnedPath(changedPath);
@@ -437,6 +632,13 @@ export function validateWorkerResult(packet, result) {
         }
       }
     }
+  } else if (worktreeState.observation !== "not_applicable" || worktreeState.disposition !== "not_applicable" || worktreeState.quarantined) {
+    throw new ContractError("read-only result must use not-applicable worktree state");
+  }
+  if (result.error != null) {
+    const error = requireObject(result.error, "result.error");
+    if (!FAILURE_REASONS.has(error.failure_reason)) throw new ContractError("failure_reason is invalid");
+    if (!RETRYABILITIES.has(error.retryability)) throw new ContractError("retryability is invalid");
   }
   return result;
 }
