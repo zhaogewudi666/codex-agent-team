@@ -96,3 +96,28 @@ test("orchestration enforces exact profile caps and visible class-local replacem
   assert.match(body, /overlapping writers?[^\n]*(?:forbidden|never)/i);
   assert.match(body, /no silent fallback|never silently/i);
 });
+
+test("delegate skill uses local deterministic OCR only as candidate preflight evidence", async () => {
+  const body = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+
+  assert.match(body, /ocr delegate preview/i);
+  assert.match(body, /ocr delegate rule/i);
+  assert.match(body, /paths\s+emitted by that preview/i);
+  assert.match(body, /--repo/);
+  assert.match(body, /--from/);
+  assert.match(body, /--to/);
+  assert.match(body, /deterministic/i);
+  assert.match(body, /candidate (?:evidence|context)/i);
+  assert.match(body, /(?:absence|missing|unavailable|failure).{0,80}(?:visible|explicit|record)/is);
+  assert.match(body, /Claude/i);
+  assert.match(body, /Grok/i);
+  assert.match(body, /independent/i);
+  assert.match(body, /both independent Claude and Grok/i);
+  assert.match(body, /Codex.*(?:final|independently).*(?:accept|verif)/is);
+  assert.match(body, /inherited_mcp_count:\s*0|zero inherited MCP|no inherited MCP|never inherits MCP/i);
+  assert.match(body, /(?:do not|never|forbidden).{0,40}OCR.{0,40}(?:LLM|config|viewer|updater)/is);
+  assert.match(body, /never asks Claude or Grok to run OCR|never grants OCR as a\s+worker capability/i);
+  assert.match(body, /never inherit or grant\s+OCR, Firecrawl, Tavily, Context7/i);
+  assert.doesNotMatch(body, /(?:Firecrawl|Tavily)\s+MCP\s+into\s+workers/i);
+  assert.doesNotMatch(body, /worker packet inherits (?:OCR|Firecrawl|Tavily|Context7|MCP)/i);
+});

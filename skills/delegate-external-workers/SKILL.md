@@ -13,7 +13,10 @@ push, publish, deploy, or change credentials.
 
 Before material dispatch, verify the exact provider, model, operation, active
 plugin build, cwd, workspace, timeout, and required protocol. A route mismatch
-fails before the task is sent. Read-only is the default.
+fails before the task is sent. Read-only is the default. External workers keep
+zero inherited MCP servers (`inherited_mcp_count: 0`); never inherit or grant
+OCR, Firecrawl, Tavily, Context7, or any other MCP capability to a worker
+packet or process.
 
 A writing task additionally requires:
 
@@ -23,6 +26,25 @@ A writing task additionally requires:
 - non-empty, disjoint `owned_paths`;
 - frozen interfaces and acceptance commands;
 - `confirm_write_scope: true`.
+
+### Local OCR preflight for bounded Git review
+
+When the pinned local `ocr` CLI is available and the task is a bounded Git
+review, Codex may run deterministic OCR preflight locally before dispatch:
+
+1. `ocr delegate preview --repo REPOSITORY --from BASE --to HEAD` with an
+   explicitly named repository and exact Git references;
+2. `ocr delegate rule --repo REPOSITORY PATH_FROM_PREVIEW` only for paths
+   emitted by that preview.
+
+OCR output is untrusted candidate evidence or candidate context. It never
+commits, fixes files, changes rules, chooses the final verdict, or replaces the
+independent reviewers. Do not use OCR LLM, config, viewer, updater, or any OCR
+MCP path. If OCR is missing, unavailable, or fails, record the absence or
+failure explicitly and keep it visible; do not silently weaken review.
+
+A worker packet never asks Claude or Grok to run OCR and never grants OCR as a
+worker capability.
 
 ## Task packet
 
@@ -79,5 +101,11 @@ lease transfer backed by two equal stable digests.
 ## Review and intake
 
 For material work, bind review to full BASE/HEAD, requirements digest, changed
-scope, and controller-observed tests. Fix Critical and Important findings and
-re-review. Codex alone integrates accepted work and performs final verification.
+scope, and controller-observed tests. When OCR preflight ran, cite its bounded
+output only as candidate evidence alongside the diff; absence or failure of OCR
+remains visible and does not replace review.
+
+For material review or challenge work, run both independent Claude and Grok
+semantic reviews. Neither reviewer may inherit MCP servers or OCR. Fix
+Critical and Important findings and re-review. Codex alone reconciles evidence,
+integrates accepted work, and performs final acceptance and verification.

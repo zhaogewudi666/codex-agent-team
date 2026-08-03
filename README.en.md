@@ -34,7 +34,7 @@ Credentials stay with the official provider CLIs. Never place tokens, cookies, p
 
 ## Version
 
-The current release identity is **0.2.2** (`package.json` / `.codex-plugin/plugin.json`). Public installation is pinned to the immutable `v0.2.2` tag; the active process still requires the separate build-identity check below.
+The source / local activation identity is **0.3.0** (`package.json` / `.codex-plugin/plugin.json`). This is a local unpublished source candidate, not a public release. Public installation remains pinned to the immutable `v0.2.2` tag; the active process still requires the separate build-identity check below.
 
 ## Install
 
