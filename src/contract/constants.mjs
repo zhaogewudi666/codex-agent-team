@@ -33,15 +33,22 @@ export const RESULT_LIMITS = Object.freeze({
   porcelain_bytes: 8 * 1024 * 1024
 });
 
+export const CONTEXT_CAPSULE_LIMITS = Object.freeze({
+  total_bytes: 64 * 1024,
+  items: 32,
+  item_content_bytes: 16 * 1024
+});
+
 export const SUPPORTED_CONTINUATIONS = Object.freeze(["poll", "restart-with-handoff"]);
 
 export const CONTRACT_CAPABILITIES = Object.freeze({
-  packet_versions: Object.freeze([1, 2]),
+  packet_versions: Object.freeze([1, 2, 3]),
   result_version: 2,
   required_forbidden_actions: REQUIRED_FORBIDDEN_ACTIONS,
   dispatch_profiles: DISPATCH_PROFILES,
   routing: ROUTING_CAPABILITIES,
   continuations: SUPPORTED_CONTINUATIONS,
   session_continuable: false,
-  limits: RESULT_LIMITS
+  limits: RESULT_LIMITS,
+  context_capsule: Object.freeze({version: 1, limits: CONTEXT_CAPSULE_LIMITS})
 });

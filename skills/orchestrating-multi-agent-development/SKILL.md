@@ -16,6 +16,9 @@ never silently falls back. It executes only the provider, model, operation,
 cwd, and worktree that Codex materializes in an exact external task packet.
 Codex-native agents are policy-only candidates and never enter the external
 provider enum. Codex-direct and Codex-native routes do not construct external packets.
+Codex direct is the default. External routes are eligible only when the user
+explicitly requests multi-agent work for the current task or an applicable
+written project/release contract requires an independent external review.
 For an external route, use the provider-prefixed MCP tool and keep the packet
 `environment` provider, model, operation, cwd, and worktree exact.
 
@@ -98,7 +101,8 @@ one workflow is faster.
    tests, and relevant interfaces.
 2. Freeze interfaces and calculate exact read/write sets.
 3. Build and record the route decision above.
-4. For an external route, create an exact task packet and run
+4. For an external route, create an exact packet v3, attach only a bounded,
+   digest-bound candidate `context_capsule`, and run
    `agent_team_validate_packet` before dispatch.
 5. Acquire one ownership lease per writing packet; read-only packets do not
    receive write grants.

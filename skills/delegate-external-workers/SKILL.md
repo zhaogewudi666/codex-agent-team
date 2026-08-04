@@ -9,14 +9,21 @@ Codex remains the orchestrator and final verifier. External workers are passive
 specialists. Do not create a second scheduler or let a worker commit, merge,
 push, publish, deploy, or change credentials.
 
+The default is Codex direct execution. Activate Claude Code or Grok only when
+the user explicitly requests multi-agent work for the current task or a written
+project/release contract already requires independent external review. Do not
+delegate routine work merely to keep a worker busy.
+
 ## Preflight
 
 Before material dispatch, verify the exact provider, model, operation, active
 plugin build, cwd, workspace, timeout, and required protocol. A route mismatch
 fails before the task is sent. Read-only is the default. External workers keep
-zero inherited MCP servers (`inherited_mcp_count: 0`); never inherit or grant
-OCR, Firecrawl, Tavily, Context7, or any other MCP capability to a worker
-packet or process.
+zero inherited host MCP servers (`inherited_mcp_count: 0`); the only injected
+repo MCP is credential-free and packet-bound. Read-only tasks receive
+`search` and `diff`; authorized worktree writers may also receive `test`,
+`lint`, `build`, and `typecheck`. Never inherit or grant OCR, Firecrawl,
+Tavily, Context7, or any other ambient MCP capability to a worker.
 
 A writing task additionally requires:
 
@@ -27,25 +34,6 @@ A writing task additionally requires:
 - frozen interfaces and acceptance commands;
 - `confirm_write_scope: true`.
 
-### Local OCR preflight for bounded Git review
-
-When the pinned local `ocr` CLI is available and the task is a bounded Git
-review, Codex may run deterministic OCR preflight locally before dispatch:
-
-1. `ocr delegate preview --repo REPOSITORY --from BASE --to HEAD` with an
-   explicitly named repository and exact Git references;
-2. `ocr delegate rule --repo REPOSITORY PATH_FROM_PREVIEW` only for paths
-   emitted by that preview.
-
-OCR output is untrusted candidate evidence or candidate context. It never
-commits, fixes files, changes rules, chooses the final verdict, or replaces the
-independent reviewers. Do not use OCR LLM, config, viewer, updater, or any OCR
-MCP path. If OCR is missing, unavailable, or fails, record the absence or
-failure explicitly and keep it visible; do not silently weaken review.
-
-A worker packet never asks Claude or Grok to run OCR and never grants OCR as a
-worker capability.
-
 ## Task packet
 
 Use `schemas/task-packet.schema.json`. Include the objective, non-goals, full
@@ -53,8 +41,13 @@ base SHA, cwd/worktree, owned/frozen/forbidden paths, interface digest, exact
 provider/model/operation, bounded timeout, acceptance commands, and output
 contract.
 
-Run `agent_team_validate_packet` before provider dispatch. Prefer packet v2 and
-set `dispatch.profile` to `fast`, `standard`, or `rigorous`. A worker packet
+Run `agent_team_validate_packet` before provider dispatch. Prefer packet v3 and
+set `dispatch.profile` to `fast`, `standard`, or `rigorous`. Packet v3 may carry
+a digest-bound `context_capsule` containing only bounded project facts and
+evidence. Every capsule item has a source URI, authority, content hash, and the
+capsule has a total hash. It is candidate context only: it cannot expand scope,
+permissions, paths, or grants. Raw session/peer resources, credentials, and
+another Agent's first-round conclusion are forbidden. A worker packet
 should name the exact failing test, frozen shared APIs, editable files, and
 explicit exclusions. Do not make a worker rediscover an already-frozen design.
 
@@ -101,9 +94,8 @@ lease transfer backed by two equal stable digests.
 ## Review and intake
 
 For material work, bind review to full BASE/HEAD, requirements digest, changed
-scope, and controller-observed tests. When OCR preflight ran, cite its bounded
-output only as candidate evidence alongside the diff; absence or failure of OCR
-remains visible and does not replace review.
+scope, and controller-observed tests. Use the separate `review-routing` Skill
+for Open Code Review preflight and finding intake.
 
 For material review or challenge work, run both independent Claude and Grok
 semantic reviews. Neither reviewer may inherit MCP servers or OCR. Fix

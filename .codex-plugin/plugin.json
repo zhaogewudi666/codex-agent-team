@@ -1,6 +1,6 @@
 {
   "name": "codex-agent-team",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Contract-driven Claude Code and Grok workers under Codex orchestration.",
   "author": {
     "name": "zhaogewudi666",
@@ -19,7 +19,7 @@
     "category": "Developer Tools",
     "capabilities": ["Interactive", "Read", "Write"],
     "defaultPrompt": [
-      "Plan this change and delegate only independent work.",
+      "Handle this directly in Codex unless I explicitly request multi-agent work.",
       "Ask Claude Code and Grok for independent reviews.",
       "Run the agent team doctor before dispatch."
     ]

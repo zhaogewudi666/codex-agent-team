@@ -97,8 +97,8 @@ test("orchestration enforces exact profile caps and visible class-local replacem
   assert.match(body, /no silent fallback|never silently/i);
 });
 
-test("delegate skill uses local deterministic OCR only as candidate preflight evidence", async () => {
-  const body = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+test("review routing owns deterministic OCR as candidate preflight evidence", async () => {
+  const body = await readFile(new URL("../../skills/review-routing/SKILL.md", import.meta.url), "utf8");
 
   assert.match(body, /ocr delegate preview/i);
   assert.match(body, /ocr delegate rule/i);
@@ -120,4 +120,26 @@ test("delegate skill uses local deterministic OCR only as candidate preflight ev
   assert.match(body, /never inherit or grant\s+OCR, Firecrawl, Tavily, Context7/i);
   assert.doesNotMatch(body, /(?:Firecrawl|Tavily)\s+MCP\s+into\s+workers/i);
   assert.doesNotMatch(body, /worker packet inherits (?:OCR|Firecrawl|Tavily|Context7|MCP)/i);
+});
+
+test("delegation defaults to direct Codex and uses packet v3 candidate context plus one injected repo MCP", async () => {
+  const body = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+  assert.match(body, /default.{0,40}Codex direct/is);
+  assert.match(body, /explicit(?:ly)?.{0,50}(?:multi-agent|Claude|Grok)/is);
+  assert.match(body, /packet v3/i);
+  assert.match(body, /context_capsule/);
+  assert.match(body, /candidate context/i);
+  assert.match(body, /inherited_mcp_count:\s*0/);
+  assert.match(body, /injected.{0,30}repo MCP/is);
+  assert.doesNotMatch(body, /ocr delegate preview/i);
+});
+
+test("repository command gateway documents the six typed operations and no shell strings", async () => {
+  const body = await readFile(new URL("../../skills/repository-command-gateway/SKILL.md", import.meta.url), "utf8");
+  for (const operation of ["repo.search", "repo.test", "repo.lint", "repo.build", "repo.diff", "repo.typecheck"]) {
+    assert.match(body, new RegExp(operation.replace(".", "\\.")));
+  }
+  assert.match(body, /canonical Git repository root/i);
+  assert.match(body, /argv/i);
+  assert.match(body, /shell:false|shell false/i);
 });

@@ -30,7 +30,13 @@ test("health probes the official Claude Code CLI and reports zero inherited MCP 
   assert.equal(health.candidate_kind, "external-provider");
   assert.deepEqual(health.capabilities, {
     operations: ["readonly", "worker", "ask", "review", "challenge"],
-    model_policy: "packet-exact"
+    model_policy: "packet-exact",
+    version_policy: "detected-no-exact-pin",
+    repo_tools: ["search", "test", "lint", "build", "diff", "typecheck"],
+    claude_flags: {
+      enabled: ["autocompact", "include-partial-messages", "forward-subagent-text", "prompt-suggestions=false"],
+      excluded: ["bare", "background", "json-schema", "ultrareview"]
+    }
   });
   assert.deepEqual(health.health_evidence, {
     cli_probe: "passed",
@@ -82,14 +88,14 @@ test("health never negotiates MCP servers", async () => {
   assert.doesNotMatch(cli.argsText(), /--dangerously-skip-permissions/);
 });
 
-test("native health runs a bounded authenticated canary with the exact model and empty MCP", async () => {
+test("native health runs a bounded authenticated canary with the exact model and packet-bound MCP", async () => {
   const cli = new FakeClaudeCli();
   cli.scriptVersion("2.1.220");
   cli.onLaunch(async (child, launch) => {
     await child.emitEvent(streamEvents.init({
       model: flagValue(launch.args, "--model"),
       cwd: launch.cwd,
-      mcpServers: [],
+      mcpServers: [{name: "repo", status: "connected"}],
       agents: ["bounded-reader"]
     }));
     await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
@@ -126,7 +132,7 @@ test("native health accepts a per-call model without mutating provider defaults"
       await child.emitEvent(streamEvents.init({
         model: flagValue(launch.args, "--model"),
         cwd: launch.cwd,
-        mcpServers: [],
+        mcpServers: [{name: "repo", status: "connected"}],
         agents: ["bounded-reader"]
       }));
       await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
@@ -165,7 +171,7 @@ test("native health falls back to environment model when per-call model is absen
       await child.emitEvent(streamEvents.init({
         model: flagValue(launch.args, "--model"),
         cwd: launch.cwd,
-        mcpServers: [],
+        mcpServers: [{name: "repo", status: "connected"}],
         agents: ["bounded-reader"]
       }));
       await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));

@@ -82,7 +82,13 @@ test("MCP surface contains only the approved tools", async () => {
     "grok_poll",
     "grok_send",
     "grok_cancel",
-    "grok_close"
+    "grok_close",
+    "repo.search",
+    "repo.test",
+    "repo.lint",
+    "repo.build",
+    "repo.diff",
+    "repo.typecheck"
   ]);
   for (const tool of response.result.tools.filter((entry) => entry.name.includes("spawn") || ["claude_ask", "claude_review", "claude_challenge", "grok_ask", "grok_review", "grok_challenge", "grok_search_x"].includes(entry.name))) {
     assert.ok(tool.inputSchema.required.includes("packet"), `${tool.name} must require a frozen task packet`);
@@ -98,6 +104,29 @@ test("MCP surface contains only the approved tools", async () => {
       `${pollName}.after_revision must describe compact incremental events`
     );
   }
+});
+
+test("MCP repo tools forward only typed inputs to the repository command runner", async () => {
+  const calls = [];
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.4.0", commit: "test", digest: "a".repeat(64)},
+    repoCommands: {run: async (request) => {
+      calls.push(request);
+      return {operation: request.operation, status: "completed", cwd: request.cwd, exit_code: 0};
+    }}
+  });
+
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 41,
+    method: "tools/call",
+    params: {name: "repo.search", arguments: {cwd: "/tmp/project", query: "needle", globs: ["*.mjs"], max_results: 20}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+  assert.equal(payload.status, "completed");
+  assert.deepEqual(calls, [{operation: "repo.search", cwd: "/tmp/project", query: "needle", globs: ["*.mjs"], max_results: 20}]);
 });
 
 test("MCP validates a packet without dispatching a provider", async () => {
@@ -145,7 +174,7 @@ test("MCP health exposes the frozen runtime capabilities", async () => {
   });
   const payload = JSON.parse(response.result.content[0].text);
 
-  assert.deepEqual(payload.contract.packet_versions, [1, 2]);
+  assert.deepEqual(payload.contract.packet_versions, [1, 2, 3]);
   assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff"]);
   assert.equal(payload.contract.session_continuable, false);
   assert.deepEqual(payload.contract.routing, {

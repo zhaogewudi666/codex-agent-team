@@ -6,9 +6,10 @@ description: Use when Codex needs an independent Grok answer, challenge, review,
 # Grok Consult
 
 Codex remains the orchestrator and controlling model. Do not create a second scheduler.
-All operations use the official Grok Build CLI through ACP with an
-explicit empty MCP list. Never use a loopback model proxy or silently substitute
-another provider or model.
+All operations use the official Grok Build CLI through ACP. Host MCP servers
+are never inherited; the plugin injects only its credential-free,
+packet-bound `repo` MCP. Never use a loopback model proxy or silently
+substitute another provider or model.
 
 ## Choose the operation
 
@@ -22,9 +23,9 @@ Send only the minimum relevant context. Do not include credentials, unrelated
 history, private host inventory, or complete environment/configuration data.
 
 Consultation is read-only. Require a healthy official Grok CLI, exact model,
-ACP handshake, `session/new` with `mcpServers: []`, read-only sandbox, and zero
-inherited MCP servers. A missing capability or authentication failure is a typed
-hard failure.
+ACP handshake, `session/new` with exactly the plugin-owned repo stdio server,
+read-only sandbox, and zero inherited MCP servers. A missing or unexpected MCP,
+capability, or authentication failure is a typed hard failure.
 
 Poll with the latest revision until a terminal result. `not_modified` and long
 silence do not justify cancellation; activity reports only observed ACP events,

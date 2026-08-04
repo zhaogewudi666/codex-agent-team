@@ -8,7 +8,7 @@ import {loadBuildInfo} from "../src/shared/build-info.mjs";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
 function printHelp() {
-  process.stdout.write(`Codex Agent Team\n\nUsage:\n  agent-team doctor [--native] [--json]\n  agent-team validate-plugin [--json]\n\nCommands:\n  doctor           Verify build identity, provider health, and empty MCP inheritance.\n  validate-plugin  Verify the plugin package and portable configuration.\n`);
+  process.stdout.write(`Codex Agent Team\n\nUsage:\n  agent-team doctor [--native] [--json]\n  agent-team validate-plugin [--json]\n\nCommands:\n  doctor           Verify build identity, provider health, zero host-MCP inheritance, and the injected repo MCP.\n  validate-plugin  Verify the plugin package and portable configuration.\n`);
 }
 
 async function doctor(args) {

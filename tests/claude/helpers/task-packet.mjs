@@ -1,5 +1,7 @@
 // Task packet fixtures that stay valid against schemas/task-packet.schema.json.
 
+import {createHash} from "node:crypto";
+
 export const CLAUDE_MODEL = "claude-sonnet-4-5-20250929";
 export const OTHER_MODEL = "claude-opus-4-1-20250805";
 export const OBJECTIVE = "Describe the frozen provider adapter contract.";
@@ -26,7 +28,8 @@ export function buildTaskPacket({
   continuation = "poll",
   allowFileEdits,
   networkRequired = false,
-  bootstrapCommands = []
+  bootstrapCommands = [],
+  contextCapsule = null
 } = {}) {
   const isWrite = WRITE_OPERATIONS.has(operation);
   return {
@@ -72,9 +75,10 @@ export function buildTaskPacket({
       timeout_seconds: timeoutSeconds,
       continuation
     },
-    ...(packetVersion === 2 ? {
+    ...(packetVersion >= 2 ? {
       dispatch: {profile, max_wait_seconds: maxWaitSeconds, review_of: null}
     } : {}),
+    ...(contextCapsule === null ? {} : {context_capsule: contextCapsule}),
     acceptance: {
       commands: ["node --test tests/claude"],
       expected_behavior: ["The provider adapter honours the frozen contract."],
@@ -85,5 +89,34 @@ export function buildTaskPacket({
       required_statuses: ["DONE", "NEEDS_CONTEXT", "REJECTED", "ABORTED"],
       require_verification_evidence: true
     }
+  };
+}
+
+export function buildContextCapsule({content = "Prefer repository evidence over recalled conclusions."} = {}) {
+  const item = {
+    source_uri: "viking://resources/projects/codex-agent-team/overview.md",
+    authority: "candidate",
+    content,
+    sha256: createHash("sha256").update(content).digest("hex")
+  };
+  const body = {
+    capsule_version: 1,
+    project: "codex-agent-team",
+    generated_at: "2026-08-04T00:00:00.000Z",
+    items: [item]
+  };
+  const canonicalJson = (value) => {
+    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+    if (value && typeof value === "object") {
+      return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(value);
+  };
+  return {
+    ...body,
+    digest: createHash("sha256")
+      .update("codex-agent-team/context-capsule/v1\0")
+      .update(canonicalJson(body))
+      .digest("hex")
   };
 }

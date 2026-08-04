@@ -6,6 +6,12 @@ This repository implements a portable Codex plugin that delegates bounded work
 to the official Claude Code and Grok Build CLIs. Codex remains the sole
 orchestrator, integrator, and final verifier.
 
+Codex direct is the default. Start external providers only when the user
+explicitly requests multi-agent work for the current task or a written
+project/release contract requires independent external review. Ordinary
+reversible local development uses full task-sufficient tooling without extra
+approval or audit ceremony solely because the code is complex.
+
 ## Invariants
 
 - Do not add a scheduler daemon, task database, queue service, cron loop, or UI.
@@ -19,7 +25,9 @@ orchestrator, integrator, and final verifier.
   inventory may enter source, tests, fixtures, logs, or documentation.
 - Every provider result must attest plugin version, build identity, provider,
   provider version, model, operation, cwd, worktree, protocol, and inherited MCP
-  count.
+  count, plus the deliberate injected MCP set.
+- Provider CLI versions are detected rather than hard-pinned. A new release is
+  compatible only after changelog/help review, adapter tests, and native canary.
 - Unexpected permission requests fail immediately and remain observable.
 - Terminal state and continuation capability must never contradict each other.
 

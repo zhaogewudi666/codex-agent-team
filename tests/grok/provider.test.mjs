@@ -184,6 +184,40 @@ function grokPacketV2(cwd, {operation = "readonly", profile = "fast", maxWaitSec
   return packet;
 }
 
+function grokPacketV3(cwd) {
+  const packet = grokPacketV2(cwd);
+  packet.packet_version = 3;
+  const content = "Treat recalled routing guidance as candidate context.";
+  const item = {
+    source_uri: "viking://resources/projects/codex-agent-team/routing.md",
+    authority: "candidate",
+    content,
+    sha256: createHash("sha256").update(content).digest("hex")
+  };
+  const body = {
+    capsule_version: 1,
+    project: "codex-agent-team",
+    generated_at: "2026-08-04T00:00:00.000Z",
+    items: [item]
+  };
+  packet.context_capsule = {
+    ...body,
+    digest: createHash("sha256")
+      .update("codex-agent-team/context-capsule/v1\0")
+      .update(canonicalJson(body))
+      .digest("hex")
+  };
+  return packet;
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 test("factory exposes only the frozen asynchronous adapter surface", () => {
   const provider = createProvider(fakeTransportFactory());
   assert.deepEqual(Object.keys(provider).sort(), ["cancel", "close", "health", "list", "poll", "send", "spawn"].sort());
@@ -199,10 +233,13 @@ test("health attests the exact Grok build and zero inherited MCP servers", async
     model: "grok-4.5",
     protocol: "acp",
     inherited_mcp_count: 0,
+    injected_mcp_servers: ["repo"],
     candidate_kind: "external-provider",
     capabilities: {
       operations: ["readonly", "worker", "ask", "review", "challenge", "x-search"],
-      model_policy: "packet-exact"
+      model_policy: "packet-exact",
+      version_policy: "detected-no-exact-pin",
+      repo_tools: ["search", "test", "lint", "build", "diff", "typecheck"]
     },
     health_evidence: {
       cli_probe: "passed",
@@ -230,7 +267,7 @@ test("native health performs a bounded ACP canary with the same exact identity",
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 
-test("readonly spawn uses official ACP stdio, an explicit model, and empty MCP inheritance", async (t) => {
+test("readonly spawn uses official ACP stdio with one packet-bound repo MCP and no inheritance", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
   const fake = fakeTransportFactory();
@@ -249,7 +286,11 @@ test("readonly spawn uses official ACP stdio, an explicit model, and empty MCP i
     env: {PATH: "/usr/bin", HOME: "/tmp"}
   }]);
   const sessionNew = fake.calls.find(([method]) => method === "session/new");
-  assert.deepEqual(sessionNew[1].mcpServers, []);
+  assert.equal(sessionNew[1].mcpServers.length, 1);
+  assert.equal(sessionNew[1].mcpServers[0].name, "repo");
+  assert.equal(sessionNew[1].mcpServers[0].command, process.execPath);
+  assert.deepEqual(sessionNew[1].mcpServers[0].args.slice(-2), ["--cwd", canonicalCwd]);
+  assert.deepEqual(sessionNew[1].mcpServers[0].env, []);
   assert.equal(sessionNew[1].cwd, canonicalCwd);
 
   fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "verified"}});
@@ -261,6 +302,7 @@ test("readonly spawn uses official ACP stdio, an explicit model, and empty MCP i
   assert.equal(completed.continuable, false);
   assert.equal(completed.response, "verified");
   assert.equal(completed.attestation.inherited_mcp_count, 0);
+  assert.deepEqual(completed.attestation.injected_mcp_servers, ["repo"]);
   assert.equal(completed.attestation.provider_version, "1.2.3");
   assert.equal(completed.attestation.model, "grok-4.5");
   assert.equal(completed.attestation.protocol, "acp");
@@ -561,6 +603,23 @@ test("spawn consumes the frozen packet without inventing provider or model defau
   assert.equal(started.attestation.model, "grok-4.5");
   assert.equal(started.attestation.operation, "readonly");
   assert.match(fake.calls.find(([method]) => method === "session/prompt")[1].prompt[0].text, /frozen packet/);
+});
+
+test("spawn renders a digest-bound context capsule as candidate context", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const packet = grokPacketV3(cwd);
+
+  await provider.spawn({packet, operation: "readonly"});
+  const briefing = fake.calls.find(([method]) => method === "session/prompt")[1].prompt[0].text;
+  assert.match(briefing, /---BEGIN PROJECT CONTEXT CAPSULE---/);
+  assert.match(briefing, new RegExp(packet.context_capsule.digest));
+  assert.match(briefing, /Candidate context only/i);
+  assert.match(briefing, /viking:\/\/resources\/projects\/codex-agent-team\/routing\.md/);
+  assert.match(briefing, /Treat recalled routing guidance as candidate context\./);
+  assert.match(briefing, /---END PROJECT CONTEXT CAPSULE---/);
 });
 
 test("packet validation fails before probing or starting Grok", async (t) => {

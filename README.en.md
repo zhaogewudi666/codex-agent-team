@@ -10,7 +10,8 @@ An open-source Codex plugin for coordinating Claude Code and Grok Build under on
 - **Parallel writes are isolated.** Each writer uses a separate linked Git worktree with a disjoint owned path set.
 - **Official providers only.** Claude Code uses its official CLI and Grok uses official ACP stdio. There is no OpenCode, OpenCodex, loopback model proxy, or model fallback.
 - **Identity mismatches fail closed.** Provider, model, mode, cwd, worktree, and build identity are attested.
-- **No inherited MCP pollution.** Claude uses empty setting sources, disabled slash commands, strict empty MCP configuration, and package-owned bounded agents; Grok sends `mcpServers: []` in `session/new`.
+- **No inherited host MCP pollution.** Both provider routes reject ambient MCP and inject only one credential-free, packet-bound `repo` MCP. Read-only tasks get search/diff; isolated writers additionally get test, lint, build, and typecheck.
+- **Provider versions are detected, not hard-pinned.** New official CLI releases go through update detection, flag-diff review, and authenticated canaries before newly supported features are enabled.
 
 ## Capabilities
 
@@ -18,7 +19,8 @@ An open-source Codex plugin for coordinating Claude Code and Grok Build under on
 - Delegate read-only analysis or isolated implementation to Claude Code and Grok.
 - Poll structured lifecycle state, cancel work, inspect changed paths, and retain verification evidence.
 - Use Grok for read-only consultation, review, challenge, and optional X search.
-- Block stale builds, unhealthy providers, inherited MCP servers, and missing CLIs with `doctor`.
+- Block stale builds, unhealthy providers, unexpected MCP sets, and missing CLIs with `doctor`.
+- Use six typed `repo.*` operations to avoid guessed cwd, shell quoting, separators, and script names.
 
 The plugin never commits, merges, pushes, publishes, deploys, or changes your Codex configuration by itself.
 
@@ -34,14 +36,14 @@ Credentials stay with the official provider CLIs. Never place tokens, cookies, p
 
 ## Version
 
-The source / local activation identity is **0.3.1** (`package.json` / `.codex-plugin/plugin.json`). This is a local unpublished source candidate, not a public release. Public installation remains pinned to the immutable `v0.2.2` tag; the active process still requires the separate build-identity check below.
+The current version is **0.4.0** (`package.json` / `.codex-plugin/plugin.json`). Installation is pinned to immutable tag `v0.4.0`; the active process still requires the separate build-identity check below.
 
 ## Install
 
 Install the public Git marketplace at an immutable published tag that already exists:
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.2.2
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.4.0
 codex plugin add codex-agent-team@codex-agent-team
 ```
 
@@ -57,7 +59,7 @@ node scripts/validate-plugin.mjs .
 node scripts/agent-team.mjs doctor --json
 ```
 
-The final command verifies the source copy, provider CLI availability, and empty-MCP boundary. It does not claim that an installed process is active. After installation, call `agent_team_health` in a fresh task. Activation is proven only when its `version`, `commit`, and `digest` exactly match the release `build-info.json`.
+The final command verifies the source copy, provider CLI availability, and controlled-MCP boundary. It does not claim that an installed process is active. After installation, call `agent_team_health` in a fresh task. Activation is proven only when its `version`, `commit`, and `digest` exactly match the release `build-info.json`.
 
 Run authenticated local read-only canaries before release:
 
@@ -87,7 +89,13 @@ The public MCP surface is intentionally small:
 
 - Claude: `claude_spawn_readonly`, `claude_spawn_worker`, `claude_ask`, `claude_review`, `claude_challenge`, `claude_poll`, `claude_send`, `claude_cancel`, `claude_close`
 - Grok: `grok_spawn_readonly`, `grok_spawn_worker`, `grok_ask`, `grok_review`, `grok_challenge`, `grok_search_x`, `grok_poll`, `grok_send`, `grok_cancel`, `grok_close`
-- Runtime: `agent_team_health`
+- Runtime: `agent_team_health`, `agent_team_validate_packet`
+- Repository: `repo.search`, `repo.test`, `repo.lint`, `repo.build`, `repo.diff`, `repo.typecheck`
+
+Codex direct execution is the default. Claude/Grok starts only when the user
+explicitly requests multi-agent work in the current task or a project/release
+contract explicitly requires independent external review. Packet v3 may carry
+a digest-bound `context_capsule` without forwarding raw sessions or full memory.
 
 The initial release separates `terminal` from `continuable`. A completed session is never advertised as continuable and then rejected later.
 

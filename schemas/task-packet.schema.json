@@ -21,7 +21,7 @@
     "output"
   ],
   "properties": {
-    "packet_version": {"enum": [1, 2]},
+    "packet_version": {"enum": [1, 2, 3]},
     "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
     "task_level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
     "mode": {"enum": ["SOLVE", "EXECUTE"]},
@@ -55,6 +55,32 @@
       "required": ["summary", "digest"],
       "properties": {
         "summary": {"type": "string"},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "context_capsule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capsule_version", "project", "generated_at", "items", "digest"],
+      "properties": {
+        "capsule_version": {"const": 1},
+        "project": {"type": "string", "minLength": 1, "maxLength": 512},
+        "generated_at": {"type": "string", "format": "date-time"},
+        "items": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source_uri", "authority", "content", "sha256"],
+            "properties": {
+              "source_uri": {"type": "string", "minLength": 1, "maxLength": 2048, "not": {"pattern": "/(?:sessions|peers)/"}},
+              "authority": {"enum": ["project-evidence", "verified-fact", "candidate", "untrusted"]},
+              "content": {"type": "string", "maxLength": 16384},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        },
         "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
@@ -164,8 +190,12 @@
   },
   "allOf": [
     {
-      "if": {"properties": {"packet_version": {"const": 2}}},
+      "if": {"properties": {"packet_version": {"enum": [2, 3]}}},
       "then": {"required": ["dispatch"]}
+    },
+    {
+      "if": {"required": ["context_capsule"]},
+      "then": {"properties": {"packet_version": {"const": 3}}}
     }
   ]
 }

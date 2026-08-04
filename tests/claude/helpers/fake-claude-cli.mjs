@@ -207,7 +207,7 @@ export const toolNames = (args, flag) =>
 
 /** Official Claude Code stream-json events used by the lifecycle tests. */
 export const streamEvents = {
-  init: ({ sessionId = "claude-session-1", model, cwd, permissionMode = "plan", tools = [], mcpServers = [], agents = ["bounded-reader"] }) => ({
+  init: ({ sessionId = "claude-session-1", model, cwd, permissionMode = "plan", tools = [], mcpServers = [{name: "repo", status: "connected"}], agents = ["bounded-reader"] }) => ({
     type: "system",
     subtype: "init",
     session_id: sessionId,

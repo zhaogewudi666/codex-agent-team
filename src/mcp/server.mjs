@@ -6,6 +6,7 @@ import {fileURLToPath} from "node:url";
 import {loadBuildInfo} from "../shared/build-info.mjs";
 import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../contract/index.mjs";
 import {summarizeMcpValue} from "../contract/result.mjs";
+import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
@@ -25,6 +26,8 @@ const workerProperties = {
   confirm_write_scope: {const: true}
 };
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
+const repoCwd = {cwd: {type: "string", minLength: 1, description: "Exact absolute canonical Git repository root."}};
+const boundedStrings = {type: "array", maxItems: 64, items: {type: "string", maxLength: 512}};
 
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({
@@ -54,7 +57,13 @@ export const TOOL_DEFINITIONS = [
   {name: "grok_poll", description: "Poll a Grok Build ACP session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
   {name: "grok_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
-  {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])}
+  {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
+  {name: "repo.search", description: "Search one exact repository root through bounded ripgrep argv without a shell.", inputSchema: inputSchema({...repoCwd, query: {type: "string", minLength: 1, maxLength: 4096}, globs: {...boundedStrings, maxItems: 32}, max_results: {type: "integer", minimum: 1, maximum: 2000}}, ["cwd", "query"])},
+  {name: "repo.test", description: "Run the repository-declared test script through a fixed package-manager argv.", inputSchema: inputSchema({...repoCwd, args: boundedStrings}, ["cwd"])},
+  {name: "repo.lint", description: "Run the repository-declared lint script through a fixed package-manager argv.", inputSchema: inputSchema({...repoCwd, args: boundedStrings}, ["cwd"])},
+  {name: "repo.build", description: "Run the repository-declared build script through a fixed package-manager argv.", inputSchema: inputSchema({...repoCwd, args: boundedStrings}, ["cwd"])},
+  {name: "repo.diff", description: "Read a bounded Git diff from one exact repository root without a shell.", inputSchema: inputSchema({...repoCwd, base_ref: {type: "string", minLength: 1, maxLength: 256}, paths: boundedStrings}, ["cwd"])},
+  {name: "repo.typecheck", description: "Run the repository-declared typecheck script through a fixed package-manager argv.", inputSchema: inputSchema({...repoCwd, args: boundedStrings}, ["cwd"])}
 ];
 
 const secretPattern = /(authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token)(\s*["']?\s*[:=]\s*["']?)[^\s,"';}]+/gi;
@@ -92,6 +101,7 @@ const textResult = (value, isError = false) => ({
 });
 
 const route = (name) => {
+  if (typeof name === "string" && name.startsWith("repo.")) return {provider: null, method: "repo", operation: name};
   if (name === "agent_team_health") return {provider: null, method: "health", operation: "health"};
   if (name === "agent_team_validate_packet") return {provider: null, method: "validate", operation: "validate"};
   const provider = name.startsWith("claude_") ? "claude" : name.startsWith("grok_") ? "grok" : null;
@@ -113,7 +123,7 @@ const route = (name) => {
   return entry ? {provider, method: entry[0], operation: entry[1]} : null;
 };
 
-export function createMcpServer({claude, grok, buildInfo}) {
+export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner}) {
   if (!claude || !grok || !buildInfo) throw new Error("claude, grok, and buildInfo are required");
   const providers = {claude, grok};
   let closePromise = null;
@@ -153,6 +163,9 @@ export function createMcpServer({claude, grok, buildInfo}) {
     }
     if (target.method === "validate") {
       return inspectTaskPacket(args.packet);
+    }
+    if (target.method === "repo") {
+      return repoCommands.run({operation: target.operation, ...args});
     }
     const provider = providers[target.provider];
     let request = args;

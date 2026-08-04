@@ -66,6 +66,7 @@ export class ClaudeSession {
   #ownedRoots;
   #readRoot;
   #requiredAgentName;
+  #requiredMcpServerNames;
   #observer;
   #observationPromise = null;
   #exitWaiters = new Set();
@@ -75,7 +76,7 @@ export class ClaudeSession {
   #responseLimitBytes;
   #handoff = null;
 
-  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024 }) {
+  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, requiredMcpServerNames = [], killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024 }) {
     this.id = id;
     this.operation = operation;
     this.attestation = Object.freeze({ ...attestation });
@@ -114,6 +115,7 @@ export class ClaudeSession {
       : [];
     this.#readRoot = canonicalizePathSync(attestation.cwd);
     this.#requiredAgentName = requiredAgentName;
+    this.#requiredMcpServerNames = new Set(requiredMcpServerNames);
     this.#observer = observer;
     this.#core = createSessionCore({
       id,
@@ -613,13 +615,18 @@ export class ClaudeSession {
     }
 
     const reportedServers = Array.isArray(event.mcp_servers) ? event.mcp_servers : [];
-    if (reportedServers.length > 0) {
+    const reportedServerNames = reportedServers
+      .map((server) => typeof server === "string" ? server : server?.name)
+      .filter(Boolean);
+    const unexpectedServers = reportedServerNames.filter((name) => !this.#requiredMcpServerNames.has(name));
+    const missingServers = [...this.#requiredMcpServerNames].filter((name) => !reportedServerNames.includes(name));
+    if (unexpectedServers.length > 0 || missingServers.length > 0) {
       this.#fail({
         errorClass: "configuration",
-        providerErrorCode: "inherited_mcp_servers",
+        providerErrorCode: unexpectedServers.length > 0 ? "inherited_mcp_servers" : "injected_mcp_server_missing",
         safeParameterKeys: ["packet.environment.provider"],
         remediation: REMEDIATION.inherited_mcp,
-        message: "The CLI session reports inherited MCP servers; zero inherited servers are required."
+        message: "The CLI session MCP set does not exactly match the plugin-owned packet-bound server set."
       });
       return;
     }

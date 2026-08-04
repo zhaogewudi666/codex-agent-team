@@ -41,7 +41,9 @@ cursor it returns the full bounded snapshot. With a cursor it waits at most the
 minimum of 30 seconds, the packet's `dispatch.max_wait_seconds`, and the
 remaining packet budget, then returns bounded incremental events with `changed`
 or `not_modified`. Version 1 packets retain the legacy 30-second wait and 64 KiB
-response bounds; dispatch profile limits apply only to version 2 packets.
+response bounds; dispatch profile limits apply to version 2 and 3 packets.
+Version 3 may add a bounded, digest-bound candidate `context_capsule`; adapters
+render it separately from task authority and grants.
 Dispatch profiles also expose hard `max_external_lanes` and `max_replacements`
 limits: Fast is 1/0, Standard is 1/1, and Rigorous is 2/2. Plan inspection
 rejects a packet count above the highest selected profile lane cap.
@@ -112,7 +114,9 @@ checkout, clean, stash, delete, or release an overlapping write lease.
 ## Attestation contract
 
 Every snapshot contains the exact fields in `worker-result.schema.json` and
-reports zero inherited MCP servers. A provider/model/mode/cwd/worktree mismatch
+reports zero inherited MCP servers. Adapters deliberately inject exactly one
+credential-free packet-bound `repo` MCP and attest it separately in
+`injected_mcp_servers`. A provider/model/mode/cwd/worktree or MCP-set mismatch
 is a typed hard failure. No provider or model fallback is allowed.
 
 Provider responses, changed-path samples, evidence, event rings, and MCP text

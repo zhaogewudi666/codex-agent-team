@@ -1,4 +1,4 @@
-// Frozen contract: official Claude Code CLI invocation, strict empty MCP
+// Frozen contract: official Claude Code CLI invocation, strict packet-bound MCP
 // configuration, and the read-only versus write tool allowlist.
 
 import assert from "node:assert/strict";
@@ -10,14 +10,19 @@ import {
   READ_ONLY_OPERATIONS,
   WRITE_TOOLS
 } from "./helpers/provider.mjs";
-import { buildTaskPacket, OBJECTIVE } from "./helpers/task-packet.mjs";
+import { buildContextCapsule, buildTaskPacket, OBJECTIVE } from "./helpers/task-packet.mjs";
 import { createRepositoryFixture } from "./helpers/workspace.mjs";
 
 const spawnReadOnly = async (t, overrides = {}) => {
   const workspace = await createRepositoryFixture(t);
   const cli = new FakeClaudeCli();
   const provider = await createProviderUnderTest({ cli, ...(overrides.providerOptions ?? {}) });
-  const packet = buildTaskPacket({ cwd: workspace.main, operation: overrides.operation ?? "readonly" });
+  const packet = buildTaskPacket({
+    cwd: workspace.main,
+    operation: overrides.operation ?? "readonly",
+    packetVersion: overrides.packetVersion ?? 1,
+    contextCapsule: overrides.contextCapsule ?? null
+  });
   const snapshot = await provider.spawn({ packet, operation: overrides.operation ?? "readonly" });
   return { workspace, cli, provider, packet, snapshot };
 };
@@ -51,6 +56,13 @@ test("spawn invokes the official Claude Code CLI over stream-json", async (t) =>
     "non-interactive print mode is required"
   );
   assert.equal(flagValue(args, "--model"), packet.environment.model);
+  assert.equal(flagValue(args, "--autocompact"), "auto");
+  assert.ok(hasFlag(args, "--include-partial-messages"));
+  assert.ok(hasFlag(args, "--forward-subagent-text"));
+  assert.equal(flagValue(args, "--prompt-suggestions"), "false");
+  for (const excluded of ["--bare", "--bg", "--background", "--json-schema"]) {
+    assert.ok(!hasFlag(args, excluded), `${excluded} must stay outside the provider lifecycle`);
+  }
   assert.doesNotMatch(
     `${cli.lastLaunch.command} ${cli.argsText()}`,
     /opencode|opencodex|openrouter|grok|npx/i,
@@ -68,15 +80,33 @@ test("spawn delivers the objective to the CLI without leaking it into a shell", 
   }
 });
 
-test("spawn pins a strict empty MCP configuration", async (t) => {
-  const { cli, snapshot } = await spawnReadOnly(t);
+test("spawn renders a digest-bound context capsule as candidate context", async (t) => {
+  const contextCapsule = buildContextCapsule();
+  const {cli} = await spawnReadOnly(t, {packetVersion: 3, contextCapsule});
+  const briefing = cli.lastChild.stdinText;
+
+  assert.match(briefing, /---BEGIN PROJECT CONTEXT CAPSULE---/);
+  assert.match(briefing, new RegExp(contextCapsule.digest));
+  assert.match(briefing, /Candidate context only/i);
+  assert.match(briefing, /viking:\/\/resources\/projects\/codex-agent-team\/overview\.md/);
+  assert.match(briefing, /Prefer repository evidence over recalled conclusions\./);
+  assert.match(briefing, /---END PROJECT CONTEXT CAPSULE---/);
+});
+
+test("spawn pins one plugin-owned repo MCP without inheriting host MCP", async (t) => {
+  const {cli, snapshot, workspace} = await spawnReadOnly(t);
   const args = cli.argsOf();
 
-  assert.ok(hasFlag(args, "--strict-mcp-config"), "inherited MCP servers must be disabled explicitly");
+  assert.ok(hasFlag(args, "--strict-mcp-config"), "ambient MCP servers must be disabled explicitly");
   const mcpConfig = flagValue(args, "--mcp-config");
-  assert.ok(mcpConfig !== null, "an explicit empty MCP configuration must be passed");
-  assert.deepEqual(JSON.parse(mcpConfig), { mcpServers: {} }, "the MCP configuration must be empty");
+  assert.ok(mcpConfig !== null, "an explicit plugin-owned MCP configuration must be passed");
+  const repo = JSON.parse(mcpConfig).mcpServers.repo;
+  assert.equal(repo.type, "stdio");
+  assert.equal(repo.command, process.execPath);
+  assert.deepEqual(repo.args.slice(-2), ["--cwd", workspace.main]);
+  assert.deepEqual(repo.env, {});
   assert.equal(snapshot.attestation.inherited_mcp_count, 0);
+  assert.deepEqual(snapshot.attestation.injected_mcp_servers, ["repo"]);
 });
 
 test("spawn isolates host customizations without disabling packet-bound agents", async (t) => {
@@ -137,7 +167,7 @@ test("read-only operations receive a read-only tool allowlist", async (t) => {
         !WRITE_TOOLS.some((writeTool) => tool === writeTool || tool.startsWith(`${writeTool}(`)),
         `${operation} must not allow the write tool ${tool}`
       );
-      assert.notEqual(tool, "Bash", `${operation} must not allow unscoped Bash`);
+    assert.notEqual(tool, "Bash", `${operation} must not allow unscoped Bash`);
     }
     assert.notEqual(flagValue(args, "--permission-mode"), "bypassPermissions");
     assert.notEqual(flagValue(args, "--permission-mode"), "acceptEdits");
@@ -158,14 +188,18 @@ test("native subagents are explicit, packet-bound, empty-MCP, and non-nesting", 
   assert.equal(agentName, "bounded-reader");
   assert.ok(allowed.includes("Agent(bounded-reader)"));
   assert.ok(allowed.includes("Task(bounded-reader)"), "installed Claude Code builds may report the subagent tool as Task");
-  assert.deepEqual(agent.mcpServers, []);
+  assert.deepEqual(agent.mcpServers, ["repo"]);
   assert.equal(agent.model, packet.environment.model);
   assert.equal(agent.permissionMode, "dontAsk");
+  assert.deepEqual(agent.mcpServers, ["repo"]);
   assert.match(agent.prompt, new RegExp(packet.task_id));
   assert.match(agent.prompt, /same frozen task packet/i);
   assert.ok(!agent.tools.includes("Agent"), "subagents cannot create a nested control plane");
   assert.ok(!agent.tools.includes("Task"), "legacy Task aliases cannot create a nested control plane");
   assert.ok(!agent.tools.includes("Bash"), "read-only subagents cannot execute shell commands");
+  assert.ok(agent.tools.includes("mcp__repo__search"));
+  assert.ok(agent.tools.includes("mcp__repo__diff"));
+  assert.ok(!agent.tools.includes("mcp__repo__build"));
 });
 
 test("worker operations receive write tools scoped to the linked worktree", async (t) => {
@@ -187,6 +221,9 @@ test("worker operations receive write tools scoped to the linked worktree", asyn
   }
   assert.equal(snapshot.attestation.worktree, workspace.linked);
   assert.equal(snapshot.attestation.cwd, workspace.linked);
+  for (const name of ["search", "test", "lint", "build", "diff", "typecheck"]) {
+    assert.ok(allowed.includes(`mcp__repo__${name}`), `worker must receive typed repo.${name}`);
+  }
 });
 
 test("no operation may be granted commit, merge, push, publish, or deploy tooling", async (t) => {

@@ -30,13 +30,20 @@ import { ClaudeSession } from "./session.mjs";
 import { createNativeCanaryFixture } from "../../shared/native-canary.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {computePacketDigest, resolvePacketRuntimeLimits} from "../../contract/index.mjs";
+import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
 
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
 const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
 const ROUTE_CAPABILITIES = Object.freeze({
   operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge"]),
-  model_policy: "packet-exact"
+  model_policy: "packet-exact",
+  version_policy: "detected-no-exact-pin",
+  repo_tools: Object.freeze(["search", "test", "lint", "build", "diff", "typecheck"]),
+  claude_flags: Object.freeze({
+    enabled: Object.freeze(["autocompact", "include-partial-messages", "forward-subagent-text", "prompt-suggestions=false"]),
+    excluded: Object.freeze(["bare", "background", "json-schema", "ultrareview"])
+  })
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -139,6 +146,7 @@ export function createClaudeProvider(options = {}) {
       provider_version: null,
       protocol: PROTOCOL,
       inherited_mcp_count: 0,
+      injected_mcp_servers: [WORKER_REPO_MCP_NAME],
       candidate_kind: "external-provider",
       capabilities: ROUTE_CAPABILITIES,
       health_evidence: {
@@ -421,7 +429,7 @@ export function createClaudeProvider(options = {}) {
       ownedPaths: plan.ownedPaths
       ,requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader"
     });
-    const args = buildCliArguments({ model: plan.model, allowedTools, agents });
+    const args = buildCliArguments({model: plan.model, allowedTools, agents, mcpConfig: claudeRepoMcpConfig(plan.cwd)});
     const env = buildChildEnvironment(baseEnvironment);
 
     let child;
@@ -473,7 +481,8 @@ export function createClaudeProvider(options = {}) {
         cwd: plan.cwd,
         worktree: isWriteOperation(plan.operation) ? plan.worktree : null,
         protocol: PROTOCOL,
-        inherited_mcp_count: 0
+        inherited_mcp_count: 0,
+        injected_mcp_servers: [WORKER_REPO_MCP_NAME]
       },
       allowedTools,
       child,
@@ -481,6 +490,7 @@ export function createClaudeProvider(options = {}) {
       worktree: plan.worktree,
       ownedPaths: plan.ownedPaths,
       requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader",
+      requiredMcpServerNames: [WORKER_REPO_MCP_NAME],
       killGraceMs,
       observer,
       packetDigest: computePacketDigest(plan.packet),

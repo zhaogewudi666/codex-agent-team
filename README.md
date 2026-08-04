@@ -10,7 +10,8 @@
 - **并行写入必须隔离**：每个写任务使用独立 Git linked worktree，写入路径不得重叠。
 - **只走官方 Provider**：Claude Code 使用官方 CLI，Grok 使用官方 ACP stdio；没有 OpenCode、OpenCodex、回环代理或模型降级。
 - **默认拒绝隐式能力**：Provider、模型、模式、cwd、worktree 或构建身份不一致时直接失败。
-- **不继承 MCP 污染**：Claude 使用空设置源、禁用斜杠命令、严格空 MCP 配置和包内受限 Agent；Grok 的 `session/new` 明确传入 `mcpServers: []`。
+- **不继承宿主 MCP 污染**：两条 Provider 路由都拒绝宿主 MCP，只主动注入一个无凭据、任务仓库绑定的 `repo` MCP；只读任务仅有搜索/差异，隔离写任务才增加测试、lint、构建和类型检查。
+- **版本不是写死的**：运行时探测官方 CLI 的实际版本并随结果证明；新版本先经更新检测、参数差异审查和认证 canary，再更新已启用功能集。
 
 ## 能做什么
 
@@ -18,7 +19,8 @@
 - 并行派发只读分析或隔离实现任务给 Claude Code 和 Grok。
 - 获取结构化状态、取消任务、检查改动和验证证据。
 - 让 Grok 执行只读咨询、Review、挑战与可选 X 搜索。
-- 用 `doctor` 阻断旧构建、错误 Provider、继承 MCP 或缺失 CLI。
+- 用 `doctor` 阻断旧构建、错误 Provider、意外 MCP 集合或缺失 CLI。
+- 用六个类型化 `repo.*` 操作消除 cwd、shell 引号、参数分隔符和脚本名猜测。
 
 这个项目不会自动提交、合并、推送、发布或修改你的 Codex 配置。
 
@@ -34,14 +36,14 @@
 
 ## 版本
 
-源码 / 本地激活身份是 **0.3.1**（`package.json` / `.codex-plugin/plugin.json`）。该版本是本地未发布的源码候选版本，不是公开发布。公开安装仍固定到不可变标签 `v0.2.2`；活动进程仍需按下文的构建身份检查单独验收。
+当前版本是 **0.4.0**（`package.json` / `.codex-plugin/plugin.json`）。安装固定到不可变标签 `v0.4.0`；活动进程仍需按下文的构建身份检查单独验收。
 
 ## 安装
 
 使用固定、已存在的发布标签安装公开 Git Marketplace：
 
 ```bash
-codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.2.2
+codex plugin marketplace add zhaogewudi666/codex-agent-team --ref v0.4.0
 codex plugin add codex-agent-team@codex-agent-team
 ```
 
@@ -57,7 +59,7 @@ node scripts/validate-plugin.mjs .
 node scripts/agent-team.mjs doctor --json
 ```
 
-最后一条命令验证的是当前源码副本、Provider CLI 可用性和空 MCP 边界，不会冒充“已激活进程”证明。安装后应在新任务中调用 `agent_team_health`；只有它返回的 `version`、`commit` 和 `digest` 与发布包 `build-info.json` 完全一致，才能证明活动 MCP 进程加载了目标构建。
+最后一条命令验证的是当前源码副本、Provider CLI 可用性和受控 MCP 边界，不会冒充“已激活进程”证明。安装后应在新任务中调用 `agent_team_health`；只有它返回的 `version`、`commit` 和 `digest` 与发布包 `build-info.json` 完全一致，才能证明活动 MCP 进程加载了目标构建。
 
 发布前的本机认证只读 canary：
 
@@ -87,7 +89,10 @@ Canary 只读取官方 CLI 已有登录状态，在临时只读 fixture 中运�
 
 - Claude：`claude_spawn_readonly`、`claude_spawn_worker`、`claude_ask`、`claude_review`、`claude_challenge`、`claude_poll`、`claude_send`、`claude_cancel`、`claude_close`
 - Grok：`grok_spawn_readonly`、`grok_spawn_worker`、`grok_ask`、`grok_review`、`grok_challenge`、`grok_search_x`、`grok_poll`、`grok_send`、`grok_cancel`、`grok_close`
-- Runtime：`agent_team_health`
+- Runtime：`agent_team_health`、`agent_team_validate_packet`
+- Repository：`repo.search`、`repo.test`、`repo.lint`、`repo.build`、`repo.diff`、`repo.typecheck`
+
+默认由 Codex 直接完成任务。只有用户在当前任务明确要求多 Agent，或项目/发布契约明确要求独立外部 Review 时，才启动 Claude/Grok。packet v3 可携带摘要绑定的 `context_capsule`，避免转发原始会话和完整记忆。
 
 初始版本明确区分 `terminal` 与 `continuable`。已完成会话不会再显示为“可继续”后又拒绝输入。
 

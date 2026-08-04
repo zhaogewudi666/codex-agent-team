@@ -72,7 +72,8 @@
         "cwd": {"type": "string"},
         "worktree": {"type": ["string", "null"]},
         "protocol": {"enum": ["stream-json", "acp"]},
-        "inherited_mcp_count": {"const": 0}
+        "inherited_mcp_count": {"const": 0},
+        "injected_mcp_servers": {"type": "array", "items": {"const": "repo"}, "maxItems": 1, "uniqueItems": true}
       }
     },
     "response": {"type": "string"},

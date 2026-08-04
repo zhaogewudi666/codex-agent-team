@@ -8,13 +8,14 @@
 import {
   baseToolName,
   DISALLOWED_TOOLS,
-  EMPTY_MCP_CONFIG,
   ENVIRONMENT_ALLOWLIST,
   isWriteOperation,
   READ_TOOLS,
   SUBAGENT_TOOL_ALIASES,
   WRITE_TOOLS
 } from "./constants.mjs";
+import {renderContextCapsule} from "../../contract/index.mjs";
+import {workerRepoToolNames, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
 
 /**
  * Explicit tool allowlist for an operation.
@@ -26,7 +27,8 @@ export function buildAllowedTools({ operation, ownedPaths, cwd }) {
   const agentName = isWriteOperation(operation) ? "bounded-worker" : "bounded-reader";
   const allowed = [
     ...READ_TOOLS.map((tool) => `${tool}(${cwd}/**)`),
-    ...SUBAGENT_TOOL_ALIASES.map((tool) => `${tool}(${agentName})`)
+    ...SUBAGENT_TOOL_ALIASES.map((tool) => `${tool}(${agentName})`),
+    ...workerRepoToolNames(isWriteOperation(operation))
   ];
   if (!isWriteOperation(operation)) {
     return allowed;
@@ -62,7 +64,7 @@ export function buildChildEnvironment(baseEnvironment) {
  * used because current Claude Code releases also disable the packet-bound
  * custom agents supplied through `--agents`.
  */
-export function buildCliArguments({ model, allowedTools, agents }) {
+export function buildCliArguments({ model, allowedTools, agents, mcpConfig }) {
   const availableTools = [...new Set(allowedTools.map(baseToolName))];
   return [
     "--print",
@@ -71,6 +73,12 @@ export function buildCliArguments({ model, allowedTools, agents }) {
     "stream-json",
     "--input-format",
     "stream-json",
+    "--autocompact",
+    "auto",
+    "--include-partial-messages",
+    "--forward-subagent-text",
+    "--prompt-suggestions",
+    "false",
     "--model",
     model,
     "--permission-mode",
@@ -84,7 +92,7 @@ export function buildCliArguments({ model, allowedTools, agents }) {
     "--no-chrome",
     "--strict-mcp-config",
     "--mcp-config",
-    EMPTY_MCP_CONFIG,
+    JSON.stringify(mcpConfig),
     "--tools",
     availableTools.join(","),
     "--agents",
@@ -118,7 +126,7 @@ export function buildScopedAgents({ operation, model, allowedTools, packet, owne
       disallowedTools: [...DISALLOWED_TOOLS, ...SUBAGENT_TOOL_ALIASES],
       model,
       permissionMode: "dontAsk",
-      mcpServers: [],
+      mcpServers: [WORKER_REPO_MCP_NAME],
       maxTurns: 8
     }
   };
@@ -158,6 +166,11 @@ export function buildTaskBriefing(packet, { operation, ownedPaths, worktree }) {
   if (typeof packet.interfaces?.summary === "string" && packet.interfaces.summary.length > 0) {
     lines.push("Interface summary:");
     lines.push(packet.interfaces.summary);
+    lines.push("");
+  }
+  const contextCapsule = renderContextCapsule(packet.context_capsule);
+  if (contextCapsule) {
+    lines.push(contextCapsule);
     lines.push("");
   }
   lines.push("You must not commit, merge, push, publish, deploy, or change credentials.");

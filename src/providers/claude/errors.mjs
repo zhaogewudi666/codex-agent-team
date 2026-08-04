@@ -186,7 +186,7 @@ export const REMEDIATION = Object.freeze({
   cli_launch: "Verify the official Claude Code CLI is executable in the resolved working directory.",
   malformed_stream: "Verify the installed Claude Code CLI version emits the expected stream-json protocol.",
   identity_mismatch: "Reconcile the CLI session identity with the requested identity; no fallback is performed.",
-  inherited_mcp: "Launch the CLI with --strict-mcp-config and an empty MCP configuration so no server is inherited.",
+  inherited_mcp: "Launch the CLI with --strict-mcp-config and exactly the plugin-owned repo MCP so no host server is inherited.",
   permission: "Narrow the task so it only needs the explicitly allowlisted tools, or widen the declared owned paths.",
   authentication: "Sign the official Claude Code CLI in interactively, then retry the request.",
   provider_failure: "Inspect the provider run in an interactive session and retry once the underlying failure is resolved.",

@@ -11,9 +11,6 @@ export const PROTOCOL = "stream-json";
 /** The official Claude Code binary. No alternative runner may be substituted. */
 export const DEFAULT_CLI_PATH = "claude";
 
-/** Serialized empty MCP configuration pinned onto every invocation. */
-export const EMPTY_MCP_CONFIG = JSON.stringify({ mcpServers: {} });
-
 export const READ_ONLY_OPERATIONS = Object.freeze(["readonly", "ask", "review", "challenge"]);
 
 export const WRITE_OPERATIONS = Object.freeze(["worker"]);

@@ -32,7 +32,7 @@ test("spawn probes and attests the exact provider version before starting a sess
   await child.emitEvent(streamEvents.init({
     model: packet.environment.model,
     cwd: workspace.main,
-    mcpServers: [],
+    mcpServers: [{name: "repo", status: "connected"}],
     agents: ["bounded-reader"]
   }));
   await child.emitEvent(streamEvents.resultSuccess({}));
@@ -203,7 +203,7 @@ test("a CLI that drops the packet-bound native agent fails closed", async (t) =>
   await child.emitEvent(streamEvents.init({
     model: packet.environment.model,
     cwd: workspace.main,
-    mcpServers: [],
+    mcpServers: [{name: "repo", status: "connected"}],
     agents: ["Explore", "general-purpose"]
   }));
   await flush();

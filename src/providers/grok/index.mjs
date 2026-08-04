@@ -4,19 +4,22 @@ import {stat, realpath} from "node:fs/promises";
 import {basename, dirname, isAbsolute, relative, resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
-import {computePacketDigest, resolvePacketRuntimeLimits, resolveTerminalIntake, validateTaskPacket} from "../../contract/index.mjs";
+import {computePacketDigest, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, validateTaskPacket} from "../../contract/index.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {createNativeCanaryFixture} from "../../shared/native-canary.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
+import {acpRepoMcpServers, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
 
 const PROVIDER = "grok-build";
 const PROTOCOL = "acp";
 const READONLY_OPERATIONS = new Set(["readonly", "ask", "review", "challenge", "x-search"]);
 const ROUTE_CAPABILITIES = Object.freeze({
   operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge", "x-search"]),
-  model_policy: "packet-exact"
+  model_policy: "packet-exact",
+  version_policy: "detected-no-exact-pin",
+  repo_tools: Object.freeze(["search", "test", "lint", "build", "diff", "typecheck"])
 });
 const SECRET_KEYS = "authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token";
 const SECRET_PATTERN = new RegExp(`(${SECRET_KEYS})(\\s*["']?\\s*[:=]\\s*["']?)[^\\s,"';}]+`, "gi");
@@ -331,12 +334,16 @@ function taskBriefing(validated, packet) {
   const boundary = validated.operation === "worker"
     ? `Write only inside the linked worktree and these owned paths: ${validated.ownedPaths.join(", ")}.`
     : "Read only. Do not modify files.";
+  const contextCapsule = renderContextCapsule(packet?.context_capsule);
+  const authorityPacket = {...(packet || {})};
+  delete authorityPacket.context_capsule;
   return [
     "You are an external worker under a frozen Codex task packet.",
     boundary,
     "Do not commit, merge, push, tag, publish, deploy, change credentials, or modify active host configuration.",
     "Native subagents may be used only when they inherit the same packet, sandbox, and ownership boundary.",
-    `Frozen task packet: ${JSON.stringify(packet || {})}`,
+    `Frozen task packet: ${JSON.stringify(authorityPacket)}`,
+    ...(contextCapsule ? [contextCapsule] : []),
     "Task:",
     validated.task
   ].join("\n");
@@ -680,7 +687,8 @@ function createSnapshot(session, {compact = false, pollOutcome = null, events = 
       cwd: session.cwd,
       worktree: session.worktree,
       protocol: PROTOCOL,
-      inherited_mcp_count: 0
+      inherited_mcp_count: 0,
+      injected_mcp_servers: [WORKER_REPO_MCP_NAME]
     },
     changed_paths: compact ? [] : [...session.changedPaths],
     worktree_state: structuredClone(session.worktreeState),
@@ -1220,6 +1228,7 @@ export function createGrokProvider(options = {}) {
           model: configuredModel,
           protocol: PROTOCOL,
           inherited_mcp_count: 0,
+          injected_mcp_servers: [WORKER_REPO_MCP_NAME],
           candidate_kind: "external-provider",
           capabilities: ROUTE_CAPABILITIES,
           health_evidence: healthEvidence
@@ -1263,6 +1272,7 @@ export function createGrokProvider(options = {}) {
           model: configuredModel,
           protocol: PROTOCOL,
           inherited_mcp_count: 0,
+          injected_mcp_servers: [WORKER_REPO_MCP_NAME],
           candidate_kind: "external-provider",
           capabilities: ROUTE_CAPABILITIES,
           health_evidence: healthEvidence,
@@ -1409,7 +1419,7 @@ export function createGrokProvider(options = {}) {
         if (cachedToken) await transport.request("authenticate", {methodId: "cached_token"}, 30_000);
         const nativeSession = await transport.request("session/new", {
           cwd: validated.processCwd,
-          mcpServers: [],
+          mcpServers: acpRepoMcpServers(validated.processCwd),
           _meta: {rules: validated.operation === "worker"
             ? "Work only in the confirmed linked worktree and owned paths. Do not commit, merge, push, publish, or deploy. Native subagents may be used only when they inherit this exact task packet, sandbox, and ownership boundary."
             : "Read only. Do not modify files, publish, or deploy. Native subagents may be used only when they inherit this exact task packet and read-only sandbox."}
