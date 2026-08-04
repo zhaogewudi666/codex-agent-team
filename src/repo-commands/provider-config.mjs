@@ -8,20 +8,28 @@ export const WORKER_REPO_WRITE_TOOLS = Object.freeze(["search", "test", "lint", 
 export const workerRepoToolNames = (writing) => (writing ? WORKER_REPO_WRITE_TOOLS : WORKER_REPO_READ_TOOLS)
   .map((name) => `mcp__${WORKER_REPO_MCP_NAME}__${name}`);
 
-export const claudeRepoMcpConfig = (cwd) => ({
+const repoMcpArgs = (cwd, writing) => [
+  WORKER_REPO_MCP_PATH,
+  "--cwd",
+  cwd,
+  "--tools",
+  (writing ? WORKER_REPO_WRITE_TOOLS : WORKER_REPO_READ_TOOLS).join(",")
+];
+
+export const claudeRepoMcpConfig = (cwd, writing = false) => ({
   mcpServers: {
     [WORKER_REPO_MCP_NAME]: {
       type: "stdio",
       command: process.execPath,
-      args: [WORKER_REPO_MCP_PATH, "--cwd", cwd],
+      args: repoMcpArgs(cwd, writing),
       env: {}
     }
   }
 });
 
-export const acpRepoMcpServers = (cwd) => [{
+export const acpRepoMcpServers = (cwd, writing = false) => [{
   name: WORKER_REPO_MCP_NAME,
   command: process.execPath,
-  args: [WORKER_REPO_MCP_PATH, "--cwd", cwd],
+  args: repoMcpArgs(cwd, writing),
   env: []
 }];

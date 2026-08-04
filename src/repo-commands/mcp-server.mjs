@@ -18,6 +18,7 @@ export const BOUND_REPO_TOOL_DEFINITIONS = Object.freeze([
   {name: "diff", description: "Read a Git diff from this packet-bound repository.", inputSchema: inputSchema({base_ref: {type: "string", minLength: 1, maxLength: 256}, paths: strings})},
   {name: "typecheck", description: "Run this repository's declared typecheck script.", inputSchema: inputSchema({args: strings})}
 ]);
+const BOUND_REPO_TOOL_NAMES = new Set(BOUND_REPO_TOOL_DEFINITIONS.map(({name}) => name));
 
 const textResult = (value, isError = false) => ({
   content: [{type: "text", text: JSON.stringify(value, null, 2)}],
@@ -33,8 +34,13 @@ const safeError = (error) => ({
   }
 });
 
-export function createBoundRepoMcpServer({cwd, runner = defaultRepoCommandRunner}) {
+export function createBoundRepoMcpServer({cwd, allowedTools = [...BOUND_REPO_TOOL_NAMES], runner = defaultRepoCommandRunner}) {
   if (typeof cwd !== "string" || !cwd) throw new Error("A fixed repository cwd is required.");
+  if (!Array.isArray(allowedTools) || allowedTools.length === 0 || allowedTools.some((name) => !BOUND_REPO_TOOL_NAMES.has(name))) {
+    throw new Error("A non-empty allowlist of known repository tools is required.");
+  }
+  const allowedNames = new Set(allowedTools);
+  const definitions = BOUND_REPO_TOOL_DEFINITIONS.filter(({name}) => allowedNames.has(name));
   return {
     async handle(request) {
       const id = Object.hasOwn(request || {}, "id") ? request.id : null;
@@ -42,10 +48,10 @@ export function createBoundRepoMcpServer({cwd, runner = defaultRepoCommandRunner
         return {jsonrpc: "2.0", id, result: {protocolVersion: PROTOCOL_VERSION, capabilities: {tools: {listChanged: false}}, serverInfo: {name: "codex-agent-team-repo", version: "1"}}};
       }
       if (request?.method === "ping") return {jsonrpc: "2.0", id, result: {}};
-      if (request?.method === "tools/list") return {jsonrpc: "2.0", id, result: {tools: BOUND_REPO_TOOL_DEFINITIONS}};
+      if (request?.method === "tools/list") return {jsonrpc: "2.0", id, result: {tools: definitions}};
       if (request?.method === "tools/call") {
         const name = request.params?.name;
-        if (!BOUND_REPO_TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
+        if (!allowedNames.has(name)) {
           return {jsonrpc: "2.0", id, result: textResult(safeError(Object.assign(new Error(`Unknown repository tool: ${name}`), {code: "tool_unknown"})), true)};
         }
         try {
@@ -99,11 +105,18 @@ const isMain = Boolean(process.argv[1]) && pathToFileURL(resolve(process.argv[1]
 if (isMain) {
   const index = process.argv.indexOf("--cwd");
   const cwd = index >= 0 ? process.argv[index + 1] : null;
-  if (!cwd) {
-    process.stderr.write("Usage: node mcp-server.mjs --cwd /absolute/repository/root\n");
+  const toolsIndex = process.argv.indexOf("--tools");
+  const allowedTools = toolsIndex >= 0 ? process.argv[toolsIndex + 1]?.split(",") : null;
+  if (!cwd || !allowedTools) {
+    process.stderr.write("Usage: node mcp-server.mjs --cwd /absolute/repository/root --tools search,diff\n");
     process.exitCode = 2;
   } else {
     scrubRepoMcpEnvironment();
-    await serveBoundRepoStdio({server: createBoundRepoMcpServer({cwd})});
+    try {
+      await serveBoundRepoStdio({server: createBoundRepoMcpServer({cwd, allowedTools})});
+    } catch {
+      process.stderr.write("Invalid repository MCP configuration.\n");
+      process.exitCode = 2;
+    }
   }
 }

@@ -289,7 +289,7 @@ test("readonly spawn uses official ACP stdio with one packet-bound repo MCP and 
   assert.equal(sessionNew[1].mcpServers.length, 1);
   assert.equal(sessionNew[1].mcpServers[0].name, "repo");
   assert.equal(sessionNew[1].mcpServers[0].command, process.execPath);
-  assert.deepEqual(sessionNew[1].mcpServers[0].args.slice(-2), ["--cwd", canonicalCwd]);
+  assert.deepEqual(sessionNew[1].mcpServers[0].args.slice(-4), ["--cwd", canonicalCwd, "--tools", "search,diff"]);
   assert.deepEqual(sessionNew[1].mcpServers[0].env, []);
   assert.equal(sessionNew[1].cwd, canonicalCwd);
 
@@ -332,6 +332,9 @@ test("worker spawn requires confirmed linked-worktree ownership and selects work
   assert.equal(verified, canonicalCwd);
   assert.equal(fake.calls[0][1].args[2], "workspace");
   const sessionNew = fake.calls.find(([method]) => method === "session/new");
+  assert.deepEqual(sessionNew[1].mcpServers[0].args.slice(-4), [
+    "--cwd", canonicalCwd, "--tools", "search,test,lint,build,diff,typecheck"
+  ]);
   assert.match(sessionNew[1]._meta.rules, /native subagents/i);
   assert.doesNotMatch(sessionNew[1]._meta.rules, /do not spawn another agent/i);
 });

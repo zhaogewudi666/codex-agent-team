@@ -429,7 +429,12 @@ export function createClaudeProvider(options = {}) {
       ownedPaths: plan.ownedPaths
       ,requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader"
     });
-    const args = buildCliArguments({model: plan.model, allowedTools, agents, mcpConfig: claudeRepoMcpConfig(plan.cwd)});
+    const args = buildCliArguments({
+      model: plan.model,
+      allowedTools,
+      agents,
+      mcpConfig: claudeRepoMcpConfig(plan.cwd, isWriteOperation(plan.operation))
+    });
     const env = buildChildEnvironment(baseEnvironment);
 
     let child;

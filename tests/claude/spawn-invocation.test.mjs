@@ -103,7 +103,7 @@ test("spawn pins one plugin-owned repo MCP without inheriting host MCP", async (
   const repo = JSON.parse(mcpConfig).mcpServers.repo;
   assert.equal(repo.type, "stdio");
   assert.equal(repo.command, process.execPath);
-  assert.deepEqual(repo.args.slice(-2), ["--cwd", workspace.main]);
+  assert.deepEqual(repo.args.slice(-4), ["--cwd", workspace.main, "--tools", "search,diff"]);
   assert.deepEqual(repo.env, {});
   assert.equal(snapshot.attestation.inherited_mcp_count, 0);
   assert.deepEqual(snapshot.attestation.injected_mcp_servers, ["repo"]);

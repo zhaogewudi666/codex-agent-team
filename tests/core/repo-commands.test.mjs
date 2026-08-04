@@ -184,3 +184,26 @@ test("worker repo MCP binds every tool call to the packet repository root", asyn
   assert.equal(JSON.parse(called.result.content[0].text).status, "completed");
   assert.deepEqual(calls, [{operation: "repo.search", cwd: "/repo/root", query: "needle"}]);
 });
+
+test("read-only repo MCP lists and accepts only search and diff", async () => {
+  const calls = [];
+  const server = createBoundRepoMcpServer({
+    cwd: "/repo/root",
+    allowedTools: ["search", "diff"],
+    runner: {run: async (request) => {
+      calls.push(request);
+      return {operation: request.operation, status: "completed"};
+    }}
+  });
+
+  const listed = await server.handle({jsonrpc: "2.0", id: 1, method: "tools/list", params: {}});
+  assert.deepEqual(listed.result.tools.map(({name}) => name), ["search", "diff"]);
+  const denied = await server.handle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {name: "test", arguments: {}}
+  });
+  assert.equal(denied.result.isError, true);
+  assert.equal(calls.length, 0);
+});

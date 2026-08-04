@@ -1419,7 +1419,7 @@ export function createGrokProvider(options = {}) {
         if (cachedToken) await transport.request("authenticate", {methodId: "cached_token"}, 30_000);
         const nativeSession = await transport.request("session/new", {
           cwd: validated.processCwd,
-          mcpServers: acpRepoMcpServers(validated.processCwd),
+          mcpServers: acpRepoMcpServers(validated.processCwd, validated.operation === "worker"),
           _meta: {rules: validated.operation === "worker"
             ? "Work only in the confirmed linked worktree and owned paths. Do not commit, merge, push, publish, or deploy. Native subagents may be used only when they inherit this exact task packet, sandbox, and ownership boundary."
             : "Read only. Do not modify files, publish, or deploy. Native subagents may be used only when they inherit this exact task packet and read-only sandbox."}
