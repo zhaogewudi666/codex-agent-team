@@ -27,7 +27,7 @@ async function createCheckout(t) {
 test("release build info binds version, commit, tree, and facade bytes", async () => {
   const info = await createBuildInfo(root, {generatedAt: "2026-08-01T00:00:00.000Z"});
   assert.equal(info.schema_version, 1);
-  assert.equal(info.version, "0.3.0");
+  assert.equal(info.version, "0.3.1");
   assert.match(info.source_commit, /^[0-9a-f]{40,64}$/);
   assert.match(info.source_tree, /^[0-9a-f]{40,64}$/);
   assert.match(info.facade_digest, /^[0-9a-f]{64}$/);

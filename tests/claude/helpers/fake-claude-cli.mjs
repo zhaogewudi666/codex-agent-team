@@ -104,6 +104,7 @@ export class FakeClaudeCli {
     this.children = [];
     this.handlers = [];
     this.nextPid = 4200;
+    this.defaultVersion = "1.2.3";
   }
 
   /** Queue a scripted behaviour applied to the next launched child. */
@@ -137,9 +138,17 @@ export class FakeClaudeCli {
       const child = new FakeChildProcess(launch, this.nextPid);
       this.children.push(child);
       const handler = this.handlers.shift();
-      if (handler) {
+      const selectedHandler = handler || (
+        launch.args.some((arg) => String(arg) === "--version")
+          ? async (versionChild) => {
+              versionChild.stdout.write(`${this.defaultVersion} (Claude Code)\n`);
+              await versionChild.exit(0);
+            }
+          : null
+      );
+      if (selectedHandler) {
         setImmediate(() => {
-          Promise.resolve(handler(child, launch)).catch((error) => {
+          Promise.resolve(selectedHandler(child, launch)).catch((error) => {
             child.emit("error", error);
           });
         });

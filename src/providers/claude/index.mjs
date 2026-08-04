@@ -15,8 +15,7 @@ import {
   DEFAULT_CLI_PATH,
   isWriteOperation,
   PROTOCOL,
-  PROVIDER_NAME,
-  UNKNOWN_PROVIDER_VERSION
+  PROVIDER_NAME
 } from "./constants.mjs";
 import { buildErrorPayload, providerError, REMEDIATION, safeToken } from "./errors.mjs";
 import {
@@ -358,8 +357,36 @@ export function createClaudeProvider(options = {}) {
     }
   }
 
+  async function ensureProviderVersion(operation) {
+    if (providerVersion !== null) {
+      return providerVersion;
+    }
+
+    const diagnostic = await health();
+    if (
+      diagnostic.healthy
+      && typeof diagnostic.provider_version === "string"
+      && diagnostic.provider_version.length > 0
+    ) {
+      return diagnostic.provider_version;
+    }
+
+    throw providerError({
+      errorClass: typeof diagnostic.error?.class === "string" ? diagnostic.error.class : "protocol",
+      operation,
+      method: "spawn",
+      providerErrorCode: safeToken(diagnostic.error?.provider_error_code) ?? "provider_version_unavailable",
+      safeParameterKeys: ["cliPath"],
+      remediation: typeof diagnostic.error?.remediation === "string"
+        ? diagnostic.error.remediation
+        : REMEDIATION.version_probe,
+      message: "The official Claude Code CLI identity could not be established before starting the task."
+    });
+  }
+
   async function spawn(request) {
     const plan = await planSpawn(request, { identity: rawIdentity });
+    const attestedProviderVersion = await ensureProviderVersion(plan.operation);
     let observer = null;
     if (isWriteOperation(plan.operation)) {
       try {
@@ -440,7 +467,7 @@ export function createClaudeProvider(options = {}) {
         build_commit: plan.identity.build_commit,
         facade_digest: plan.identity.facade_digest,
         provider: PROVIDER_NAME,
-        provider_version: providerVersion ?? UNKNOWN_PROVIDER_VERSION,
+        provider_version: attestedProviderVersion,
         model: plan.model,
         operation: plan.operation,
         cwd: plan.cwd,

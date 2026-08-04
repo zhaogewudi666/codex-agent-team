@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FakeClaudeCli, flagValue, flush, streamEvents } from "./helpers/fake-claude-cli.mjs";
+import { FakeClaudeCli, flagValue, flush, hasFlag, streamEvents } from "./helpers/fake-claude-cli.mjs";
 import {
   assertSnapshot,
   createProviderUnderTest,
@@ -14,6 +14,51 @@ import {
 } from "./helpers/provider.mjs";
 import { buildTaskPacket, CLAUDE_MODEL, OTHER_MODEL } from "./helpers/task-packet.mjs";
 import { createRepositoryFixture } from "./helpers/workspace.mjs";
+
+test("spawn probes and attests the exact provider version before starting a session", async (t) => {
+  const workspace = await createRepositoryFixture(t);
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.220");
+  const provider = await createProviderUnderTest({cli});
+  const packet = buildTaskPacket({cwd: workspace.main});
+
+  const spawned = await provider.spawn({packet, operation: "readonly"});
+
+  assert.equal(cli.launches.length, 2, "spawn must establish provider identity before the task process");
+  assert.ok(hasFlag(cli.argsOf(0), "--version"), "the first launch must be the official version probe");
+  assert.equal(spawned.attestation.provider_version, "2.1.220");
+
+  const child = cli.lastChild;
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    mcpServers: [],
+    agents: ["bounded-reader"]
+  }));
+  await child.emitEvent(streamEvents.resultSuccess({}));
+  await child.exit(0);
+  const completed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(completed.status, "completed");
+  await provider.close({session_id: spawned.session_id});
+});
+
+test("spawn fails before the task process when provider identity cannot be established", async (t) => {
+  const workspace = await createRepositoryFixture(t);
+  const cli = new FakeClaudeCli();
+  cli.scriptMissingBinary();
+  const provider = await createProviderUnderTest({cli});
+  const packet = buildTaskPacket({cwd: workspace.main});
+
+  const error = await rejectsWith(
+    provider.spawn({packet, operation: "readonly"}),
+    "configuration",
+    "unavailable provider identity"
+  );
+
+  assert.equal(cli.launches.length, 1, "an identity failure must not launch the task process");
+  assert.ok(hasFlag(cli.argsOf(0), "--version"));
+  assert.equal(error.payload.method, "spawn");
+});
 
 test("every snapshot carries the frozen attestation with zero inherited MCP servers", async (t) => {
   const { provider, spawned, workspace, packet, child } = await startSession(t);

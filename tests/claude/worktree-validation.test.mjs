@@ -7,7 +7,7 @@ import { symlink } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { FakeClaudeCli } from "./helpers/fake-claude-cli.mjs";
+import { FakeClaudeCli, hasFlag } from "./helpers/fake-claude-cli.mjs";
 import { createProviderUnderTest, rejectsWith } from "./helpers/provider.mjs";
 import { buildTaskPacket } from "./helpers/task-packet.mjs";
 import { createRepositoryFixture } from "./helpers/workspace.mjs";
@@ -193,7 +193,8 @@ test("a confirmed linked worktree launches inside that worktree", async (t) => {
 
   const snapshot = await provider.spawn(workerRequest(packet));
 
-  assert.equal(cli.launches.length, 1);
+  assert.equal(cli.launches.length, 2);
+  assert.ok(hasFlag(cli.argsOf(0), "--version"));
   assert.equal(cli.lastLaunch.cwd, workspace.linked);
   assert.equal(snapshot.attestation.worktree, workspace.linked);
   assert.equal(snapshot.attestation.operation, "worker");
