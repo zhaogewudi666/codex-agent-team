@@ -644,6 +644,11 @@ export function validateWorkerResult(packet, result) {
     if (actual !== value) throw new ContractError(`attestation ${key} mismatch`);
   }
   if (attestation.inherited_mcp_count !== 0) throw new ContractError("inherited MCP must be zero");
+  if (!Array.isArray(attestation.injected_mcp_servers)
+    || attestation.injected_mcp_servers.length !== 1
+    || attestation.injected_mcp_servers[0] !== "repo") {
+    throw new ContractError("injected MCP servers must equal repo");
+  }
   if (!Array.isArray(result.changed_paths)) throw new ContractError("changed_paths must be an array");
   if (!Array.isArray(result.verification_evidence) || result.verification_evidence.length === 0) {
     throw new ContractError("verification evidence is required");

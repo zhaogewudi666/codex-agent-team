@@ -434,7 +434,8 @@ test("terminal worker validation rejects pending or contradictory acceptance", (
       operation: "worker",
       cwd: "/tmp/project",
       worktree: "/tmp/project-worker",
-      inherited_mcp_count: 0
+      inherited_mcp_count: 0,
+      injected_mcp_servers: ["repo"]
     },
     changed_paths: ["src/provider.mjs"],
     worktree_state: {
@@ -541,7 +542,8 @@ test("intake rejection may report outside-owned paths without becoming a contrac
       operation: "worker",
       cwd: "/tmp/project",
       worktree: "/tmp/project-worker",
-      inherited_mcp_count: 0
+      inherited_mcp_count: 0,
+      injected_mcp_servers: ["repo"]
     },
     changed_paths: ["foreign/outside.mjs", "src/provider.mjs"],
     worktree_state: {

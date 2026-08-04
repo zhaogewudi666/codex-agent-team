@@ -108,6 +108,8 @@ export function buildScopedAgents({ operation, model, allowedTools, packet, owne
   const isWrite = isWriteOperation(operation);
   const agentName = isWrite ? "bounded-worker" : "bounded-reader";
   const tools = [...new Set(allowedTools.map(baseToolName).filter((tool) => !SUBAGENT_TOOL_ALIASES.includes(tool)))];
+  const {context_capsule: contextCapsule, ...authorityPacket} = packet;
+  const renderedCapsule = renderContextCapsule(contextCapsule);
   const boundary = isWrite
     ? `Write only within these task-packet owned paths: ${ownedPaths.join(", ")}.`
     : "Read only. Do not modify any file.";
@@ -120,7 +122,8 @@ export function buildScopedAgents({ operation, model, allowedTools, packet, owne
         "You are a native subagent operating under the same frozen task packet as the parent session.",
         boundary,
         "Do not commit, merge, push, publish, deploy, change credentials, or invoke another agent.",
-        `Frozen task packet: ${JSON.stringify(packet)}`
+        `Frozen task packet: ${JSON.stringify(authorityPacket)}`,
+        ...(renderedCapsule ? [renderedCapsule] : [])
       ].join("\n"),
       tools,
       disallowedTools: [...DISALLOWED_TOOLS, ...SUBAGENT_TOOL_ALIASES],

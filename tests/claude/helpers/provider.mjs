@@ -176,7 +176,7 @@ export async function assertSnapshot(snapshot, expected = {}) {
   for (const [key, value] of Object.entries(expected)) {
     if (key === "attestation") {
       for (const [attestationKey, attestationValue] of Object.entries(value)) {
-        assert.equal(
+        assert.deepEqual(
           snapshot.attestation[attestationKey],
           attestationValue,
           `attestation.${attestationKey} mismatch`

@@ -145,7 +145,8 @@ test("worker result attestation must match the packet and include evidence", () 
       cwd: "/tmp/project",
       worktree: null,
       protocol: "stream-json",
-      inherited_mcp_count: 0
+      inherited_mcp_count: 0,
+      injected_mcp_servers: ["repo"]
     },
     changed_paths: [],
     worktree_state: {
@@ -163,6 +164,12 @@ test("worker result attestation must match the packet and include evidence", () 
   const wrong = structuredClone(result);
   wrong.attestation.provider = "grok-build";
   assert.throws(() => validateWorkerResult(packet, wrong), /provider/i);
+  const missingInjectedMcp = structuredClone(result);
+  delete missingInjectedMcp.attestation.injected_mcp_servers;
+  assert.throws(() => validateWorkerResult(packet, missingInjectedMcp), /injected MCP/i);
+  const wrongInjectedMcp = structuredClone(result);
+  wrongInjectedMcp.attestation.injected_mcp_servers = [];
+  assert.throws(() => validateWorkerResult(packet, wrongInjectedMcp), /injected MCP/i);
 });
 
 test("path boundaries reject lexical traversal and symlink escapes", () => {

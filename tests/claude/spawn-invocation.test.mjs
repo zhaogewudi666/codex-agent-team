@@ -93,6 +93,18 @@ test("spawn renders a digest-bound context capsule as candidate context", async 
   assert.match(briefing, /---END PROJECT CONTEXT CAPSULE---/);
 });
 
+test("native reader keeps candidate context outside the frozen authority packet", async (t) => {
+  const contextCapsule = buildContextCapsule();
+  const {cli} = await spawnReadOnly(t, {packetVersion: 3, contextCapsule});
+  const agents = JSON.parse(flagValue(cli.argsOf(), "--agents"));
+  const prompt = agents["bounded-reader"].prompt;
+
+  assert.doesNotMatch(prompt, /"context_capsule"/);
+  assert.match(prompt, /---BEGIN PROJECT CONTEXT CAPSULE---/);
+  assert.match(prompt, new RegExp(contextCapsule.digest));
+  assert.match(prompt, /---END PROJECT CONTEXT CAPSULE---/);
+});
+
 test("spawn pins one plugin-owned repo MCP without inheriting host MCP", async (t) => {
   const {cli, snapshot, workspace} = await spawnReadOnly(t);
   const args = cli.argsOf();

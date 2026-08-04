@@ -74,7 +74,8 @@ test("every snapshot carries the frozen attestation with zero inherited MCP serv
       cwd: workspace.main,
       worktree: null,
       protocol: "stream-json",
-      inherited_mcp_count: 0
+      inherited_mcp_count: 0,
+      injected_mcp_servers: ["repo"]
     }
   });
   assert.equal(typeof spawned.attestation.provider_version, "string");
