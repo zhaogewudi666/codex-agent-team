@@ -1,8 +1,8 @@
 # Failure-Safe External Sessions Design
 
-**Status:** awaiting user approval  
-**Date:** 2026-08-03  
-**Base commit:** `2b842621ae8e5cc290b723278c4a554253c1f30b` (`v0.2.2`)  
+**Status:** awaiting user approval
+**Date:** 2026-08-03
+**Base commit:** `2b842621ae8e5cc290b723278c4a554253c1f30b` (`v0.2.2`)
 **Risk:** R3 — provider lifecycle, concurrent write attribution, public result
 contract, and failure recovery behavior
 
