@@ -34,7 +34,7 @@ const safeError = (error) => ({
   }
 });
 
-export function createBoundRepoMcpServer({cwd, allowedTools = [...BOUND_REPO_TOOL_NAMES], runner = defaultRepoCommandRunner}) {
+export function createBoundRepoMcpServer({cwd, allowedTools = ["search", "diff"], runner = defaultRepoCommandRunner}) {
   if (typeof cwd !== "string" || !cwd) throw new Error("A fixed repository cwd is required.");
   if (!Array.isArray(allowedTools) || allowedTools.length === 0 || allowedTools.some((name) => !BOUND_REPO_TOOL_NAMES.has(name))) {
     throw new Error("A non-empty allowlist of known repository tools is required.");

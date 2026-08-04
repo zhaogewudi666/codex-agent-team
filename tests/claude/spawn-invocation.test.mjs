@@ -218,6 +218,7 @@ test("worker operations receive write tools scoped to the linked worktree", asyn
   const { cli, workspace, snapshot } = await spawnWorker(t);
   const args = cli.argsOf();
   const allowed = toolNames(args, "--allowedTools");
+  const repo = JSON.parse(flagValue(args, "--mcp-config")).mcpServers.repo;
 
   assert.equal(cli.lastLaunch.cwd, workspace.linked, "write work must run inside the linked worktree");
   assert.ok(
@@ -233,6 +234,9 @@ test("worker operations receive write tools scoped to the linked worktree", asyn
   }
   assert.equal(snapshot.attestation.worktree, workspace.linked);
   assert.equal(snapshot.attestation.cwd, workspace.linked);
+  assert.deepEqual(repo.args.slice(-4), [
+    "--cwd", workspace.linked, "--tools", "search,test,lint,build,diff,typecheck"
+  ]);
   for (const name of ["search", "test", "lint", "build", "diff", "typecheck"]) {
     assert.ok(allowed.includes(`mcp__repo__${name}`), `worker must receive typed repo.${name}`);
   }

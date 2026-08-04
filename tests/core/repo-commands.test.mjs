@@ -166,6 +166,7 @@ test("worker repo MCP binds every tool call to the packet repository root", asyn
   const calls = [];
   const server = createBoundRepoMcpServer({
     cwd: "/repo/root",
+    allowedTools: ["search", "test", "lint", "build", "diff", "typecheck"],
     runner: {run: async (request) => {
       calls.push(request);
       return {operation: request.operation, status: "completed"};
@@ -189,7 +190,6 @@ test("read-only repo MCP lists and accepts only search and diff", async () => {
   const calls = [];
   const server = createBoundRepoMcpServer({
     cwd: "/repo/root",
-    allowedTools: ["search", "diff"],
     runner: {run: async (request) => {
       calls.push(request);
       return {operation: request.operation, status: "completed"};
