@@ -21,8 +21,9 @@ return bounded structured evidence.
 
 Test, lint, build, and typecheck select only scripts declared by the repository
 manifest. Search terminates options before the query; diff rejects option and
-path injection. A missing capability returns a typed unavailable result instead
-of guessing another command.
+path injection and resolves its base ref to an exact commit before execution. A
+missing capability or unresolved ref returns a typed result instead of guessing
+another command.
 
 Always pass the exact canonical Git repository root. Inspect the returned cwd,
 executable/version, argv, environment names, exit code, duration, bounded

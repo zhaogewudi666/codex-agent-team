@@ -184,7 +184,14 @@ export function createRepoCommandRunner({
         const paths = relativePaths(request.paths);
         executable = "git";
         argv = ["-c", "core.pager=cat", "diff", "--no-ext-diff", "--no-color"];
-        if (baseRef) argv.push(baseRef);
+        if (baseRef) {
+          const resolvedRef = await runChild("git", ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], cwd);
+          const exactCommit = resolvedRef.exitCode === 0 ? resolvedRef.stdout.trim() : "";
+          if (!/^[0-9a-f]{40,64}$/.test(exactCommit)) {
+            throw commandError("base_ref_unresolved", "base_ref does not resolve to an exact commit.", ["base_ref"]);
+          }
+          argv.push(exactCommit);
+        }
         if (paths.length > 0) argv.push("--", ...paths);
       } else {
         assertKnownInput(request, ["operation", "cwd", "args"]);

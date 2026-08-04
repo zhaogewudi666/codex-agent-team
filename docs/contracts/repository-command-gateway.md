@@ -6,7 +6,9 @@ The plugin exposes six typed operations: `repo.search`, `repo.test`,
 Every request is bound to a canonical Git repository root. Commands use an
 argument vector with `shell: false`, a bounded environment allowlist, executable
 version probes, output limits and digests, and typed failures. Script operations
-may invoke only matching scripts declared in `package.json`.
+may invoke only matching scripts declared in `package.json`. Diff requests
+resolve their requested base ref to an exact commit before execution and reject
+an unresolved ref without starting `git diff`.
 
 Host MCP servers remain untrusted ambient state and are never inherited by an
 external worker. The provider adapter injects exactly one credential-free,

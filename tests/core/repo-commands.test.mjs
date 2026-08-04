@@ -100,6 +100,49 @@ test("diff rejects option injection and path escapes before execution", async (t
   assert.equal(calls.filter(({args}) => args.includes("diff")).length, 0);
 });
 
+test("diff resolves a requested ref to an exact commit before execution", async (t) => {
+  const root = await fixture(t);
+  const calls = [];
+  const exactCommit = "0123456789abcdef0123456789abcdef01234567";
+  const runner = createRepoCommandRunner({
+    execFile: async (executable, args, options) => {
+      calls.push({executable, args, options});
+      if (executable === "git" && args.includes("--show-toplevel")) return commandResult(`${root}\n`);
+      if (executable === "git" && args.includes("--verify")) return commandResult(`${exactCommit}\n`);
+      if (args.includes("--version")) return commandResult(`${executable} 1.2.3\n`);
+      return commandResult("diff output\n");
+    },
+    platform: "linux"
+  });
+
+  const result = await runner.run({operation: "repo.diff", cwd: root, base_ref: "main"});
+
+  assert.deepEqual(calls.find(({args}) => args.includes("--verify")).args, [
+    "rev-parse", "--verify", "--end-of-options", "main^{commit}"
+  ]);
+  assert.deepEqual(result.argv, ["-c", "core.pager=cat", "diff", "--no-ext-diff", "--no-color", exactCommit]);
+});
+
+test("diff rejects an unresolved ref before running git diff", async (t) => {
+  const root = await fixture(t);
+  const calls = [];
+  const runner = createRepoCommandRunner({
+    execFile: async (executable, args) => {
+      calls.push({executable, args});
+      if (executable === "git" && args.includes("--show-toplevel")) return commandResult(`${root}\n`);
+      if (executable === "git" && args.includes("--verify")) return {stdout: "", stderr: "bad revision", exitCode: 128};
+      return commandResult("unexpected\n");
+    },
+    platform: "linux"
+  });
+
+  await assert.rejects(
+    runner.run({operation: "repo.diff", cwd: root, base_ref: "missing-ref"}),
+    (error) => error.code === "base_ref_unresolved"
+  );
+  assert.equal(calls.filter(({args}) => args.includes("diff")).length, 0);
+});
+
 test("cwd must be the canonical repository root", async (t) => {
   const root = await fixture(t);
   const child = join(root, "src");
