@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createModelDiscoveryAdapters,
   createModelCatalog,
   parseGrokModels
 } from "../../src/routing/model-catalog.mjs";
@@ -88,6 +89,22 @@ test("Grok text discovery is bounded, handles additions and removals, and reject
   assert.equal(second.entries.find(({exact_model}) => exact_model === "grok-4.5").status, "unavailable");
   assert.equal(second.entries.find(({exact_model}) => exact_model === "grok-4.6").status, "verified");
   assert.notEqual(first.digest, second.digest);
+});
+
+test("server-owned discovery composes Grok text candidates with separate native exact proof", async () => {
+  const adapters = createModelDiscoveryAdapters({
+    grokModelsText: async () => "- grok-candidate\n- grok-native\n",
+    grokNativeEvidence: async () => [externalModel({
+      discovery_id: "grok-native",
+      exact_model: "grok-native",
+      source: "native-canary"
+    })]
+  });
+  const catalog = createModelCatalog({clock, adapters});
+  const snapshot = await catalog.refresh({invocation_id: "server-discovery"});
+
+  assert.equal(snapshot.entries.find(({discovery_id}) => discovery_id === "grok-candidate").selectable, false);
+  assert.equal(snapshot.entries.find(({discovery_id}) => discovery_id === "grok-native").selectable, true);
 });
 
 test("Codex model identity is host evidence only and remains unknown when the host omits it", async () => {

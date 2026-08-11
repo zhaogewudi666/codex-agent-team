@@ -58,6 +58,27 @@ export function normalizeHostUsageFeed(feed, {now = Date.now(), freshnessMs = 60
   }, {now});
 }
 
-export function createQuotaTelemetryAdapters(adapters = {}) {
-  return Object.freeze({...adapters});
+export function createQuotaTelemetryAdapters({claudeTelemetry = null, grokTelemetry = null} = {}) {
+  const adapters = {};
+  if (typeof claudeTelemetry === "function") {
+    adapters["claude-code"] = Object.freeze({
+      async probe(context) {
+        const result = await claudeTelemetry(context);
+        return (Array.isArray(result) ? result : [result])
+          .slice(0, 128)
+          .map((event) => parseClaudeRateLimitEvent(event));
+      }
+    });
+  }
+  if (typeof grokTelemetry === "function") {
+    adapters["grok-build"] = Object.freeze({
+      async probe(context) {
+        const result = await grokTelemetry(context);
+        return (Array.isArray(result) ? result : [result])
+          .slice(0, 128)
+          .map((entry) => parseGrokBillingResult(entry));
+      }
+    });
+  }
+  return Object.freeze(adapters);
 }

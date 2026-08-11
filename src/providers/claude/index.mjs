@@ -146,7 +146,7 @@ export function createClaudeProvider(options = {}) {
     return failure;
   };
 
-  async function admitPacketRoute(packet, {operation, method, phase}) {
+  async function admitPacketRoute(packet, {operation, method, phase, quotaReserveOverride = null}) {
     const evidence = inspectRouteEvidence(packet);
     if (evidence.legacy) return {admitted: true, legacy: true};
     if (!evidence.complete) {
@@ -163,7 +163,7 @@ export function createClaudeProvider(options = {}) {
       }), operation, method);
     }
     try {
-      return await routeAdmission({packet, phase});
+      return await routeAdmission({packet, phase, quotaReserveOverride});
     } catch (error) {
       throw routeFailure(error, operation, method);
     }
@@ -611,7 +611,12 @@ export function createClaudeProvider(options = {}) {
       });
     }
     const plan = await planSpawn(request, { identity: rawIdentity });
-    await admitPacketRoute(plan.packet, {operation: plan.operation, method: "spawn", phase: "spawn"});
+    await admitPacketRoute(plan.packet, {
+      operation: plan.operation,
+      method: "spawn",
+      phase: "spawn",
+      quotaReserveOverride: request?.quotaReserveOverride ?? request?.quota_reserve_override ?? null
+    });
     const turnPolicy = resolveTurnPolicy(plan.packet);
     const attestedProviderVersion = await ensureProviderVersion(plan.operation);
     let observer = null;
@@ -851,7 +856,8 @@ export function createClaudeProvider(options = {}) {
     await admitPacketRoute(routePackets.get(session.id), {
       operation: session.operation,
       method: "send",
-      phase: "send"
+      phase: "send",
+      quotaReserveOverride: request?.quotaReserveOverride ?? request?.quota_reserve_override ?? null
     });
 
     if (!session.beginTurn(message)) return session.poll();

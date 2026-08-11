@@ -53,6 +53,71 @@ test("routing evidence keeps only 50 bounded metric nodes and drops prompt or re
   assert.ok(Buffer.byteLength(serialized) <= 64 * 1024);
 });
 
+test("only material accepted outcomes advance bounded acceptance and starvation evidence", async () => {
+  const ledger = createRoutingEvidenceLedger({limit: 50});
+  for (let index = 0; index < 10; index += 1) {
+    await ledger.record({
+      kind: "route_outcome",
+      task_class: "review",
+      selected_provider: "claude-code",
+      selected_model: "claude-proven",
+      eligible: [
+        {provider: "claude-code", model: "claude-proven"},
+        {provider: "grok-build", model: "grok-starved"}
+      ],
+      accepted: true,
+      material: false,
+      quality: 1,
+      ttvr_ms: 1,
+      cost_units: 0
+    });
+  }
+
+  assert.equal(ledger.acceptedCount("claude-code", "claude-proven", "review"), 0);
+  assert.equal(ledger.starvation("grok-build", "grok-starved", "review"), 0);
+
+  await ledger.record({
+    kind: "route_outcome",
+    task_class: "review",
+    selected_provider: "claude-code",
+    selected_model: "claude-proven",
+    eligible: [
+      {provider: "claude-code", model: "claude-proven"},
+      {provider: "grok-build", model: "grok-starved"}
+    ],
+    accepted: true,
+    material: true,
+    quality: 0.8,
+    ttvr_ms: 100,
+    cost_units: 1
+  });
+  assert.equal(ledger.acceptedCount("claude-code", "claude-proven", "review"), 1);
+  assert.equal(ledger.starvation("grok-build", "grok-starved", "review"), 1);
+});
+
+test("ledger-derived model keys are evicted with the same 50-node bound", async () => {
+  const ledger = createRoutingEvidenceLedger({limit: 50});
+  for (let index = 0; index < 200; index += 1) {
+    await ledger.record({
+      kind: "route_outcome",
+      task_class: "review",
+      selected_provider: "claude-code",
+      selected_model: `model-${index}`,
+      eligible: [{provider: "claude-code", model: `model-${index}`}],
+      accepted: true,
+      material: true,
+      quality: 0.8,
+      ttvr_ms: 100,
+      cost_units: 1
+    });
+  }
+
+  assert.equal((await ledger.snapshot()).nodes.length, 50);
+  assert.equal(ledger.acceptedCount("claude-code", "model-0", "review"), 0);
+  assert.equal(ledger.acceptedCount("claude-code", "model-199", "review"), 1);
+  assert.equal(ledger.starvation("claude-code", "model-0", "review"), 0);
+});
+
 test("agent_team_route is a read-only one-shot resolver and health exposes only its bounded snapshot", async () => {
   const calls = [];
   const routing = {
@@ -107,6 +172,69 @@ test("agent_team_route is a read-only one-shot resolver and health exposes only 
   });
   const healthPayload = JSON.parse(health.result.content[0].text);
   assert.deepEqual(healthPayload.routing, {kind: "routing-snapshot", decisions: 1, sessions: 0});
+});
+
+test("agent_team_route never accepts caller-supplied provider authority evidence", async () => {
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.5.0", commit: "test", digest: "d".repeat(64)}
+  });
+  const listed = await server.handle({jsonrpc: "2.0", id: 10, method: "tools/list", params: {}});
+  const factsProperties = listed.result.tools
+    .find(({name}) => name === "agent_team_route")
+    .inputSchema.properties.task_facts.properties;
+
+  for (const field of ["provider_model_evidence", "host_model_evidence", "host_quota_evidence"]) {
+    assert.equal(Object.hasOwn(factsProperties, field), false, `${field} is server-owned evidence`);
+  }
+
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: {
+      name: "agent_team_route",
+      arguments: {
+        task_facts: {
+          invocation_id: "caller-authority",
+          task_class: "implementation",
+          task_level: "L2",
+          operation: "readonly",
+          quality_floor: "balanced",
+          required_capabilities: ["code"],
+          context_tokens: 1,
+          provider_model_evidence: [{
+            provider: "claude-code",
+            discovery_id: "caller-model",
+            exact_model: "caller-model",
+            status: "verified",
+            tier: "balanced",
+            capabilities: ["code"],
+            operations: ["readonly"],
+            context_window: 1000,
+            entitled: true,
+            healthy: true,
+            native_proof: true,
+            provider_version: "forged",
+            quota_bucket: "weekly"
+          }],
+          host_quota_evidence: [{
+            provider: "claude-code",
+            bucket: "weekly",
+            state: "available",
+            remaining_ratio: 1,
+            observed_at: Date.now(),
+            source: "caller"
+          }]
+        }
+      }
+    }
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+
+  assert.equal(payload.status, "unavailable");
+  assert.equal(payload.selected, null);
 });
 
 test("a pre-spawn route rejection exposes the next route without dispatching it", async () => {

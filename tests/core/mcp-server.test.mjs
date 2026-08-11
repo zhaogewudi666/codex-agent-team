@@ -64,6 +64,7 @@ test("MCP surface contains only the approved tools", async () => {
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
     "agent_team_health",
     "agent_team_route",
+    "agent_team_record_route_outcome",
     "agent_team_validate_packet",
     "claude_spawn_readonly",
     "claude_spawn_worker",
@@ -105,6 +106,46 @@ test("MCP surface contains only the approved tools", async () => {
       `${pollName}.after_revision must describe compact incremental events`
     );
   }
+});
+
+test("MCP records one bounded route outcome without starting or scheduling a provider", async () => {
+  const calls = [];
+  const routing = {
+    resolve: async () => ({}),
+    admit: async () => ({}),
+    snapshot: async () => ({}),
+    record: async (signal) => {
+      calls.push(signal);
+      return {recorded: true};
+    }
+  };
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    routing,
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const listed = await server.handle({jsonrpc: "2.0", id: 30, method: "tools/list", params: {}});
+  const tool = listed.result.tools.find(({name}) => name === "agent_team_record_route_outcome");
+  assert.match(tool.description, /derived|bounded|does not start|does not schedule/i);
+
+  const outcome = {
+    route_decision_digest: "a".repeat(64),
+    accepted: true,
+    material: true,
+    quality: 0.9,
+    ttvr_ms: 250,
+    cost_units: 2
+  };
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: {name: "agent_team_record_route_outcome", arguments: outcome}
+  });
+
+  assert.equal(response.result.isError ?? false, false);
+  assert.deepEqual(calls, [{kind: "route_outcome", ...outcome}]);
 });
 
 test("MCP repo tools forward only typed inputs to the repository command runner", async () => {
@@ -461,6 +502,49 @@ test("MCP routes typed operations without changing provider identity", async () 
   assert.equal(payload.request.operation, "challenge");
   assert.equal(payload.request.packet.objective, "Challenge this design");
   assert.equal(payload.request.packet.environment.provider, "grok-build");
+});
+
+test("MCP exposes and forwards reserve override evidence for spawn and send requests", async () => {
+  const claude = fakeProvider("claude-code");
+  const server = createMcpServer({
+    claude,
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.1.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const listed = await server.handle({jsonrpc: "2.0", id: 20, method: "tools/list", params: {}});
+  for (const name of ["claude_spawn_readonly", "claude_send"]) {
+    const properties = listed.result.tools.find((tool) => tool.name === name).inputSchema.properties;
+    assert.ok(properties.quota_reserve_override, `${name} exposes current override evidence`);
+    assert.equal(properties.quota_reserve_override.required.includes("override_id"), true);
+  }
+  const quotaReserveOverride = {
+    provider: "claude-code",
+    bucket: "weekly",
+    invocation_id: "invoke-mcp",
+    override_id: "override-mcp"
+  };
+  const spawned = await server.handle({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: {name: "claude_spawn_readonly", arguments: {
+      packet: packet("claude-code", "readonly"),
+      quota_reserve_override: quotaReserveOverride
+    }}
+  });
+  const sent = await server.handle({
+    jsonrpc: "2.0",
+    id: 22,
+    method: "tools/call",
+    params: {name: "claude_send", arguments: {
+      session_id: "session-mcp",
+      message: "next",
+      quota_reserve_override: {...quotaReserveOverride, override_id: "override-send"}
+    }}
+  });
+
+  assert.deepEqual(JSON.parse(spawned.result.content[0].text).request.quotaReserveOverride, quotaReserveOverride);
+  assert.equal(JSON.parse(sent.result.content[0].text).request.quotaReserveOverride.override_id, "override-send");
 });
 
 test("MCP exposes every Claude read-only operation with its exact frozen packet", async () => {

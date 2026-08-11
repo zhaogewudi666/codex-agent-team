@@ -99,6 +99,37 @@ test("route admission rejects partial evidence before probing or launching Claud
   assert.deepEqual(cli.launches, []);
 });
 
+test("Claude forwards current reserve override evidence to route admission before probing", async () => {
+  const cli = new FakeClaudeCli();
+  let admitted = null;
+  const provider = await createProviderUnderTest({
+    cli,
+    admitRoute: async (input) => {
+      admitted = input;
+      throw Object.assign(new Error("reserved"), {code: "provider_quota_reserved"});
+    }
+  });
+  const packet = buildTaskPacket({cwd: "/tmp", packetVersion: 3, profile: "collaborative"});
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+  packet.dispatch.quota_snapshot_digest = "b".repeat(64);
+  packet.dispatch.route_decision_digest = "c".repeat(64);
+  const quotaReserveOverride = {
+    provider: "claude-code",
+    bucket: "weekly",
+    invocation_id: "invoke-claude",
+    override_id: "override-claude"
+  };
+
+  await rejectsWith(
+    provider.spawn({packet, operation: "readonly", quotaReserveOverride}),
+    "capability",
+    "reserved route"
+  );
+
+  assert.deepEqual(admitted?.quotaReserveOverride, quotaReserveOverride);
+  assert.deepEqual(cli.launches, []);
+});
+
 test("unknown provider-local session identifiers are rejected", async () => {
   const provider = await createProviderUnderTest({ cli: { launchProcess: forbiddenLauncher() } });
   for (const method of ["poll", "send", "cancel", "close"]) {

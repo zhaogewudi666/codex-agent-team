@@ -1423,7 +1423,7 @@ export function createGrokProvider(options = {}) {
   let shutdownLatched = false;
   let shutdownPromise = null;
 
-  async function admitPacketRoute(packet, {operation, method, phase}) {
+  async function admitPacketRoute(packet, {operation, method, phase, quotaReserveOverride = null}) {
     const evidence = inspectRouteEvidence(packet);
     if (evidence.legacy) return {admitted: true, legacy: true};
     if (!evidence.complete) {
@@ -1443,7 +1443,7 @@ export function createGrokProvider(options = {}) {
       });
     }
     try {
-      return await routeAdmission({packet, phase});
+      return await routeAdmission({packet, phase, quotaReserveOverride});
     } catch (error) {
       const failure = new GrokProviderError(error?.message || "The frozen route evidence could not be admitted.", {
         kind: error?.kind === "configuration" ? "configuration" : "capability",
@@ -1790,7 +1790,12 @@ export function createGrokProvider(options = {}) {
     async spawn(request) {
       assertAdapterOpen();
       const validated = await validateSpawn(request || {});
-      await admitPacketRoute(request?.packet, {operation: validated.operation, method: "spawn", phase: "spawn"});
+      await admitPacketRoute(request?.packet, {
+        operation: validated.operation,
+        method: "spawn",
+        phase: "spawn",
+        quotaReserveOverride: request?.quotaReserveOverride ?? request?.quota_reserve_override ?? null
+      });
       assertAdapterOpen();
       try {
         const observed = await probeBinary(binary);
@@ -2056,7 +2061,8 @@ export function createGrokProvider(options = {}) {
       await admitPacketRoute(session.routePacket, {
         operation: session.operation,
         method: "send",
-        phase: "send"
+        phase: "send",
+        quotaReserveOverride: request?.quotaReserveOverride ?? request?.quota_reserve_override ?? null
       });
       if (!startPromptTurn(session, message)) {
         await settleObservation(session);

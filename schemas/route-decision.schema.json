@@ -4,7 +4,7 @@
   "title": "Codex Agent Team route decision",
   "type": "object",
   "additionalProperties": false,
-  "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
+  "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "packet_binding", "quota_reserve_override_digest", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
   "properties": {
     "decision_version": {"const": 1},
     "invocation_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -14,6 +14,18 @@
     "quality_floor": {"enum": ["fast", "balanced", "frontier"]},
     "required_capabilities": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128}},
     "context_tokens": {"type": "integer", "minimum": 0, "maximum": 10000000},
+    "packet_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "task_level", "operation", "objective_digest"],
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "task_level": {"type": "string", "minLength": 1, "maxLength": 16},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+        "objective_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "quota_reserve_override_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "selected": {
       "type": ["object", "null"],
       "additionalProperties": false,

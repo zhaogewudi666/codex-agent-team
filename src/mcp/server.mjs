@@ -8,6 +8,8 @@ import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../co
 import {summarizeMcpValue} from "../contract/result.mjs";
 import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
 import {createRoutingEngine} from "../routing/index.mjs";
+import {createModelDiscoveryAdapters} from "../routing/model-catalog.mjs";
+import {createQuotaTelemetryAdapters} from "../routing/quota-adapters.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
@@ -22,8 +24,23 @@ const inputSchema = (properties, required = []) => ({
 const taskProperties = {
   packet: {...TASK_PACKET_SCHEMA, description: "A frozen task packet conforming to schemas/task-packet.schema.json."}
 };
-const workerProperties = {
+const quotaReserveOverrideSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["provider", "bucket", "invocation_id", "override_id"],
+  properties: {
+    provider: {enum: ["claude-code", "grok-build"]},
+    bucket: {type: "string", minLength: 1, maxLength: 128},
+    invocation_id: {type: "string", minLength: 1, maxLength: 128},
+    override_id: {type: "string", minLength: 1, maxLength: 128}
+  }
+};
+const routedTaskProperties = {
   ...taskProperties,
+  quota_reserve_override: quotaReserveOverrideSchema
+};
+const workerProperties = {
+  ...routedTaskProperties,
   confirm_write_scope: {const: true}
 };
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
@@ -31,73 +48,35 @@ const repoCwd = {cwd: {type: "string", minLength: 1, description: "Exact absolut
 const boundedStrings = {type: "array", maxItems: 64, items: {type: "string", maxLength: 512}};
 const followupMessage = {type: "string", minLength: 1, maxLength: 16 * 1024};
 const providerNameSchema = {enum: ["claude-code", "grok-build"]};
-const modelEvidenceProperties = {
-  discovery_id: {type: "string", minLength: 1, maxLength: 256},
-  exact_model: {type: ["string", "null"], maxLength: 256},
-  status: {enum: ["candidate", "verified", "degraded", "deprecated", "unavailable"]},
-  tier: {enum: ["frontier", "balanced", "fast"]},
-  released_at: {type: ["string", "null"], maxLength: 64},
-  capabilities: {type: "array", maxItems: 32, items: {type: "string", maxLength: 128}},
-  operations: {type: "array", maxItems: 32, items: {type: "string", maxLength: 128}},
-  context_window: {type: ["integer", "null"], minimum: 1, maximum: 10000000},
-  entitled: {type: "boolean"},
-  healthy: {type: "boolean"},
-  native_proof: {type: "boolean"},
-  provider_version: {type: ["string", "null"], maxLength: 128},
-  quota_bucket: {type: "string", minLength: 1, maxLength: 128},
-  source: {type: "string", minLength: 1, maxLength: 128}
-};
 const taskFactsSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["invocation_id", "task_class", "operation", "quality_floor"],
+  required: ["invocation_id", "task_id", "task_class", "task_level", "operation", "objective", "quality_floor"],
   properties: {
     invocation_id: {type: "string", minLength: 1, maxLength: 128, description: "Stable top-level Team invocation id; never a per-lane packet task id."},
+    task_id: {type: "string", minLength: 1, maxLength: 128},
     task_class: {type: "string", minLength: 1, maxLength: 128},
     task_level: {enum: ["L0", "L1", "L2", "L3", "L4"]},
     operation: {enum: ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+    objective: {type: "string", minLength: 1, maxLength: 16384},
     quality_floor: {enum: ["fast", "balanced", "frontier"]},
     required_capabilities: {type: "array", maxItems: 32, items: {type: "string", minLength: 1, maxLength: 128}},
     context_tokens: {type: "integer", minimum: 0, maximum: 10000000},
     material: {type: "boolean"},
-    host_model_evidence: {type: ["object", "null"], additionalProperties: false, properties: modelEvidenceProperties},
-    provider_model_evidence: {
-      type: "array",
-      maxItems: 256,
-      items: {type: "object", additionalProperties: false, required: ["provider"], properties: {provider: providerNameSchema, ...modelEvidenceProperties}}
-    },
     quota_buckets: {
       type: "array",
       maxItems: 128,
       items: {type: "object", additionalProperties: false, required: ["provider", "bucket"], properties: {provider: providerNameSchema, bucket: {type: "string", minLength: 1, maxLength: 128}}}
     },
-    host_quota_evidence: {
-      type: "array",
-      maxItems: 128,
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["provider", "bucket", "observed_at"],
-        properties: {
-          provider: providerNameSchema,
-          bucket: {type: "string", minLength: 1, maxLength: 128},
-          state: {enum: ["unknown", "available", "low", "exhausted", "cooldown", "probing"]},
-          remaining_ratio: {type: ["number", "null"], minimum: 0, maximum: 1},
-          reset_at: {type: ["string", "number", "null"]},
-          next_probe_at: {type: ["string", "number", "null"]},
-          observed_at: {type: ["string", "number"]},
-          source: {type: "string", maxLength: 128}
-        }
-      }
-    },
     user_quota_override: {
       type: "object",
       additionalProperties: false,
-      required: ["provider", "bucket", "invocation_id"],
+      required: ["provider", "bucket", "invocation_id", "override_id"],
       properties: {
         provider: providerNameSchema,
         bucket: {type: "string", minLength: 1, maxLength: 128},
-        invocation_id: {type: "string", minLength: 1, maxLength: 128}
+        invocation_id: {type: "string", minLength: 1, maxLength: 128},
+        override_id: {type: "string", minLength: 1, maxLength: 128}
       }
     }
   }
@@ -115,24 +94,32 @@ export const TOOL_DEFINITIONS = [
   {name: "agent_team_route", description: "Resolve one read-only bounded route decision from current evidence. It does not start providers, schedule work, or create an aggregate run.", inputSchema: inputSchema({
     task_facts: taskFactsSchema
   }, ["task_facts"])},
+  {name: "agent_team_record_route_outcome", description: "Record one bounded material route outcome in the in-memory derived routing cache. It does not start providers, schedule work, or create a run.", inputSchema: inputSchema({
+    route_decision_digest: {type: "string", pattern: "^[0-9a-f]{64}$"},
+    accepted: {type: "boolean"},
+    material: {type: "boolean"},
+    quality: {type: ["number", "null"], minimum: 0, maximum: 1},
+    ttvr_ms: {type: ["integer", "null"], minimum: 0, maximum: 86400000},
+    cost_units: {type: ["number", "null"], minimum: 0, maximum: 1000000}
+  }, ["route_decision_digest", "accepted", "material"])},
   {name: "agent_team_validate_packet", description: "Validate and digest a frozen task packet without starting a provider.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
   {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
-  {name: "claude_ask", description: "Ask Claude for an independent read-only answer.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "claude_review", description: "Ask Claude to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "claude_challenge", description: "Ask Claude to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "claude_ask", description: "Ask Claude for an independent read-only answer.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
+  {name: "claude_review", description: "Ask Claude to review a bounded artifact or plan.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
+  {name: "claude_challenge", description: "Ask Claude to challenge a bounded claim.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
   {name: "claude_poll", description: "Poll a Claude Code session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
-  {name: "claude_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage}, ["session_id", "message"])},
+  {name: "claude_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage, quota_reserve_override: quotaReserveOverrideSchema}, ["session_id", "message"])},
   {name: "claude_cancel", description: "Cancel a Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "claude_close", description: "Close a terminal Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
-  {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(taskProperties, ["packet"])},
+  {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
   {name: "grok_spawn_worker", description: "Start Grok Build ACP inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
-  {name: "grok_ask", description: "Ask Grok for an independent read-only answer.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
-  {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
+  {name: "grok_ask", description: "Ask Grok for an independent read-only answer.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
+  {name: "grok_review", description: "Ask Grok to review a bounded artifact or plan.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
+  {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(routedTaskProperties, ["packet"])},
+  {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...routedTaskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
   {name: "grok_poll", description: "Poll a Grok Build ACP session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
-  {name: "grok_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage}, ["session_id", "message"])},
+  {name: "grok_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage, quota_reserve_override: quotaReserveOverrideSchema}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "repo.search", description: "Search one exact repository root through bounded ripgrep argv without a shell.", inputSchema: inputSchema({...repoCwd, query: {type: "string", minLength: 1, maxLength: 4096}, globs: {...boundedStrings, maxItems: 32}, max_results: {type: "integer", minimum: 1, maximum: 2000}}, ["cwd", "query"])},
@@ -217,6 +204,7 @@ const route = (name) => {
   if (typeof name === "string" && name.startsWith("repo.")) return {provider: null, method: "repo", operation: name};
   if (name === "agent_team_health") return {provider: null, method: "health", operation: "health"};
   if (name === "agent_team_route") return {provider: null, method: "route", operation: "route"};
+  if (name === "agent_team_record_route_outcome") return {provider: null, method: "route-outcome", operation: "record"};
   if (name === "agent_team_validate_packet") return {provider: null, method: "validate", operation: "validate"};
   const provider = name.startsWith("claude_") ? "claude" : name.startsWith("grok_") ? "grok" : null;
   if (!provider) return null;
@@ -281,6 +269,7 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
       return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
     }
     if (target.method === "route") return routing.resolve(args.task_facts);
+    if (target.method === "route-outcome") return routing.record({kind: "route_outcome", ...args});
     if (target.method === "validate") {
       return inspectTaskPacket(args.packet);
     }
@@ -289,7 +278,9 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
     }
     const provider = providers[target.provider];
     if (target.method === "send") validateFollowupMessage(args.message);
-    let request = args;
+    let request = target.method === "send"
+      ? {...args, ...(args.quota_reserve_override ? {quotaReserveOverride: args.quota_reserve_override} : {})}
+      : args;
     if (target.operation) {
       const packet = buildWorkerPacket(args.packet);
       const expectedProvider = target.provider === "claude" ? "claude-code" : "grok-build";
@@ -302,6 +293,7 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
       request = {
         packet,
         operation: target.operation,
+        ...(args.quota_reserve_override ? {quotaReserveOverride: args.quota_reserve_override} : {}),
         ...(target.operation === "worker" ? {confirmWriteScope: args.confirm_write_scope} : {}),
         ...(args.timezone ? {timezone: args.timezone} : {}),
         ...(args.max_results ? {max_results: args.max_results} : {})
@@ -397,13 +389,16 @@ export function serveStdio({server, input = process.stdin, output = process.stdo
   return closed;
 }
 
-export async function startDefaultServer() {
+export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = {}} = {}) {
   const [{createClaudeProvider}, {createGrokProvider}] = await Promise.all([
     import("../providers/claude/index.mjs"),
     import("../providers/grok/index.mjs")
   ]);
   const buildInfo = await loadBuildInfo(import.meta.url);
-  const routing = createRoutingEngine();
+  const routing = createRoutingEngine({
+    modelAdapters: createModelDiscoveryAdapters(modelDiscovery),
+    quotaAdapters: createQuotaTelemetryAdapters(quotaTelemetry)
+  });
   const server = createMcpServer({
     claude: createClaudeProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),
     grok: createGrokProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),

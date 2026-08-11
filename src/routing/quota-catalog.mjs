@@ -6,7 +6,7 @@ const EVIDENCE_PRIORITY = Object.freeze({
   "native-status": 5,
   "claude-stream": 5,
   "grok-acp-billing": 5,
-  "provider-terminal": 4,
+  "provider-terminal": 6,
   "host-feed": 3,
   "host-feed-stale": 0,
   unknown: 0
@@ -95,6 +95,15 @@ export function createQuotaCatalog({
   const upsert = async (entry) => {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const current = await store.get(entry.provider, entry.bucket);
+      if (current !== null) {
+        const currentPriority = evidencePriority(current.source);
+        const incomingPriority = evidencePriority(entry.source);
+        if (currentPriority > incomingPriority) return current;
+        if (currentPriority === incomingPriority
+          && Number.isFinite(current.observed_at)
+          && Number.isFinite(entry.observed_at)
+          && current.observed_at > entry.observed_at) return current;
+      }
       const updated = await store.compareAndSwap(
         entry.provider,
         entry.bucket,
@@ -173,7 +182,10 @@ export function createQuotaCatalog({
         const entries = Array.isArray(result) ? result : [result];
         const observedBuckets = new Set();
         for (const raw of entries) {
-          const normalized = normalizeQuotaEvidence(raw, {now: clock.now(), reserveThreshold});
+          const normalized = normalizeQuotaEvidence({
+            ...raw,
+            source: bounded(raw?.source) ?? "native-status"
+          }, {now: clock.now(), reserveThreshold});
           if (normalized.provider !== provider) continue;
           observedBuckets.add(normalized.bucket);
           await upsert({...normalized, failures: 0});

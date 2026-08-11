@@ -3,7 +3,6 @@ const EXTERNAL_PROVIDERS = new Set(["claude-code", "grok-build"]);
 
 const availabilityFor = (entries, model) => entries.find((entry) =>
   entry.provider === model.provider && entry.bucket === (model.quota_bucket ?? "default"))
-  ?? entries.find((entry) => entry.provider === model.provider)
   ?? {provider: model.provider, bucket: model.quota_bucket ?? "default", state: "unknown"};
 
 const releasedAt = (value) => {
@@ -35,12 +34,19 @@ export function createTaskRouter({ledger = null} = {}) {
         else if ((TIER[entry.tier] ?? 0) < minimumTier) reason = "quality_floor";
         const quota = availabilityFor(availability, entry);
         const override = taskFacts?.user_quota_override;
+        const acceptedCount = ledger?.acceptedCount(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0;
+        const evidence = ledger?.performance(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown")
+          ?? {samples: 0, quality: null, ttvr_ms: null, cost_units: null};
         const currentOverride = quota.state === "low"
           && override?.provider === entry.provider
           && override?.bucket === quota.bucket
-          && override?.invocation_id === invocationId;
+          && override?.invocation_id === invocationId
+          && typeof override?.override_id === "string"
+          && override.override_id.trim().length > 0;
+        if (reason === null && quota.state === "unknown") reason = "provider_quota_unknown";
         if (reason === null && quota.state === "low" && !currentOverride) reason = "provider_quota_reserved";
         if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown" || quota.state === "probing")) reason = "provider_quota_exhausted";
+        if (reason === null && operation === "worker" && acceptedCount === 0) reason = "model_unproven_for_write";
         if (reason !== null) {
           rejections.push({provider: entry.provider, model: entry.exact_model, reason});
           continue;
@@ -55,7 +61,8 @@ export function createTaskRouter({ledger = null} = {}) {
           quota_state: quota.state,
           reserve_override: currentOverride,
           starvation: ledger?.starvation(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0,
-          accepted_count: ledger?.acceptedCount(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0
+          accepted_count: acceptedCount,
+          evidence
         });
       }
 
@@ -69,6 +76,19 @@ export function createTaskRouter({ledger = null} = {}) {
         const leftFit = left.tier === qualityFloor ? 1 : 0;
         const rightFit = right.tier === qualityFloor ? 1 : 0;
         if (leftFit !== rightFit) return rightFit - leftFit;
+        const leftProven = left.evidence.samples > 0 ? 1 : 0;
+        const rightProven = right.evidence.samples > 0 ? 1 : 0;
+        if (leftProven !== rightProven) return rightProven - leftProven;
+        const leftQuality = left.evidence.quality ?? -1;
+        const rightQuality = right.evidence.quality ?? -1;
+        if (leftQuality !== rightQuality) return rightQuality - leftQuality;
+        const leftTtvr = left.evidence.ttvr_ms ?? Number.POSITIVE_INFINITY;
+        const rightTtvr = right.evidence.ttvr_ms ?? Number.POSITIVE_INFINITY;
+        if (leftTtvr !== rightTtvr) return leftTtvr - rightTtvr;
+        const leftCost = left.evidence.cost_units ?? Number.POSITIVE_INFINITY;
+        const rightCost = right.evidence.cost_units ?? Number.POSITIVE_INFINITY;
+        if (leftCost !== rightCost) return leftCost - rightCost;
+        if (left.evidence.samples !== right.evidence.samples) return right.evidence.samples - left.evidence.samples;
         const releaseDifference = releasedAt(right.released_at) - releasedAt(left.released_at);
         if (releaseDifference !== 0) return releaseDifference;
         return left.provider.localeCompare(right.provider) || left.model.localeCompare(right.model);

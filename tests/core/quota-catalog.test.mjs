@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {createAvailabilityStore} from "../../src/routing/availability-store.mjs";
 import {
   createQuotaCatalog,
   normalizeQuotaEvidence
 } from "../../src/routing/quota-catalog.mjs";
 import {
+  createQuotaTelemetryAdapters,
   parseClaudeRateLimitEvent,
   parseGrokBillingResult,
   normalizeHostUsageFeed
@@ -73,6 +75,25 @@ test("native and host quota adapters fail closed to unknown without reading cred
   assert.doesNotMatch(serialized, /credential|cookie|authorization|token/i);
 });
 
+test("server-owned quota telemetry composes native Claude and Grok parsers", async () => {
+  const adapters = createQuotaTelemetryAdapters({
+    claudeTelemetry: async () => [{
+      type: "rate_limit_event",
+      bucket: "five-hour",
+      remaining_ratio: 0.1,
+      observed_at: NOW
+    }],
+    grokTelemetry: async () => ({bucket: "weekly", remaining: 80, limit: 100, observed_at: NOW})
+  });
+  const [claude, grok] = await Promise.all([
+    adapters["claude-code"].probe({buckets: ["five-hour"]}),
+    adapters["grok-build"].probe({buckets: ["weekly"]})
+  ]);
+
+  assert.equal(claude[0].state, "low");
+  assert.equal(grok[0].state, "available");
+});
+
 test("quota refresh is deduplicated once per invocation and produces an exact snapshot digest", async () => {
   let probes = 0;
   const catalog = createQuotaCatalog({
@@ -130,6 +151,44 @@ test("lower-priority host evidence cannot overwrite provider-native quota eviden
   const snapshot = await catalog.refresh({
     invocation_id: "evidence-priority",
     providers: ["grok-build"],
+    host_feeds: [{
+      provider: "grok-build",
+      bucket: "weekly",
+      remaining_ratio: 0,
+      observed_at: NOW,
+      source: "host-feed"
+    }]
+  });
+
+  assert.equal(snapshot.entries[0].state, "available");
+  assert.equal(snapshot.entries[0].source, "grok-acp-billing");
+});
+
+test("every CAS retry rechecks evidence priority against a concurrent native writer", async () => {
+  const base = createAvailabilityStore();
+  let injected = false;
+  const store = {
+    get: (...args) => base.get(...args),
+    snapshot: (...args) => base.snapshot(...args),
+    async compareAndSwap(provider, bucket, revision, patch) {
+      if (!injected && patch.source === "host-feed") {
+        injected = true;
+        await base.compareAndSwap(provider, bucket, 0, normalizeQuotaEvidence({
+          provider,
+          bucket,
+          remaining_ratio: 0.8,
+          observed_at: NOW,
+          source: "grok-acp-billing"
+        }, {now: NOW}));
+        return {updated: false, current: await base.get(provider, bucket)};
+      }
+      return base.compareAndSwap(provider, bucket, revision, patch);
+    }
+  };
+  const catalog = createQuotaCatalog({clock, store});
+  const snapshot = await catalog.refresh({
+    invocation_id: "priority-cas-race",
+    providers: [],
     host_feeds: [{
       provider: "grok-build",
       bucket: "weekly",

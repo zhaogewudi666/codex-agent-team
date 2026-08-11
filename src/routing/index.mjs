@@ -13,6 +13,37 @@ const bounded = (value, maximum = 128) => typeof value === "string" && value.tri
   ? value.trim().slice(0, maximum)
   : null;
 
+const exactFact = (value, maximum) => typeof value === "string"
+  && value.length > 0
+  && value.length <= maximum
+  ? value
+  : null;
+
+const normalizedOverride = (value) => {
+  const provider = bounded(value?.provider);
+  const bucket = bounded(value?.bucket);
+  const invocationId = bounded(value?.invocation_id);
+  const overrideId = bounded(value?.override_id);
+  return provider && bucket && invocationId && overrideId
+    ? {provider, bucket, invocation_id: invocationId, override_id: overrideId}
+    : null;
+};
+
+const packetBinding = (value) => {
+  const objective = exactFact(value?.objective, 16 * 1024);
+  return {
+    task_id: exactFact(value?.task_id, 128) ?? "unbound",
+    task_level: exactFact(value?.task_level, 16) ?? "unknown",
+    operation: exactFact(value?.operation ?? value?.environment?.operation, 128) ?? "readonly",
+    objective_digest: routingDigest("task-objective", objective ?? "")
+  };
+};
+
+const hasPacketBindingFacts = (value) => exactFact(value?.task_id, 128) !== null
+  && exactFact(value?.task_level, 16) !== null
+  && exactFact(value?.operation ?? value?.environment?.operation, 128) !== null
+  && exactFact(value?.objective, 16 * 1024) !== null;
+
 export const computeRoutingDigest = (domain, value) => routingDigest(domain, value);
 
 export function inspectRouteEvidence(packet) {
@@ -54,6 +85,8 @@ export function createRoutingEngine({
   const decisions = new Map();
   const catalogs = new Map();
   const quotas = new Map();
+  const consumedOverrides = new Map();
+  const recordedOutcomes = new Map();
   let latestPlan = null;
 
   const resolve = async (taskFacts = {}) => {
@@ -62,14 +95,11 @@ export function createRoutingEngine({
       .filter((provider) => provider === "claude-code" || provider === "grok-build");
     const [catalog] = await Promise.all([
       modelCatalog.refresh({
-        invocation_id: invocationId,
-        host_model_evidence: taskFacts.host_model_evidence,
-        provider_model_evidence: taskFacts.provider_model_evidence
+        invocation_id: invocationId
       }),
       quotaCatalog.refresh({
         invocation_id: invocationId,
-        providers: taskFacts.quota_buckets ?? providerKeys,
-        host_feeds: taskFacts.host_quota_evidence
+        providers: taskFacts.quota_buckets ?? providerKeys
       })
     ]);
     const quota = await quotaCatalog.snapshot();
@@ -78,11 +108,21 @@ export function createRoutingEngine({
     if (catalogs.size > 50) catalogs.delete(catalogs.keys().next().value);
     if (quotas.size > 50) quotas.delete(quotas.keys().next().value);
 
-    const routed = router.resolve({...taskFacts, invocation_id: invocationId}, {
-      models: catalog.entries,
-      availability: quota.entries
-    });
+    const routed = hasPacketBindingFacts(taskFacts)
+      ? router.resolve({...taskFacts, invocation_id: invocationId}, {
+          models: catalog.entries,
+          availability: quota.entries
+        })
+      : {
+          selected: null,
+          alternatives: [],
+          eligible: [],
+          rejections: [{provider: null, model: null, reason: "packet_facts_incomplete"}]
+        };
     const selected = routed.selected;
+    const reserveOverride = selected?.reserve_override === true
+      ? normalizedOverride(taskFacts.user_quota_override)
+      : null;
     const decision = {
       decision_version: 1,
       invocation_id: invocationId,
@@ -92,6 +132,10 @@ export function createRoutingEngine({
       quality_floor: bounded(taskFacts.quality_floor) ?? "balanced",
       required_capabilities: (Array.isArray(taskFacts.required_capabilities) ? taskFacts.required_capabilities : []).slice(0, 32).map(String).sort(),
       context_tokens: Number.isFinite(Number(taskFacts.context_tokens)) ? Math.max(0, Math.round(Number(taskFacts.context_tokens))) : 0,
+      packet_binding: packetBinding(taskFacts),
+      quota_reserve_override_digest: reserveOverride === null
+        ? null
+        : routingDigest("quota-reserve-override", reserveOverride),
       selected: selected === null ? null : {
         provider: selected.provider,
         model: selected.model,
@@ -140,16 +184,15 @@ export function createRoutingEngine({
         && entry.exact_model === candidate.model);
       if (!model?.selectable) continue;
       const availability = quota.entries.find((entry) => entry.provider === candidate.provider
-        && entry.bucket === (candidate.quota_bucket ?? "default"))
-        ?? quota.entries.find((entry) => entry.provider === candidate.provider);
-      if (!availability || availability.state === "unknown" || availability.state === "available") {
+        && entry.bucket === (candidate.quota_bucket ?? "default"));
+      if (availability?.state === "available") {
         return {provider: candidate.provider, model: candidate.model};
       }
     }
     return null;
   };
 
-  const admit = async ({packet, phase = "spawn"} = {}) => {
+  const admit = async ({packet, phase = "spawn", quotaReserveOverride = null} = {}) => {
     const evidence = inspectRouteEvidence(packet);
     if (evidence.legacy) return {admitted: true, legacy: true, phase};
     if (!evidence.complete) {
@@ -166,6 +209,13 @@ export function createRoutingEngine({
         code: "route_decision_unknown",
         kind: "configuration",
         nextRoute: await nextRoute()
+      });
+    }
+    if (routingDigest("route-decision", decision) !== evidence.values.route_decision_digest) {
+      throw new RoutingError("The stored route decision no longer matches its digest.", {
+        code: "route_decision_tampered",
+        kind: "configuration",
+        nextRoute: await nextRoute(decision)
       });
     }
     if (decision.model_catalog_digest !== evidence.values.model_catalog_digest
@@ -194,6 +244,13 @@ export function createRoutingEngine({
         nextRoute: await nextRoute(decision)
       });
     }
+    if (JSON.stringify(packetBinding(packet)) !== JSON.stringify(decision.packet_binding)) {
+      throw new RoutingError("The packet facts do not match the route decision binding.", {
+        code: "route_packet_mismatch",
+        kind: "configuration",
+        nextRoute: await nextRoute(decision)
+      });
+    }
     const liveModel = modelCatalog.snapshot()?.entries?.find((entry) =>
       entry.provider === decision.selected.provider && entry.exact_model === decision.selected.model);
     if (!liveModel?.selectable) {
@@ -204,13 +261,34 @@ export function createRoutingEngine({
     }
     const liveQuota = await quotaCatalog.snapshot();
     const availability = liveQuota.entries.find((entry) => entry.provider === decision.selected.provider
-      && entry.bucket === decision.selected.quota_bucket)
-      ?? liveQuota.entries.find((entry) => entry.provider === decision.selected.provider);
-    if (availability?.state === "low" && decision.selected.reserve_override !== true) {
-      throw new RoutingError("The selected provider quota is reserved and requires a current explicit override.", {
-        code: "provider_quota_reserved",
+      && entry.bucket === decision.selected.quota_bucket);
+    if (!availability || availability.state === "unknown") {
+      throw new RoutingError("The selected provider quota bucket has no current evidence.", {
+        code: "provider_quota_unknown",
         nextRoute: await nextRoute(decision)
       });
+    }
+    if (availability?.state === "low") {
+      const currentOverride = normalizedOverride(quotaReserveOverride);
+      const overrideDigest = currentOverride === null
+        ? null
+        : routingDigest("quota-reserve-override", currentOverride);
+      const identityMatches = currentOverride?.provider === decision.selected.provider
+        && currentOverride?.bucket === decision.selected.quota_bucket
+        && currentOverride?.invocation_id === decision.invocation_id;
+      const initialEvidenceMatches = phase !== "spawn"
+        || overrideDigest === decision.quota_reserve_override_digest;
+      const consumptionKey = currentOverride === null
+        ? null
+        : `${evidence.values.route_decision_digest}\0${phase}\0${overrideDigest}`;
+      if (!identityMatches || !initialEvidenceMatches || consumedOverrides.has(consumptionKey)) {
+        throw new RoutingError("The selected provider quota is reserved and requires fresh explicit override evidence.", {
+          code: "provider_quota_reserved",
+          nextRoute: await nextRoute(decision)
+        });
+      }
+      consumedOverrides.set(consumptionKey, clock.now());
+      while (consumedOverrides.size > 256) consumedOverrides.delete(consumedOverrides.keys().next().value);
     }
     if (availability && ["exhausted", "cooldown", "probing"].includes(availability.state)) {
       throw new RoutingError("The selected provider quota is exhausted or cooling down.", {
@@ -222,7 +300,41 @@ export function createRoutingEngine({
   };
 
   const record = async (signal = {}) => {
-    if (signal.kind === "route_outcome") return ledger.record(signal);
+    if (signal.kind === "route_outcome") {
+      const decisionDigest = bounded(signal.route_decision_digest, 64);
+      const decision = decisionDigest === null ? null : decisions.get(decisionDigest);
+      if (!decision?.selected) {
+        throw new RoutingError("The route outcome does not identify a retained selected decision.", {
+          code: "route_decision_unknown",
+          kind: "configuration",
+          parameterKeys: ["route_decision_digest"]
+        });
+      }
+      if (recordedOutcomes.has(decisionDigest)) {
+        throw new RoutingError("This route decision already has a recorded outcome.", {
+          code: "route_outcome_duplicate",
+          kind: "configuration",
+          parameterKeys: ["route_decision_digest"]
+        });
+      }
+      await ledger.record({
+        kind: "route_outcome",
+        task_class: decision.task_class,
+        selected_provider: decision.selected.provider,
+        selected_model: decision.selected.model,
+        eligible: [decision.selected, ...decision.alternatives]
+          .slice(0, 32)
+          .map(({provider, model}) => ({provider, model})),
+        accepted: signal.accepted === true,
+        material: signal.material === true,
+        quality: signal.quality,
+        ttvr_ms: signal.ttvr_ms,
+        cost_units: signal.cost_units
+      });
+      recordedOutcomes.set(decisionDigest, clock.now());
+      while (recordedOutcomes.size > 256) recordedOutcomes.delete(recordedOutcomes.keys().next().value);
+      return {recorded: true};
+    }
     if (signal.kind === "provider_availability" || signal.failure_reason) {
       if (!["quota_exhausted", "balance_exhausted", "rate_limited"].includes(signal.failure_reason)
         && !["unknown", "available", "low", "exhausted", "cooldown", "probing"].includes(signal.state)) {

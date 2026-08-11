@@ -283,6 +283,37 @@ test("route admission rejects partial evidence before probing or starting Grok",
   assert.deepEqual(fake.calls, []);
 });
 
+test("Grok forwards current reserve override evidence to route admission before probing", async (t) => {
+  const repo = await fixture();
+  t.after(repo.cleanup);
+  const fake = fakeTransportFactory();
+  let admitted = null;
+  const provider = createProvider(fake, {
+    admitRoute: async (input) => {
+      admitted = input;
+      throw Object.assign(new Error("reserved"), {code: "provider_quota_reserved"});
+    }
+  });
+  const packet = grokPacketV3(repo.cwd);
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+  packet.dispatch.quota_snapshot_digest = "b".repeat(64);
+  packet.dispatch.route_decision_digest = "c".repeat(64);
+  const quotaReserveOverride = {
+    provider: "grok-build",
+    bucket: "weekly",
+    invocation_id: "invoke-grok",
+    override_id: "override-grok"
+  };
+
+  await assert.rejects(
+    provider.spawn({packet, operation: "readonly", quotaReserveOverride}),
+    (error) => error.code === "provider_quota_reserved"
+  );
+
+  assert.deepEqual(admitted?.quotaReserveOverride, quotaReserveOverride);
+  assert.deepEqual(fake.calls, []);
+});
+
 function collaborativeGrokPacket(cwd, operation = "readonly") {
   const packet = grokPacketV3(cwd);
   packet.task_id = `grok-collaborative-${operation}`;

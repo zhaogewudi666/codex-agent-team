@@ -93,6 +93,51 @@ export function parseGrokModels(value) {
   return models.slice(0, 64);
 }
 
+export function createModelDiscoveryAdapters({
+  claudeDiscovery = null,
+  grokModelsText = null,
+  grokNativeEvidence = null
+} = {}) {
+  const adapters = {};
+  if (typeof claudeDiscovery === "function") {
+    adapters["claude-code"] = Object.freeze({
+      async discover(context) {
+        const values = await claudeDiscovery(context);
+        return Array.isArray(values) ? values.slice(0, 256) : [];
+      }
+    });
+  }
+  if (typeof grokModelsText === "function") {
+    adapters["grok-build"] = Object.freeze({
+      async discover(context) {
+        const candidates = parseGrokModels(await grokModelsText(context));
+        const nativeValues = typeof grokNativeEvidence === "function"
+          ? await grokNativeEvidence({...context, candidates: [...candidates]})
+          : [];
+        const verifiedByExactModel = new Map((Array.isArray(nativeValues) ? nativeValues : [])
+          .filter((entry) => typeof entry?.exact_model === "string" && candidates.includes(entry.exact_model))
+          .slice(0, 64)
+          .map((entry) => [entry.exact_model, entry]));
+        return candidates.map((discoveryId) => {
+          const native = verifiedByExactModel.get(discoveryId);
+          return native
+            ? {...native, discovery_id: native.discovery_id ?? discoveryId}
+            : {
+                discovery_id: discoveryId,
+                exact_model: null,
+                status: "candidate",
+                native_proof: false,
+                entitled: false,
+                healthy: false,
+                source: "grok-models"
+              };
+        });
+      }
+    });
+  }
+  return Object.freeze(adapters);
+}
+
 export function createModelCatalog({
   adapters = {},
   clock = {now: Date.now},
