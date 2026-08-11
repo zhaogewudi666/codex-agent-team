@@ -56,6 +56,11 @@ model, operation, cwd, and worktree that Codex materializes in an exact packet.
 Codex-native agents are policy-only candidates and never enter the external
 provider enum. Codex-direct and Codex-native routes do not construct external packets.
 Codex direct is the default. Team routes use the authority basis above.
+When a topology requires a different provider/model identity for a bounded
+node, pass a required or excluded exact identity constraint to
+`agent_team_route`. The constraint is a narrowing routing input, not provider
+authority: every ordinary health, capability, quota, operation, and writer-proof
+gate still applies, and no match fails visibly without fallback.
 For an external route, use the provider-prefixed MCP tool and keep the packet
 `environment` provider, model, operation, cwd, and worktree exact.
 

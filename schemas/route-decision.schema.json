@@ -6,13 +6,46 @@
   "additionalProperties": false,
   "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "packet_binding", "quota_reserve_override_digest", "eligible_digest", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
   "properties": {
-    "decision_version": {"const": 1},
+    "decision_version": {"enum": [1, 2]},
     "invocation_id": {"type": "string", "minLength": 1, "maxLength": 128},
     "task_class": {"type": "string", "minLength": 1, "maxLength": 128},
     "task_level": {"type": "string", "minLength": 1, "maxLength": 16},
     "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
     "quality_floor": {"enum": ["fast", "balanced", "frontier"]},
     "required_capabilities": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128}},
+    "identity_constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required_identity", "excluded_identities"],
+      "anyOf": [
+        {"properties": {"required_identity": {"type": "object"}}},
+        {"properties": {"excluded_identities": {"minItems": 1}}}
+      ],
+      "properties": {
+        "required_identity": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["provider", "model"],
+          "properties": {
+            "provider": {"enum": ["claude-code", "grok-build"]},
+            "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256}
+          }
+        },
+        "excluded_identities": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "model"],
+            "properties": {
+              "provider": {"enum": ["claude-code", "grok-build"]},
+              "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256}
+            }
+          }
+        }
+      }
+    },
     "context_tokens": {"type": "integer", "minimum": 0, "maximum": 10000000},
     "packet_binding": {
       "type": "object",
@@ -64,6 +97,10 @@
     "quota_snapshot_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
   },
   "allOf": [{
+    "if": {"properties": {"decision_version": {"const": 1}}},
+    "then": {"not": {"required": ["identity_constraints"]}},
+    "else": {"required": ["identity_constraints"]}
+  }, {
     "if": {"properties": {"operation": {"const": "worker"}, "selected": {"type": "object"}}},
     "then": {"properties": {"selected": {"properties": {"worker_proof_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}}
   }]

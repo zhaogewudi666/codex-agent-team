@@ -10,6 +10,7 @@ import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../co
 import {summarizeMcpValue} from "../contract/result.mjs";
 import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
 import {computeRoutingDigest, createRoutingEngine} from "../routing/index.mjs";
+import {IDENTITY_CONSTRAINTS_SCHEMA, normalizeIdentityConstraints} from "../routing/identity-constraints.mjs";
 import {createModelDiscoveryAdapters} from "../routing/model-catalog.mjs";
 import {createQuotaTelemetryAdapters} from "../routing/quota-adapters.mjs";
 import {verifyNativeWriterProof} from "../shared/native-canary.mjs";
@@ -72,6 +73,7 @@ const taskFactsSchema = {
     required_capabilities: {type: "array", maxItems: 32, items: {type: "string", minLength: 1, maxLength: 128}},
     context_tokens: {type: "integer", minimum: 0, maximum: 10000000},
     material: {type: "boolean"},
+    identity_constraints: IDENTITY_CONSTRAINTS_SCHEMA,
     quota_buckets: {
       type: "array",
       maxItems: 128,
@@ -594,7 +596,14 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
       ]);
       return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot, updates: updateStatus};
     }
-    if (target.method === "route") return routing.resolve(args.task_facts);
+    if (target.method === "route") {
+      const taskFacts = args.task_facts && typeof args.task_facts === "object" ? args.task_facts : {};
+      const identityConstraints = normalizeIdentityConstraints(taskFacts.identity_constraints);
+      const {identity_constraints: _ignored, ...baseFacts} = taskFacts;
+      return routing.resolve(identityConstraints === null
+        ? baseFacts
+        : {...baseFacts, identity_constraints: identityConstraints});
+    }
     if (target.method === "route-outcome") return routing.record({...validateRouteOutcome(args), kind: "route_outcome"});
     if (target.method === "validate") {
       return inspectTaskPacket(args.packet);

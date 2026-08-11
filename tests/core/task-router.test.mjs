@@ -394,11 +394,11 @@ test("route admission binds exact digests, rejects partial or tampered packets, 
   assert.equal((await engine.admit({packet: {environment: packet.environment, dispatch: {}}})).legacy, true);
   await assert.rejects(
     engine.admit({packet: {environment: packet.environment, dispatch: {model_catalog_digest: plan.model_catalog_digest}}}),
-    (error) => error.code === "route_evidence_incomplete"
+    (error) => error.code === "route_evidence_incomplete" && error.next_route === null
   );
   await assert.rejects(
     engine.admit({packet: {...packet, dispatch: {...packet.dispatch, route_decision_digest: "f".repeat(64)}}}),
-    (error) => error.code === "route_decision_unknown" && error.next_route?.model === "claude-balanced"
+    (error) => error.code === "route_decision_unknown" && error.next_route === null
   );
   await assert.rejects(
     engine.admit({packet: {...packet, task_id: "different-packet"}}),

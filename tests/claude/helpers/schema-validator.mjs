@@ -4,7 +4,7 @@
 // snapshots against the frozen schemas with a small structural checker that
 // supports the keywords exercised by the repository's schema snapshot tests:
 // type, required, properties, additionalProperties:false, items, enum, const,
-// pattern, minLength, maxLength, minimum, maximum, minItems, allOf,
+// pattern, minLength, maxLength, minimum, maximum, minItems, allOf, anyOf,
 // if/then/else, not, and contains.
 
 import assert from "node:assert/strict";
@@ -63,6 +63,11 @@ export function collectSchemaErrors(schema, value, path = "$") {
     for (const entry of schema.allOf) {
       errors.push(...collectSchemaErrors(entry, value, path));
     }
+  }
+
+  if (Array.isArray(schema.anyOf)
+    && !schema.anyOf.some((entry) => collectSchemaErrors(entry, value, path).length === 0)) {
+    errors.push(`${path}: expected at least one schema in anyOf to match`);
   }
 
   if (schema.if && typeof schema.if === "object") {

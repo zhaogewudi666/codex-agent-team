@@ -2,6 +2,7 @@ import {createModelCatalog, routingDigest} from "./model-catalog.mjs";
 import {createQuotaCatalog} from "./quota-catalog.mjs";
 import {createRoutingEvidenceLedger} from "./evidence-ledger.mjs";
 import {createTaskRouter, freshWorkerProof} from "./task-router.mjs";
+import {identityAllowed, normalizeIdentityConstraints} from "./identity-constraints.mjs";
 
 const ROUTE_DIGEST_KEYS = Object.freeze([
   "model_catalog_digest",
@@ -92,6 +93,13 @@ export function createRoutingEngine({
   let latestPlan = null;
 
   const resolve = async (taskFacts = {}) => {
+    const identityConstraints = normalizeIdentityConstraints(taskFacts?.identity_constraints);
+    if (identityConstraints === null && Object.hasOwn(taskFacts, "identity_constraints")) {
+      const {identity_constraints: _ignored, ...unconstrainedFacts} = taskFacts;
+      taskFacts = unconstrainedFacts;
+    } else if (identityConstraints !== null) {
+      taskFacts = {...taskFacts, identity_constraints: identityConstraints};
+    }
     const invocationId = bounded(taskFacts.invocation_id) ?? `route-${clock.now()}`;
     const providerKeys = [...new Set([...Object.keys(modelAdapters), ...Object.keys(quotaAdapters)])]
       .filter((provider) => provider === "claude-code" || provider === "grok-build");
@@ -141,13 +149,14 @@ export function createRoutingEngine({
     }));
     const eligibleIds = eligibleRoutes.map(({provider, model}) => ({provider, model}));
     const decision = {
-      decision_version: 1,
+      decision_version: identityConstraints === null ? 1 : 2,
       invocation_id: invocationId,
       task_class: bounded(taskFacts.task_class) ?? "unknown",
       task_level: bounded(taskFacts.task_level) ?? "unknown",
       operation: bounded(taskFacts.operation) ?? "readonly",
       quality_floor: bounded(taskFacts.quality_floor) ?? "balanced",
       required_capabilities: (Array.isArray(taskFacts.required_capabilities) ? taskFacts.required_capabilities : []).slice(0, 32).map(String).sort(),
+      ...(identityConstraints === null ? {} : {identity_constraints: identityConstraints}),
       context_tokens: Number.isFinite(Number(taskFacts.context_tokens)) ? Math.max(0, Math.round(Number(taskFacts.context_tokens))) : 0,
       packet_binding: packetBinding(taskFacts),
       quota_reserve_override_digest: reserveOverride === null
@@ -198,6 +207,11 @@ export function createRoutingEngine({
     }
     latestPlan = {
       status: selected === null ? "unavailable" : "selected",
+      ...(identityConstraints !== null && selected === null ? {failure: {
+        kind: "capability",
+        code: "identity_constraint_unmatched",
+        retryability: "fresh_route_required"
+      }} : {}),
       selected: selected === null ? null : {...decision.selected},
       alternatives: structuredClone(decision.alternatives),
       rejections: structuredClone(routed.rejections),
@@ -214,9 +228,16 @@ export function createRoutingEngine({
     const currentCatalog = modelCatalog.snapshot();
     const retainedDigest = decision === null ? latestPlan?.route_decision_digest : routingDigest("route-decision", decision);
     const retainedEligible = retainedDigest ? eligibleByDecision.get(retainedDigest) ?? [] : [];
-    const candidates = [...retainedEligible, decision?.selected, ...(decision?.alternatives ?? []), latestPlan?.selected, ...(latestPlan?.alternatives ?? [])]
+    const identityConstraints = decision?.decision_version === 2
+      ? normalizeIdentityConstraints(decision.identity_constraints)
+      : null;
+    const latestCandidates = identityConstraints === null
+      ? [latestPlan?.selected, ...(latestPlan?.alternatives ?? [])]
+      : [];
+    const candidates = [...retainedEligible, decision?.selected, ...(decision?.alternatives ?? []), ...latestCandidates]
       .filter(Boolean);
     for (const candidate of candidates) {
+      if (!identityAllowed({provider: candidate.provider, model: candidate.model}, identityConstraints)) continue;
       const model = currentCatalog?.entries?.find((entry) => entry.provider === candidate.provider
         && entry.exact_model === candidate.model);
       if (!model?.selectable) continue;
@@ -237,7 +258,7 @@ export function createRoutingEngine({
         code: "route_evidence_incomplete",
         kind: "configuration",
         parameterKeys: evidence.missing.map((key) => `packet.dispatch.${key}`),
-        nextRoute: await nextRoute()
+        nextRoute: null
       });
     }
     const decision = decisions.get(evidence.values.route_decision_digest);
@@ -245,7 +266,7 @@ export function createRoutingEngine({
       throw new RoutingError("The route decision digest is unknown or stale.", {
         code: "route_decision_unknown",
         kind: "configuration",
-        nextRoute: await nextRoute()
+        nextRoute: null
       });
     }
     if (routingDigest("route-decision", decision) !== evidence.values.route_decision_digest) {
@@ -271,8 +292,14 @@ export function createRoutingEngine({
         nextRoute: await nextRoute(decision)
       });
     }
-    if (!decision.selected
-      || packet?.environment?.provider !== decision.selected.provider
+    if (!decision.selected) {
+      throw new RoutingError("The frozen route decision has no admitted identity.", {
+        code: "route_identity_unavailable",
+        kind: "capability",
+        nextRoute: await nextRoute(decision)
+      });
+    }
+    if (packet?.environment?.provider !== decision.selected.provider
       || packet?.environment?.model !== decision.selected.model
       || (packet?.environment?.operation && packet.environment.operation !== decision.operation)) {
       throw new RoutingError("The packet identity does not match the frozen route decision.", {

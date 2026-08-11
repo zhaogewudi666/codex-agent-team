@@ -1,4 +1,5 @@
 import {MAX_WORKER_PROOF_TTL_MS} from "./model-catalog.mjs";
+import {identityAllowed, normalizeIdentityConstraints} from "./identity-constraints.mjs";
 
 const TIER = Object.freeze({fast: 1, balanced: 2, frontier: 3});
 const EXTERNAL_PROVIDERS = new Set(["claude-code", "grok-build"]);
@@ -36,6 +37,7 @@ export const freshWorkerProof = (entry, clock) => {
 export function createTaskRouter({ledger = null, clock = {now: Date.now}} = {}) {
   return Object.freeze({
     resolve(taskFacts, {models = [], availability = []} = {}) {
+      const identityConstraints = normalizeIdentityConstraints(taskFacts?.identity_constraints);
       const required = new Set((Array.isArray(taskFacts?.required_capabilities) ? taskFacts.required_capabilities : []).slice(0, 32));
       const qualityFloor = Object.hasOwn(TIER, taskFacts?.quality_floor) ? taskFacts.quality_floor : "balanced";
       const minimumTier = TIER[qualityFloor];
@@ -71,6 +73,9 @@ export function createTaskRouter({ledger = null, clock = {now: Date.now}} = {}) 
         if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown")) reason = "provider_quota_exhausted";
         if (reason === null && quota.state === "probing") reason = "provider_quota_probing";
         if (reason === null && operation === "worker" && workerProof === null) reason = "model_unproven_for_write";
+        if (reason === null && !identityAllowed({provider: entry.provider, model: entry.exact_model}, identityConstraints)) {
+          reason = "identity_constraint_mismatch";
+        }
         if (reason !== null) {
           rejections.push({provider: entry.provider, model: entry.exact_model, reason});
           continue;
