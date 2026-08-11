@@ -11,7 +11,7 @@ const digest = (character) => character.repeat(64);
 function harness(failureStage = null, {
   processState = "idle",
   store,
-  provider = "claude",
+  provider = "claude-code",
   installedCandidate = null
 } = {}) {
   let installed = false;
@@ -66,7 +66,7 @@ function harness(failureStage = null, {
   return {coordinator, calls, oldIdentity};
 }
 
-for (const provider of ["claude", "grok"]) {
+for (const provider of ["claude-code", "grok-build"]) {
   test(`${provider} simulation reaches active only after all candidate validation`, async () => {
     const {coordinator, calls} = harness(null, {provider});
     await coordinator.prepare({invocationId: `prepare-${provider}`, providers: [provider]});
@@ -81,15 +81,15 @@ for (const provider of ["claude", "grok"]) {
 for (const failure of ["install", "help_protocol", "model", "canary"]) {
   test(`simulation rolls back exact old identity after ${failure} failure`, async () => {
     const {coordinator, calls} = harness(failure);
-    await coordinator.prepare({invocationId: `prepare-${failure}`, providers: ["claude"]});
-    const state = await coordinator.simulateUpdate({provider: "claude"});
+    await coordinator.prepare({invocationId: `prepare-${failure}`, providers: ["claude-code"]});
+    const state = await coordinator.simulateUpdate({provider: "claude-code"});
     assert.equal(state.status, "rolled_back");
     assert.equal(state.current_version, "1.0.0");
     assert.equal(state.current_identity_digest, digest("a"));
     assert.equal(state.failure_class, failure === "help_protocol" ? "help_protocol_failed" : `${failure}_failed`.replace("model_failed", "model_validation_failed"));
     assert.ok(calls.includes("rollback:1.0.0"));
     assert.ok(calls.includes("rollback_health:1.0.0"));
-    assert.equal(coordinator.activeLeaseCount("claude"), 0);
+    assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
     assert.equal(JSON.stringify(state).includes("secret"), false);
   });
 }
@@ -108,51 +108,51 @@ test("one-shot store failure rolls back and records sanitized state", async () =
     }
   };
   const {coordinator, calls} = harness("store", {store});
-  await coordinator.prepare({invocationId: "prepare-store", providers: ["claude"]});
-  const state = await coordinator.simulateUpdate({provider: "claude"});
+  await coordinator.prepare({invocationId: "prepare-store", providers: ["claude-code"]});
+  const state = await coordinator.simulateUpdate({provider: "claude-code"});
   assert.equal(state.status, "rolled_back");
   assert.equal(state.failure_class, "store_failed");
   assert.ok(calls.includes("rollback:1.0.0"));
   assert.ok(calls.includes("rollback_health:1.0.0"));
   assert.equal(JSON.stringify(state).includes("password"), false);
-  assert.equal(coordinator.activeLeaseCount("claude"), 0);
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
 });
 
 for (const externalState of ["unknown", "busy"]) {
   test(`external process ${externalState} fails closed before simulated install`, async () => {
     const {coordinator, calls} = harness(null, {processState: externalState});
-    await coordinator.prepare({invocationId: `prepare-${externalState}`, providers: ["claude"]});
-    const state = await coordinator.simulateUpdate({provider: "claude"});
+    await coordinator.prepare({invocationId: `prepare-${externalState}`, providers: ["claude-code"]});
+    const state = await coordinator.simulateUpdate({provider: "claude-code"});
     assert.equal(state.status, "adapter_update_required");
     assert.equal(state.failure_class, "external_process_unproven");
     assert.deepEqual(calls, []);
-    assert.equal(coordinator.activeLeaseCount("claude"), 0);
+    assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
   });
 }
 
 test("session lease blocks simulation before install", async () => {
   const {coordinator, calls} = harness();
-  const release = coordinator.acquireLease("claude", "session");
-  await assert.rejects(coordinator.simulateUpdate({provider: "claude"}), {code: "provider_busy"});
+  const release = coordinator.acquireLease("claude-code", "session");
+  await assert.rejects(coordinator.simulateUpdate({provider: "claude-code"}), {code: "provider_busy"});
   assert.deepEqual(calls, []);
   release();
 });
 
 test("simulation requires a prepared update-ready candidate", async () => {
   const {coordinator, calls} = harness();
-  const state = await coordinator.simulateUpdate({provider: "claude"});
+  const state = await coordinator.simulateUpdate({provider: "claude-code"});
   assert.equal(state.status, "adapter_update_required");
   assert.equal(state.failure_class, "provider_check_failed");
   assert.deepEqual(calls, []);
-  assert.equal(coordinator.activeLeaseCount("claude"), 0);
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
 });
 
 test("installed candidate must match the prepared version and identity", async () => {
   const {coordinator, calls} = harness(null, {
-    installedCandidate: {provider: "claude", version: "9.9.9", identity_digest: digest("c")}
+    installedCandidate: {provider: "claude-code", version: "9.9.9", identity_digest: digest("c")}
   });
-  await coordinator.prepare({invocationId: "candidate-drift", providers: ["claude"]});
-  const state = await coordinator.simulateUpdate({provider: "claude"});
+  await coordinator.prepare({invocationId: "candidate-drift", providers: ["claude-code"]});
+  const state = await coordinator.simulateUpdate({provider: "claude-code"});
   assert.equal(state.status, "rolled_back");
   assert.equal(state.failure_class, "activation_failed");
   assert.equal(calls.includes("help_protocol"), false);
@@ -161,9 +161,9 @@ test("installed candidate must match the prepared version and identity", async (
 
 test("rollback health failure remains adapter_update_required", async () => {
   const {coordinator} = harness("rollback_health");
-  await coordinator.prepare({invocationId: "rollback-health", providers: ["claude"]});
-  const state = await coordinator.simulateUpdate({provider: "claude"});
+  await coordinator.prepare({invocationId: "rollback-health", providers: ["claude-code"]});
+  const state = await coordinator.simulateUpdate({provider: "claude-code"});
   assert.equal(state.status, "adapter_update_required");
   assert.equal(state.failure_class, "rollback_failed");
-  assert.equal(coordinator.activeLeaseCount("claude"), 0);
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
 });

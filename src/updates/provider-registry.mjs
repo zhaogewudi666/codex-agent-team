@@ -2,6 +2,7 @@ import {execFile} from "node:child_process";
 import {createHash} from "node:crypto";
 import * as defaultFs from "node:fs/promises";
 import {isAbsolute} from "node:path";
+import {assertProviderKey} from "./provider-names.mjs";
 
 const VERSION_PATTERN = /\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/;
 const MAX_PROBE_BYTES = 256 * 1024;
@@ -110,8 +111,10 @@ export function createProviderRegistry({
   if (!providers || typeof providers !== "object") {
     throw registryError("invalid_provider_registry", "Provider definitions are required.");
   }
+  for (const provider of Object.keys(providers)) assertProviderKey(provider);
 
   async function inspect(provider) {
+    assertProviderKey(provider);
     const definition = providers[provider];
     if (!definition || typeof definition !== "object") {
       throw registryError("unknown_provider", "The requested provider is not registered.");

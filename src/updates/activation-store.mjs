@@ -2,6 +2,7 @@ import {randomUUID} from "node:crypto";
 import {mkdir, open, readFile, rename, unlink, writeFile} from "node:fs/promises";
 import {dirname} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
+import {assertProviderKey} from "./provider-names.mjs";
 
 const PUBLIC_FIELDS = Object.freeze([
   "provider",
@@ -23,7 +24,6 @@ const STATUSES = new Set([
   "active",
   "rolled_back"
 ]);
-const SAFE_PROVIDER = /^[a-z][a-z0-9_-]{0,63}$/;
 const SAFE_TOKEN = /^[a-z][a-z0-9_]{0,63}$/;
 const SAFE_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -40,9 +40,9 @@ function clone(value) {
 }
 
 function sanitizeState(provider, generation, state) {
+  assertProviderKey(provider);
   if (!state || typeof state !== "object"
     || state.provider !== provider
-    || !SAFE_PROVIDER.test(provider)
     || !STATUSES.has(state.status)
     || !Number.isInteger(generation)
     || generation < 0) {
@@ -73,6 +73,7 @@ function createCasBackend({readDocument, writeDocument, withTransaction = (opera
   return Object.freeze({
     read(provider) {
       return withLock(async () => {
+        assertProviderKey(provider);
         const document = await readDocument();
         const current = document.providers?.[provider] ?? null;
         if (current === null) return null;
@@ -81,9 +82,7 @@ function createCasBackend({readDocument, writeDocument, withTransaction = (opera
     },
     compareAndSwap(provider, expectedGeneration, state) {
       return withLock(() => withTransaction(async () => {
-        if (typeof provider !== "string" || provider.length === 0) {
-          throw storeError("invalid_provider", "A provider partition is required.");
-        }
+        assertProviderKey(provider);
         const document = await readDocument();
         const rawCurrent = document.providers?.[provider] ?? null;
         const current = rawCurrent === null

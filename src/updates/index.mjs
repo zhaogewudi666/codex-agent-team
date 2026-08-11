@@ -1,7 +1,8 @@
 export {
   createProviderGate,
   createSimulatedUpdateCoordinator,
-  createUpdateCoordinator
+  createUpdateCoordinator,
+  deriveUpdatePlan
 } from "./coordinator.mjs";
 export {
   createProviderRegistry,
@@ -11,3 +12,4 @@ export {
   createJsonActivationStore,
   createMemoryActivationStore
 } from "./activation-store.mjs";
+export {PROVIDER_KEYS} from "./provider-names.mjs";

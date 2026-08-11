@@ -15,7 +15,7 @@ test("fake bootstrap finishes update simulation before launch", async () => {
   const report = await runBootstrap({
     mode: "test-simulation",
     permit: TEST_SIMULATION_PERMIT,
-    providers: ["claude", "grok"],
+    providers: ["claude-code", "grok-build"],
     coordinator: {
       simulateUpdate: async ({provider}) => {
         events.push(`update:${provider}`);
@@ -27,7 +27,7 @@ test("fake bootstrap finishes update simulation before launch", async () => {
       return {launched: true};
     }
   });
-  assert.deepEqual(events, ["update:claude", "update:grok", "launch"]);
+  assert.deepEqual(events, ["update:claude-code", "update:grok-build", "launch"]);
   assert.equal(report.status, "launched");
 });
 
@@ -46,16 +46,16 @@ for (const mode of ["production", "desktop"]) {
 
 test("memory store partitions providers and enforces generation CAS", async () => {
   const store = createMemoryActivationStore();
-  const claude = await store.compareAndSwap("claude", 0, {
-    provider: "claude",
+  const claude = await store.compareAndSwap("claude-code", 0, {
+    provider: "claude-code",
     status: "current",
     current_version: "1",
     current_identity_digest: "a".repeat(64),
     stage: "checked",
     failure_class: null
   });
-  const grok = await store.compareAndSwap("grok", 0, {
-    provider: "grok",
+  const grok = await store.compareAndSwap("grok-build", 0, {
+    provider: "grok-build",
     status: "current",
     current_version: "2",
     current_identity_digest: "b".repeat(64),
@@ -64,26 +64,18 @@ test("memory store partitions providers and enforces generation CAS", async () =
   });
   assert.equal(claude.generation, 1);
   assert.equal(grok.generation, 1);
-  await assert.rejects(store.compareAndSwap("claude", 0, claude), {code: "generation_conflict"});
-  assert.equal((await store.read("grok")).current_version, "2");
+  await assert.rejects(store.compareAndSwap("claude-code", 0, claude), {code: "generation_conflict"});
+  assert.equal((await store.read("grok-build")).current_version, "2");
 
-  const grokBuild = await store.compareAndSwap("grok-build", 0, {
-    provider: "grok-build",
-    status: "current",
-    current_version: "2",
-    current_identity_digest: "b".repeat(64),
-    stage: "checked",
-    failure_class: null
-  });
-  assert.equal(grokBuild.provider, "grok-build");
+  await assert.rejects(store.read("grok"), {code: "invalid_provider"});
 });
 
 test("atomic JSON store persists only bounded public update state", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-team-update-store-"));
   const filePath = join(directory, "state.json");
   const store = createJsonActivationStore({filePath});
-  await store.compareAndSwap("claude", 0, {
-    provider: "claude",
+  await store.compareAndSwap("claude-code", 0, {
+    provider: "claude-code",
     status: "update_ready",
     current_version: "1",
     current_identity_digest: "a".repeat(64),
@@ -97,13 +89,13 @@ test("atomic JSON store persists only bounded public update state", async () => 
   });
   const text = await readFile(filePath, "utf8");
   const parsed = JSON.parse(text);
-  assert.equal(parsed.providers.claude.generation, 1);
+  assert.equal(parsed.providers["claude-code"].generation, 1);
   assert.equal(text.includes("private"), false);
   assert.equal(text.includes("secret"), false);
   assert.equal(text.includes("argv"), false);
 
   const reopened = createJsonActivationStore({filePath});
-  assert.equal((await reopened.read("claude")).candidate_version, "2");
+  assert.equal((await reopened.read("claude-code")).candidate_version, "2");
 });
 
 test("independent JSON store instances preserve generation CAS", async () => {
@@ -112,7 +104,7 @@ test("independent JSON store instances preserve generation CAS", async () => {
   const first = createJsonActivationStore({filePath});
   const second = createJsonActivationStore({filePath});
   const state = {
-    provider: "claude",
+    provider: "claude-code",
     status: "current",
     current_version: "1",
     current_identity_digest: "a".repeat(64),
@@ -120,8 +112,8 @@ test("independent JSON store instances preserve generation CAS", async () => {
     failure_class: null
   };
   const results = await Promise.allSettled([
-    first.compareAndSwap("claude", 0, state),
-    second.compareAndSwap("claude", 0, state)
+    first.compareAndSwap("claude-code", 0, state),
+    second.compareAndSwap("claude-code", 0, state)
   ]);
   assert.equal(results.filter((item) => item.status === "fulfilled").length, 1);
   assert.equal(results.filter((item) => item.status === "rejected" && item.reason.code === "generation_conflict").length, 1);
@@ -131,8 +123,8 @@ test("activation stores never return unbounded private fields", async () => {
   const store = createMemoryActivationStore({
     version: 1,
     providers: {
-      claude: {
-        provider: "claude",
+      "claude-code": {
+        provider: "claude-code",
         generation: 1,
         status: "current",
         current_version: "1",
@@ -144,7 +136,7 @@ test("activation stores never return unbounded private fields", async () => {
       }
     }
   });
-  const state = await store.read("claude");
+  const state = await store.read("claude-code");
   assert.equal("executable_path" in state, false);
   assert.equal("output" in state, false);
 });

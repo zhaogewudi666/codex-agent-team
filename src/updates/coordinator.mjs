@@ -1,8 +1,10 @@
 import {randomUUID} from "node:crypto";
+import {assertProviderKey, normalizeProviderKeys, PROVIDER_KEYS} from "./provider-names.mjs";
 
 const CHECK_STATUSES = new Set(["current", "update_ready", "adapter_update_required"]);
 const FAILURE_CLASSES = new Set([
   "provider_check_failed",
+  "provider_check_unconfigured",
   "provider_busy",
   "external_process_unproven",
   "install_failed",
@@ -72,9 +74,11 @@ function createCore({
   if (!store || typeof store.read !== "function" || typeof store.compareAndSwap !== "function") {
     throw coordinatorError("invalid_store", "A provider activation store is required.");
   }
-  if (typeof checkUpdate !== "function") {
-    throw coordinatorError("invalid_checker", "A check-only provider update checker is required.");
-  }
+  const configuredCheckUpdate = typeof checkUpdate === "function"
+    ? checkUpdate
+    : async () => {
+      throw coordinatorError("provider_check_unconfigured", "A provider update checker is not configured.");
+    };
 
   const invocations = new Map();
   const invocationProviderChecks = new Map();
@@ -117,7 +121,7 @@ function createCore({
     });
     try {
       return await Promise.race([
-        Promise.resolve().then(() => checkUpdate({...payload, signal: controller.signal})),
+        Promise.resolve().then(() => configuredCheckUpdate({...payload, signal: controller.signal})),
         timeout
       ]);
     } finally {
@@ -126,6 +130,7 @@ function createCore({
   }
 
   function leaseState(provider) {
+    assertProviderKey(provider);
     let state = leases.get(provider);
     if (!state) {
       state = {session: new Set(), probe: new Set(), update: new Set()};
@@ -140,6 +145,7 @@ function createCore({
   }
 
   function acquireLease(provider, kind) {
+    assertProviderKey(provider);
     if (!new Set(["session", "probe", "update"]).has(kind)) {
       throw coordinatorError("invalid_lease", "Unknown provider lease kind.");
     }
@@ -161,25 +167,38 @@ function createCore({
   }
 
   async function writeState(provider, next) {
+    assertProviderKey(provider);
     const current = await store.read(provider);
     return store.compareAndSwap(provider, current?.generation ?? 0, next);
   }
 
   async function recordCheck(provider) {
+    assertProviderKey(provider);
     let release;
     try {
-      release = acquireLease(provider, "update");
+      release = acquireLease(provider, "probe");
     } catch (error) {
+      if (error?.code !== "provider_busy") throw error;
       const previous = await store.read(provider);
       if (previous) {
         return writeState(provider, {
           ...previous,
-          status: "adapter_update_required",
-          stage: "lease_blocked",
+          status: "check_failed",
+          stage: "deferred",
           failure_class: "provider_busy"
         });
       }
-      throw error;
+      return Object.freeze({
+        provider,
+        generation: 0,
+        status: "check_failed",
+        current_version: null,
+        current_identity_digest: null,
+        candidate_version: null,
+        candidate_identity_digest: null,
+        stage: "deferred",
+        failure_class: "provider_busy"
+      });
     }
     try {
       const identity = identityView(await registry.inspect(provider), provider);
@@ -205,11 +224,12 @@ function createCore({
       let check;
       try {
         check = await runBoundedCheck({provider, identity: {...identity}, mode: "check_only"});
-      } catch {
+      } catch (error) {
+        const unconfigured = error?.code === "provider_check_unconfigured";
         return writeState(provider, stateForIdentity(identity, {
           status: "check_failed",
-          stage: "check_failed",
-          failure_class: "provider_check_failed"
+          stage: unconfigured ? "checker_unconfigured" : "check_failed",
+          failure_class: unconfigured ? "provider_check_unconfigured" : "provider_check_failed"
         }));
       }
       if (!check || !CHECK_STATUSES.has(check.status)) {
@@ -250,10 +270,12 @@ function createCore({
     if (typeof invocationId !== "string" || invocationId.length === 0) {
       return Promise.reject(coordinatorError("invalid_invocation", "A stable invocation identifier is required."));
     }
-    if (!Array.isArray(providers) || providers.length === 0 || providers.some((item) => typeof item !== "string")) {
-      return Promise.reject(coordinatorError("invalid_providers", "At least one provider is required."));
+    let normalizedProviders;
+    try {
+      normalizedProviders = normalizeProviderKeys(providers);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    const normalizedProviders = [...new Set(providers)].sort();
     let invocationRecord;
     try {
       invocationRecord = touchInvocation(invocationId);
@@ -282,7 +304,7 @@ function createCore({
             result[provider] = {
               provider,
               generation: 0,
-              status: "adapter_update_required",
+              status: "check_failed",
               current_version: null,
               current_identity_digest: null,
               candidate_version: null,
@@ -303,8 +325,20 @@ function createCore({
   }
 
   async function assertFreshIdentity(provider) {
+    assertProviderKey(provider);
+    let expected = expectedIdentities.get(provider);
+    if (!expected) {
+      const persistent = await store.read(provider);
+      if (persistent?.current_version && persistent?.current_identity_digest) {
+        expected = {
+          provider,
+          version: persistent.current_version,
+          identity_digest: persistent.current_identity_digest
+        };
+        expectedIdentities.set(provider, expected);
+      }
+    }
     const identity = identityView(await registry.inspect(provider), provider);
-    const expected = expectedIdentities.get(provider);
     if (expected && (identity.identity_digest !== expected.identity_digest || identity.version !== expected.version)) {
       throw coordinatorError("identity_drift", "Provider identity changed after update preparation.");
     }
@@ -312,12 +346,28 @@ function createCore({
     return identity;
   }
 
+  async function status({providers = PROVIDER_KEYS} = {}) {
+    const normalizedProviders = normalizeProviderKeys(providers);
+    const states = {};
+    for (const provider of normalizedProviders) states[provider] = await store.read(provider);
+    return Object.freeze(states);
+  }
+
+  function plan({states} = {}) {
+    return deriveUpdatePlan(states);
+  }
+
   const publicCoordinator = {
     prepare,
+    status,
+    plan,
     acquireLease,
     activeLeaseCount,
     assertFreshIdentity,
-    readState: (provider) => store.read(provider)
+    readState: (provider) => {
+      assertProviderKey(provider);
+      return store.read(provider);
+    }
   };
 
   if (simulation === null) return Object.freeze(publicCoordinator);
@@ -465,6 +515,7 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
   if (typeof providerName !== "string" || !provider || !coordinator) {
     throw coordinatorError("invalid_provider_gate", "Provider gate configuration is incomplete.");
   }
+  assertProviderKey(providerName);
   const sessionReleases = new Map();
 
   const requireMethod = (name) => {
@@ -520,6 +571,27 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
     send: (request) => requireMethod("send")(request),
     cancel: (request) => requireMethod("cancel")(request),
     close,
-    health
+    health,
+    list: (request) => requireMethod("list")(request)
   });
+}
+
+export function deriveUpdatePlan(states) {
+  if (!states || typeof states !== "object" || Array.isArray(states)) {
+    throw coordinatorError("invalid_update_states", "Provider update states are required.");
+  }
+  const providers = {};
+  for (const provider of PROVIDER_KEYS) {
+    const state = states[provider] ?? null;
+    let action = "none";
+    let reason = "identity_unproven";
+    if (state) {
+      reason = state.status;
+      if (state.status === "update_ready") action = "review_update";
+      else if (state.status === "check_failed") action = "retry_check";
+      else if (state.status === "adapter_update_required") action = "block_new_session";
+    }
+    providers[provider] = Object.freeze({action, reason});
+  }
+  return Object.freeze({activation: "disabled", providers: Object.freeze(providers)});
 }
