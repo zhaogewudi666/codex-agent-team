@@ -26,7 +26,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, reportProcessExit = true, onRequest = null} = {}) {
+function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, reportProcessExit = true, onStart = null, onRequest = null} = {}) {
   const calls = [];
   const promptQueue = prompts ?? [prompt];
   let promptIndex = 0;
@@ -35,6 +35,7 @@ function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPr
     providerVersion: "1.2.3",
     async start(options) {
       calls.push(["start", options]);
+      onStart?.(options);
     },
     async request(method, params, timeoutMs) {
       calls.push([method, params, timeoutMs]);
@@ -122,6 +123,13 @@ function createProvider(fake, overrides = {}) {
     probeBinary: async () => ({version: "1.2.3"}),
     verifyLinkedWorktree: async () => true,
     worktreeObserverFactory: observerDouble({changed: false}),
+    nativeContinuationProof: ({provider, provider_version, model, protocol}) => ({
+      provider,
+      provider_version,
+      model,
+      protocol,
+      same_session_send: true
+    }),
     randomId: () => "public-session",
     env: {PATH: "/usr/bin", HOME: "/tmp", GROK_MCP_CONFIG: "/private/mcp.json", GROK_MODEL: "wrong-model"},
     ...overrides
@@ -687,6 +695,119 @@ test("collaborative Grok uses the remaining immutable deadline and times out whi
   assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
 });
 
+test("Grok arms one immutable deadline before handshake and spends it across every request", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock(1_000);
+  let timerWasArmedAtInitialize = false;
+  const fake = fakeTransportFactory({
+    onStart() {
+      clock.elapse(2_000);
+    },
+    onRequest(method) {
+      if (method === "initialize") timerWasArmedAtInitialize = clock.pending() === 1;
+      if (method === "initialize") clock.elapse(4_000);
+      if (method === "authenticate") clock.elapse(5_000);
+      if (method === "session/new") clock.elapse(6_000);
+    }
+  });
+  const provider = createProvider(fake, {clock});
+  const packet = collaborativeGrokPacket(cwd);
+  packet.budget.timeout_seconds = 30;
+
+  await provider.spawn({packet, operation: "readonly"});
+
+  assert.equal(timerWasArmedAtInitialize, true);
+  assert.deepEqual(
+    fake.calls
+      .filter(([method]) => ["initialize", "authenticate", "session/new", "session/prompt"].includes(method))
+      .map(([method, , timeoutMs]) => [method, timeoutMs]),
+    [
+      ["initialize", 28_000],
+      ["authenticate", 24_000],
+      ["session/new", 19_000],
+      ["session/prompt", 13_000]
+    ]
+  );
+});
+
+test("elapsed immutable deadline beats a prompt result before the timer callback runs", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock();
+  const fake = fakeTransportFactory({responseOnPrompt: "must-not-be-accepted"});
+  const provider = createProvider(fake, {clock});
+  const packet = collaborativeGrokPacket(cwd);
+  packet.budget.timeout_seconds = 30;
+  const started = await provider.spawn({packet, operation: "readonly"});
+
+  clock.elapse(30_000);
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: started.session_id});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.accepted, false);
+  assert.equal(failed.error.failure_reason, "budget_timeout");
+  assert.notEqual(failed.turn.response_sha256, createHash("sha256").update("must-not-be-accepted").digest("hex"));
+});
+
+test("collaborative Grok requires an exact factory proof before advertising or sending continuation", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {
+    nativeContinuationProof: () => ({
+      provider: "grok-build",
+      provider_version: "different-version",
+      model: "grok-4.5",
+      protocol: "acp",
+      same_session_send: true
+    })
+  });
+  const packet = collaborativeGrokPacket(cwd);
+  const started = await provider.spawn({
+    packet,
+    operation: "readonly",
+    nativeContinuationProof: {
+      provider: "grok-build",
+      provider_version: "1.2.3",
+      model: "grok-4.5",
+      protocol: "acp",
+      same_session_send: true
+    }
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const boundary = await provider.poll({session_id: started.session_id});
+  assert.equal(boundary.turn.state, "awaiting_input");
+  assert.equal(boundary.continuable, false);
+  await assert.rejects(
+    provider.send({session_id: started.session_id, message: "Packet data cannot mint proof."}),
+    (error) => error.kind === "capability" && error.code === "continuation_unavailable"
+  );
+});
+
+test("collaborative Grok continuation requires a live retained transport", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  fake.transport.processExited = true;
+
+  const boundary = await provider.poll({session_id: started.session_id});
+  assert.equal(boundary.turn.state, "awaiting_input");
+  assert.equal(boundary.continuable, false);
+  await assert.rejects(
+    provider.send({session_id: started.session_id, message: "A dead transport cannot continue."}),
+    (error) => error.kind === "capability" && error.code === "continuation_unavailable"
+  );
+});
+
 test("an elapsed Grok deadline wins a simultaneous boundary close before its timer callback", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
@@ -783,6 +904,95 @@ test("provider-wide shutdown cancels an awaiting-input Grok session and finalize
   assert.deepEqual(observerCalls, ["baseline", "final"]);
   assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
   assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+});
+
+test("provider-wide shutdown latches before cleanup and rejects concurrent spawn and send", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  const fake = fakeTransportFactory();
+  const originalClose = fake.transport.close.bind(fake.transport);
+  fake.transport.close = async (options) => {
+    closeStarted.resolve();
+    await releaseClose.promise;
+    return originalClose(options);
+  };
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const shutdown = provider.close();
+  await closeStarted.promise;
+  await assert.rejects(
+    provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"}),
+    (error) => error.kind === "capability" && error.code === "adapter_shutdown"
+  );
+  await assert.rejects(
+    provider.send({session_id: started.session_id, message: "Must not race shutdown."}),
+    (error) => error.kind === "capability" && error.code === "adapter_shutdown"
+  );
+
+  releaseClose.resolve();
+  assert.deepEqual(await shutdown, {closed: true});
+  await assert.rejects(
+    provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"}),
+    (error) => error.kind === "capability" && error.code === "adapter_shutdown"
+  );
+});
+
+test("provider-wide shutdown attempts every transport and throws the first sanitized close failure", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const first = fakeTransportFactory();
+  const second = fakeTransportFactory();
+  first.transport.close = async (options) => {
+    first.calls.push(["close", options]);
+    throw new Error("transport failed token=first-secret");
+  };
+  const transports = [first.transport, second.transport];
+  let nextId = 0;
+  const provider = createGrokProvider({
+    buildInfo,
+    binary: "/opt/grok/bin/grok",
+    model: "grok-4.5",
+    createTransport: () => transports.shift(),
+    probeBinary: async () => ({version: "1.2.3"}),
+    verifyLinkedWorktree: async () => true,
+    worktreeObserverFactory: observerDouble({changed: false}),
+    randomId: () => `public-session-${++nextId}`,
+    env: {PATH: "/usr/bin", HOME: "/tmp"}
+  });
+  await provider.spawn({operation: "readonly", task: "First", cwd, model: "grok-4.5"});
+  await provider.spawn({operation: "readonly", task: "Second", cwd, model: "grok-4.5"});
+
+  await assert.rejects(
+    provider.close(),
+    (error) => error.failure_reason === "transport"
+      && error.method === "close"
+      && !error.message.includes("first-secret")
+  );
+  assert.equal(first.calls.filter(([method]) => method === "close").length, 1);
+  assert.equal(second.calls.filter(([method]) => method === "close").length, 1);
+  assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("readonly completion fails closed when transport quiescence is unproved", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory({reportProcessExit: false});
+  const provider = createProvider(fake);
+  await provider.spawn({operation: "readonly", task: "Inspect", cwd, model: "grok-4.5"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failed = await provider.poll({session_id: "public-session"});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.provider_status, "failed");
+  assert.equal(failed.accepted, false);
+  assert.equal(failed.error.failure_reason, "transport");
+  assert.equal(failed.error.method, "close");
 });
 
 test("closing an accepted worker preserves a contract-valid completed terminal snapshot", async (t) => {

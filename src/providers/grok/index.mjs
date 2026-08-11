@@ -2,6 +2,7 @@ import {execFile, spawn} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {stat, realpath} from "node:fs/promises";
 import {basename, dirname, isAbsolute, relative, resolve} from "node:path";
+import {performance} from "node:perf_hooks";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
 import {computePacketDigest, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, resolveTurnPolicy, validateTaskPacket} from "../../contract/index.mjs";
@@ -47,7 +48,7 @@ const OUTPUT_SECRET_KEY_LITERALS = Object.freeze([
   "password", "cookie", "token"
 ]);
 const DEFAULT_CLOCK = Object.freeze({
-  now: () => Date.now(),
+  now: () => performance.now(),
   setTimeout: (callback, delay) => setTimeout(callback, delay),
   clearTimeout: (timer) => clearTimeout(timer)
 });
@@ -697,12 +698,7 @@ function createSnapshot(session, {compact = false, pollOutcome = null, events = 
   if (!PUBLIC_STATUSES.has(session.status)) throw new Error(`Invalid internal status: ${session.status}`);
   if (!PUBLIC_STATUSES.has(session.providerStatus)) throw new Error(`Invalid provider status: ${session.providerStatus}`);
   const terminal = terminalStatus(session.status) || terminalStatus(session.providerStatus);
-  const continuable = !terminal
-    && session.turnPolicy.allow_same_session_send
-    && session.turnRecord?.state === "awaiting_input"
-    && session.turnRecord.turns_remaining > 0
-    && session.conclusion === null
-    && session.deadlineAtMs > session.clock.now();
+  const continuable = nativeContinuationAvailable(session);
   const snapshot = {
     session_id: session.id,
     status: session.status,
@@ -969,6 +965,29 @@ function remainingDeadlineMs(session) {
   return Math.max(0, session.deadlineAtMs - session.clock.now());
 }
 
+function nativeContinuationAvailable(session) {
+  const proof = session.nativeContinuationProof;
+  return session.status === "running"
+    && session.providerStatus === "running"
+    && session.turnPolicy.allow_same_session_send
+    && session.turnRecord?.state === "awaiting_input"
+    && session.turnRecord.turns_remaining > 0
+    && session.conclusion === null
+    && !session.finalizing
+    && !session.released
+    && typeof session.nativeSessionId === "string"
+    && session.nativeSessionId.length > 0
+    && proof?.provider === PROVIDER
+    && proof?.provider_version === session.providerVersion
+    && proof?.model === session.model
+    && proof?.protocol === PROTOCOL
+    && proof?.same_session_send === true
+    && session.transportClosed === false
+    && session.transport?.closed !== true
+    && session.transport?.processExited === false
+    && remainingDeadlineMs(session) > 0;
+}
+
 function clearDeadlineTimer(session) {
   if (session.deadlineTimer === null) return;
   session.clock.clearTimeout(session.deadlineTimer);
@@ -1035,11 +1054,24 @@ function armSessionDeadline(session) {
   session.deadlineTimer?.unref?.();
 }
 
+function requestWithinDeadline(session, method, params) {
+  const remaining = remainingDeadlineMs(session);
+  if (remaining === 0) {
+    expireSessionDeadline(session);
+    throw session.error;
+  }
+  return session.transport.request(method, params, Math.max(1, remaining));
+}
+
 function finishPromptTurn(session, turnIndex, result) {
   if (session.conclusion !== null || session.finalizing
     || terminalStatus(session.providerStatus)
     || session.turnRecord?.index !== turnIndex
     || session.turnRecord.state !== "open") {
+    return;
+  }
+  if (remainingDeadlineMs(session) === 0) {
+    expireSessionDeadline(session);
     return;
   }
   flushOutput(session, {final: true});
@@ -1162,11 +1194,37 @@ async function finalizeSession(session) {
     if (session.providerStatus === "failed" || session.providerStatus === "cancelled") {
       requestSessionCancel(session);
     }
+    let quiescenceFailure = null;
     if (!session.transportClosed) {
-      await session.transport.close({graceful: session.conclusion === "close"}).catch(() => {});
-      session.transportClosed = true;
+      try {
+        await session.transport.close({graceful: session.conclusion === "close"});
+        if (session.transport.processExited !== true) {
+          throw new GrokProviderError("Grok transport quiescence could not be proven.", {
+            kind: "provider",
+            code: "transport_error",
+            method: "close",
+            remediation: "Start a fresh packet-bound session after the Grok process has exited."
+          });
+        }
+        session.transportClosed = true;
+      } catch (error) {
+        quiescenceFailure = error instanceof GrokProviderError && error.code === "transport_error"
+          ? error
+          : new GrokProviderError("Grok transport close failed.", {
+            kind: "provider",
+            code: "transport_error",
+            method: "close",
+            remediation: "Start a fresh packet-bound session after the Grok process has exited.",
+            diagnosticText: error?.message || error
+          });
+        session.finalizationError ??= quiescenceFailure;
+        session.error = quiescenceFailure;
+        setProviderStatus(session, "failed");
+      }
     }
-    const quiescent = session.transport.processExited === true;
+    const quiescent = quiescenceFailure === null
+      && session.transportClosed === true
+      && session.transport.processExited === true;
 
     if (session.operation !== "worker") {
       const resolved = resolveTerminalIntake({
@@ -1337,10 +1395,52 @@ export function createGrokProvider(options = {}) {
   const randomId = options.randomId || randomUUID;
   const configuredNativeCanaryCwd = options.nativeCanaryCwd || null;
   const nativeTimeoutSeconds = Math.min(Math.max(Number(options.nativeTimeoutSeconds || 180), 30), 1800);
+  const nativeContinuationProofFactory = typeof options.nativeContinuationProof === "function"
+    ? options.nativeContinuationProof
+    : null;
   const clock = options.clock || DEFAULT_CLOCK;
   const sessions = new Map();
   const released = new Set();
   let providerVersion = options.providerVersion || "unknown";
+  let shutdownLatched = false;
+  let shutdownPromise = null;
+
+  function adapterShutdownError() {
+    return new GrokProviderError("The Grok adapter is permanently shut down.", {
+      kind: "capability",
+      code: "adapter_shutdown",
+      remediation: "Create a new Grok provider instance before starting more work."
+    });
+  }
+
+  function assertAdapterOpen() {
+    if (shutdownLatched) throw adapterShutdownError();
+  }
+
+  async function resolveNativeContinuationProof(session) {
+    if (nativeContinuationProofFactory === null || !session.turnPolicy.allow_same_session_send) return null;
+    const candidate = await nativeContinuationProofFactory({
+      provider: PROVIDER,
+      provider_version: session.providerVersion,
+      model: session.model,
+      protocol: PROTOCOL
+    });
+    if (!candidate || typeof candidate !== "object") return null;
+    if (candidate.provider !== PROVIDER
+      || candidate.provider_version !== session.providerVersion
+      || candidate.model !== session.model
+      || candidate.protocol !== PROTOCOL
+      || candidate.same_session_send !== true) {
+      return null;
+    }
+    return Object.freeze({
+      provider: PROVIDER,
+      provider_version: session.providerVersion,
+      model: session.model,
+      protocol: PROTOCOL,
+      same_session_send: true
+    });
+  }
 
   function getSession(request) {
     const id = assertText(request?.session_id, "session_id");
@@ -1513,13 +1613,16 @@ export function createGrokProvider(options = {}) {
     },
 
     async spawn(request) {
+      assertAdapterOpen();
       const validated = await validateSpawn(request || {});
+      assertAdapterOpen();
       try {
         const observed = await probeBinary(binary);
         providerVersion = clean(observed?.version || providerVersion, 500);
       } catch (error) {
         throw typedError(error, {kind: "configuration", remediation: "Install and authenticate the exact official Grok CLI build."});
       }
+      assertAdapterOpen();
       const id = randomId();
       const timeoutSeconds = Math.min(Math.max(Number(request.timeout_seconds || request.packet?.budget?.timeout_seconds || 600), 30), 1800);
       const runtimeLimits = resolvePacketRuntimeLimits(request.packet);
@@ -1555,6 +1658,7 @@ export function createGrokProvider(options = {}) {
         observer,
         observationPromise: null,
         finalizationPromise: null,
+        finalizationError: null,
         finalizing: false,
         conclusion: null,
         cancelSent: false,
@@ -1574,7 +1678,7 @@ export function createGrokProvider(options = {}) {
         continuation: request.packet?.budget?.continuation ?? "poll",
         handoff: null,
         nativeSessionId: null,
-        nativeContinuationProven: false,
+        nativeContinuationProof: null,
         status: "starting",
         providerStatus: "starting",
         intakeStatus: validated.operation === "worker" ? "pending" : "not_applicable",
@@ -1598,6 +1702,7 @@ export function createGrokProvider(options = {}) {
         redactionQuarantine: null,
         released: false
       };
+      assertAdapterOpen();
       sessions.set(id, session);
       transport.onUpdate((update) => {
         if (session.released || session.finalizing
@@ -1649,6 +1754,7 @@ export function createGrokProvider(options = {}) {
           failSession(session, error, {reason: "permission"});
         }
       });
+      armSessionDeadline(session);
       try {
         const sandbox = validated.operation === "worker" ? "workspace" : "read-only";
         await transport.start({
@@ -1657,21 +1763,31 @@ export function createGrokProvider(options = {}) {
           cwd: validated.processCwd,
           env: childEnvironment
         });
-        const initialized = await transport.request("initialize", {protocolVersion: 1, clientCapabilities: {}} , 30_000);
+        assertAdapterOpen();
+        const initialized = await requestWithinDeadline(session, "initialize", {protocolVersion: 1, clientCapabilities: {}});
+        assertAdapterOpen();
         const cachedToken = initialized?.authMethods?.find((method) => method.id === "cached_token");
-        if (cachedToken) await transport.request("authenticate", {methodId: "cached_token"}, 30_000);
-        const nativeSession = await transport.request("session/new", {
+        if (cachedToken) {
+          await requestWithinDeadline(session, "authenticate", {methodId: "cached_token"});
+          assertAdapterOpen();
+        }
+        const nativeSession = await requestWithinDeadline(session, "session/new", {
           cwd: validated.processCwd,
           mcpServers: acpRepoMcpServers(validated.processCwd, validated.operation === "worker"),
           _meta: {rules: validated.operation === "worker"
             ? "Work only in the confirmed linked worktree and owned paths. Do not commit, merge, push, publish, or deploy. Native subagents may be used only when they inherit this exact task packet, sandbox, and ownership boundary."
             : "Read only. Do not modify files, publish, or deploy. Native subagents may be used only when they inherit this exact task packet and read-only sandbox."}
-        }, 30_000);
+        });
+        assertAdapterOpen();
         if (!nativeSession?.sessionId) throw new GrokProviderError("Grok ACP did not return a sessionId.", {kind: "protocol", method: "session/new"});
         session.nativeSessionId = nativeSession.sessionId;
-        session.nativeContinuationProven = true;
         session.providerVersion = transport.providerVersion || providerVersion;
-        armSessionDeadline(session);
+        session.nativeContinuationProof = await resolveNativeContinuationProof(session);
+        assertAdapterOpen();
+        if (remainingDeadlineMs(session) === 0) {
+          expireSessionDeadline(session);
+          throw session.error;
+        }
         startPromptTurn(session, taskBriefing(validated, request.packet));
         return createSnapshot(session);
       } catch (error) {
@@ -1679,7 +1795,9 @@ export function createGrokProvider(options = {}) {
         if (session) clearDeadlineTimer(session);
         if (session) releaseSession(session);
         await transport.close().catch(() => {});
-        throw typedError(error, {kind: "protocol", method: error?.method || "initialize"});
+        throw shutdownLatched
+          ? adapterShutdownError()
+          : typedError(error, {kind: "protocol", method: error?.method || "initialize"});
       }
     },
 
@@ -1703,6 +1821,7 @@ export function createGrokProvider(options = {}) {
     },
 
     async send(request) {
+      assertAdapterOpen();
       const session = getSession(request);
       const message = validateFollowupMessage(request?.message, session.turnPolicy.followup_message_bytes_max);
       if (terminalStatus(session.providerStatus) || terminalStatus(session.status)
@@ -1727,7 +1846,7 @@ export function createGrokProvider(options = {}) {
           parameterKeys: ["session_id"]
         });
       }
-      if (!session.nativeContinuationProven || !session.nativeSessionId || session.transportClosed) {
+      if (!nativeContinuationAvailable(session)) {
         throw new GrokProviderError("The retained Grok transport cannot prove native continuation.", {
           kind: "capability",
           code: "continuation_unavailable",
@@ -1764,34 +1883,34 @@ export function createGrokProvider(options = {}) {
 
     async close(request = null) {
       if (!request) {
-        const failures = [];
-        for (const session of sessions.values()) {
-          if (!terminalStatus(session.providerStatus) && !terminalStatus(session.status) && !session.finalizing) {
-            if (claimConclusion(session, "shutdown")) {
-              session.error = null;
-              setProviderStatus(session, "cancelled");
-            }
-          }
-          beginFinalization(session);
-          try {
-            await settleObservation(session);
-          } catch (error) {
-            failures.push(error);
-          }
-          if (!session.transportClosed) {
+        if (shutdownPromise !== null) return shutdownPromise;
+        shutdownLatched = true;
+        const retained = [...sessions.values()];
+        shutdownPromise = (async () => {
+          const outcomes = await Promise.all(retained.map(async (session) => {
             try {
-              await session.transport.close();
-              session.transportClosed = true;
+              if (!terminalStatus(session.providerStatus) && !terminalStatus(session.status) && !session.finalizing) {
+                if (claimConclusion(session, "shutdown")) {
+                  session.error = null;
+                  setProviderStatus(session, "cancelled");
+                }
+              }
+              beginFinalization(session);
+              await settleObservation(session);
+              return session.finalizationError;
             } catch (error) {
-              failures.push(error);
+              return typedError(error, {kind: "provider", method: "close"});
+            } finally {
+              releaseSession(session);
+              released.add(session.id);
             }
-          }
-          releaseSession(session);
-          released.add(session.id);
-        }
-        sessions.clear();
-        if (failures.length > 0) throw typedError(failures[0], {kind: "provider", method: "close"});
-        return {closed: true};
+          }));
+          sessions.clear();
+          const failure = outcomes.find((outcome) => outcome !== null);
+          if (failure) throw typedError(failure, {kind: "provider", method: "close"});
+          return {closed: true};
+        })();
+        return shutdownPromise;
       }
       const session = getSession(request);
       if (!terminalStatus(session.status) && !terminalStatus(session.providerStatus)) {
@@ -1813,10 +1932,6 @@ export function createGrokProvider(options = {}) {
         }
       }
       await settleObservation(session);
-      if (!session.transportClosed) {
-        await session.transport.close().catch(() => {});
-        session.transportClosed = true;
-      }
       const snapshot = createSnapshot(session);
       releaseSession(session);
       sessions.delete(session.id);
