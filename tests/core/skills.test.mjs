@@ -131,6 +131,29 @@ test("orchestration hard-gates candidates and records an auditable route decisio
   ]) assert.match(body, new RegExp(field.replace(" ", "[ _]"), "i"));
 });
 
+test("workflow skills bind quota probing and zero-evidence writer exploration", async () => {
+  const orchestration = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+  const delegation = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+
+  assert.match(orchestration, /probing.{0,140}(?:recovery|probe).{0,140}(?:ineligible|not eligible|never).{0,80}(?:ordinary|normal)/is);
+  assert.match(orchestration, /fresh.{0,80}(?:provider-owned )?worker proof/is);
+  assert.match(orchestration, /accepted_count.{0,100}(?:cannot|does not|never).{0,80}(?:replace|substitute)/is);
+  assert.match(orchestration, /zero-evidence.{0,160}(?:one-use|single-use).{0,120}writer\s+exploration/is);
+  assert.match(orchestration, /proof.{0,100}capability evidence.{0,120}never grants write authority/is);
+  assert.match(orchestration, /packet.{0,80}route identity.{0,80}(?:succeed|pass).{0,80}spawn admission\s+consumes/is);
+  assert.match(orchestration, /pre-admission.{0,120}(?:mismatch).{0,120}unconsumed/is);
+  assert.match(orchestration, /later.{0,120}(?:rejection|failure).{0,120}does not restore/is);
+  assert.match(orchestration, /consumed\s+proof.{0,140}fresh proof/is);
+
+  assert.match(delegation, /fresh.{0,80}(?:provider-owned )?worker proof/is);
+  assert.match(delegation, /zero-evidence.{0,160}(?:one-use|single-use).{0,120}writer\s+exploration/is);
+  assert.match(delegation, /proof.{0,100}capability evidence.{0,120}never grants write authority/is);
+  assert.match(delegation, /packet.{0,80}route identity.{0,80}(?:succeed|pass).{0,80}spawn admission\s+consumes/is);
+  assert.match(delegation, /pre-admission.{0,120}(?:mismatch).{0,120}unconsumed/is);
+  assert.match(delegation, /later.{0,120}(?:rejection|failure).{0,120}does not restore/is);
+  assert.match(delegation, /consumed\s+proof.{0,140}fresh proof/is);
+});
+
 test("orchestration enforces exact profile caps and visible class-local replacement", async () => {
   const body = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
 

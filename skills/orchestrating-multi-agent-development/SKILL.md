@@ -92,12 +92,25 @@ and only a current explicit user override for the exact bucket may spend its
 reserve. `exhausted` cannot accept an override, and active `cooldown` cannot
 accept an override. Both remain ineligible until official or bounded successful
 recovery evidence permits re-entry. Never assign permanent provider/model roles.
+Quota `probing` means one bounded recovery probe is in flight; it is ineligible
+for every ordinary read-only or worker route and never becomes a normal task
+selection.
 
 For writing candidates, require current write authorization, one confirmed
 linked Git worktree and branch, disjoint owned paths, frozen digest-bound
-interfaces, and one ownership lease. Overlapping writers are forbidden and
-never run concurrently. An unexpected permission request fails immediately.
-A timeout never releases a lease.
+interfaces, one ownership lease, and a fresh exact provider-owned worker proof.
+The proof is capability evidence only; it never grants write authority or
+replaces the current user authorization, worktree, ownership, packet, or lease
+gates. Historical `accepted_count` cannot replace that proof. One zero-evidence
+provider/model/task-class may be eligible for a one-use isolated writer
+exploration when the proof is current and unconsumed. After the exact packet
+and route identity checks succeed, spawn admission consumes the proof. A later
+model or quota rejection, launch failure, or provider failure does not restore
+it. A pre-admission packet or route identity mismatch leaves the proof
+unconsumed but must be corrected against the same frozen decision. A consumed
+proof cannot be reused, and another attempt requires a fresh proof digest.
+Overlapping writers are forbidden. They never run concurrently. An unexpected
+permission request fails immediately. A timeout never releases a lease.
 
 Choose among eligible candidates using these factors:
 

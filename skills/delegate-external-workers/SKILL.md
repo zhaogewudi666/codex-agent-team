@@ -33,7 +33,20 @@ A writing task additionally requires:
 - one writer for the owned path set;
 - non-empty, disjoint `owned_paths`;
 - frozen interfaces and acceptance commands;
+- a fresh exact provider-owned worker proof for the provider, version, model,
+  protocol, and active plugin build;
 - `confirm_write_scope: true`.
+
+The proof is capability evidence only. It never grants write authority or
+replaces current user authorization, the linked worktree, disjoint ownership,
+packet, or lease gates. For a zero-evidence provider/model/task-class, one
+current unconsumed proof may make one one-use isolated writer exploration
+eligible. After exact packet and route identity checks succeed, spawn admission
+consumes the proof. A later model or quota rejection, launch failure, or
+provider failure does not restore it. A pre-admission packet or route identity
+mismatch leaves it unconsumed but must be corrected against the same frozen
+decision. A consumed proof never re-arms from historical outcomes; a later
+attempt requires a fresh proof digest.
 
 ## Task packet
 

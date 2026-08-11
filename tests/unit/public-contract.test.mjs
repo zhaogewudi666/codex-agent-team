@@ -155,10 +155,19 @@ test("routing and update contract exposes dynamic evidence routing and check-onl
   assert.match(contract, /agent_team_record_route_outcome/);
   assert.match(contract, /dynamic exact (?:provider\/model|provider and model) identity/i);
   assert.match(contract, /unknown.{0,80}eligible/is);
+  assert.match(contract, /probing.{0,140}(?:recovery|probe).{0,140}(?:ineligible|not eligible|never).{0,80}(?:ordinary|normal)/is);
   assert.match(contract, /low.{0,100}automatic routing/is);
   assert.match(contract, /exhausted.{0,80}(?:remove|ineligible)/is);
   assert.match(contract, /cooldown.{0,80}(?:remove|ineligible)/is);
   assert.match(contract, /re-entr|re-admit/i);
+  assert.match(contract, /fresh.{0,80}(?:provider-owned )?worker proof/is);
+  assert.match(contract, /accepted_count.{0,100}(?:cannot|does not|never).{0,80}(?:replace|substitute)/is);
+  assert.match(contract, /zero-evidence.{0,160}(?:one-use|single-use).{0,120}writer\s+exploration/is);
+  assert.match(contract, /proof.{0,100}capability evidence.{0,120}never grants write authority/is);
+  assert.match(contract, /packet.{0,100}route\s+identity.{0,100}(?:succeed|pass).{0,100}spawn admission\s+consumes/is);
+  assert.match(contract, /pre-admission.{0,120}(?:mismatch).{0,120}unconsumed/is);
+  assert.match(contract, /later.{0,120}(?:rejection|failure).{0,120}does not restore/is);
+  assert.match(contract, /consumed\s+proof.{0,140}fresh proof/is);
   assert.match(contract, /no silent fallback/i);
   assert.match(contract, /Codex.{0,80}(?:veto|accept)/is);
   for (const operation of ["status", "check", "plan"]) {

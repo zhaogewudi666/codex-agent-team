@@ -38,13 +38,25 @@ discovers eligible candidates and freezes the selected dynamic exact provider/mo
 provider version, operation, catalog digest, quota
 snapshot digest, and route decision digest before spawn. A newly discovered
 model is eligible for writing only after entitlement, compatibility, and native
-capability proof; exploration is read-only.
+capability proof. Read-only exploration remains bounded. A zero-evidence
+provider/model/task-class may additionally receive one one-use isolated writer exploration
+only from a fresh exact provider-owned worker proof. Historical
+`accepted_count` cannot replace that proof. The proof is capability evidence;
+it never grants write authority or replaces current user authorization,
+worktree, ownership, packet, or lease gates. After exact packet and route
+identity checks succeed, spawn admission consumes it. A later model or quota
+rejection, launch failure, or provider failure does not restore it. A
+pre-admission packet or route identity mismatch leaves it unconsumed but must
+be corrected against the same frozen decision. A consumed proof cannot be
+reused, and a later attempt requires a fresh proof digest.
 
 Quota evidence is conservative:
 
 - `available` is eligible for automatic routing.
 - `unknown` remains eligible with an explicit uncertainty penalty; missing
   telemetry never fabricates exhaustion.
+- `probing` belongs only to one bounded quota recovery probe and is ineligible
+  for every ordinary read-only or worker route.
 - `low` leaves automatic routing. Only a current explicit user override may
   spend the reserve.
 - `exhausted` and an active `cooldown` are ineligible before spawn.
