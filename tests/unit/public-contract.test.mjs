@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
@@ -46,20 +47,13 @@ test("worker result schema separates terminal state from continuation", async ()
   assert.equal(schema.required.includes("turn"), false);
 });
 
-test("task packet schema advertises collaborative send and optional route digests", async () => {
-  const schema = await readJson(new URL("../../schemas/task-packet.schema.json", import.meta.url));
-  assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff", "send"]);
-  assert.deepEqual(schema.properties.dispatch.properties.profile.enum, ["fast", "standard", "rigorous", "collaborative"]);
-  assert.equal(schema.properties.dispatch.properties.model_catalog_digest.pattern, "^[0-9a-f]{64}$");
-  assert.equal(schema.properties.dispatch.properties.quota_snapshot_digest.pattern, "^[0-9a-f]{64}$");
-  assert.equal(schema.properties.dispatch.properties.route_decision_digest.pattern, "^[0-9a-f]{64}$");
-  assert.ok(!schema.properties.dispatch.required.includes("model_catalog_digest"));
-  assert.ok(!schema.properties.dispatch.required.includes("quota_snapshot_digest"));
-  assert.ok(!schema.properties.dispatch.required.includes("route_decision_digest"));
-});
-
 test("frozen worker-result-v2 fixture remains a closed pre-turn schema", async () => {
-  const frozen = await readJson(new URL("../fixtures/contracts/worker-result-v2.schema.json", import.meta.url));
+  const raw = await readFile(new URL("../fixtures/contracts/worker-result-v2.schema.json", import.meta.url));
+  const frozen = JSON.parse(raw);
+  assert.equal(
+    createHash("sha256").update(raw).digest("hex"),
+    "b8b1a672b6fbdd7337c536f16e067ec842bc68e91b8ea2b8a174d3c280ad3166"
+  );
   assert.equal(frozen.additionalProperties, false);
   assert.equal(Object.hasOwn(frozen.properties, "turn"), false);
   assert.ok(frozen.required.includes("continuable"));

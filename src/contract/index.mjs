@@ -279,13 +279,8 @@ export function inspectTaskPacket(input) {
   }
 
   const sendRequested = budget.continuation === "send";
-  const sendEligible =
-    packetVersion === 3
-    && profileName === "collaborative"
-    && profile?.allow_same_session_send === true
-    && environment.operation !== "x-search";
   add(
-    sendRequested && !sendEligible,
+    sendRequested && !isSameSessionSendEligible(packet),
     "continuation_send_unsupported",
     "/budget/continuation",
     "In-session send requires packet_version 3, collaborative profile, and a non-x-search operation."
@@ -365,6 +360,14 @@ export function resolvePacketRuntimeLimits(packet) {
   };
 }
 
+function isSameSessionSendEligible(packet) {
+  const profileName = packet?.dispatch?.profile;
+  return packet?.packet_version === 3
+    && profileName === "collaborative"
+    && DISPATCH_PROFILES[profileName]?.allow_same_session_send === true
+    && packet?.environment?.operation !== "x-search";
+}
+
 export function resolveTurnPolicy(packet) {
   const continuation = typeof packet?.budget?.continuation === "string"
     ? packet.budget.continuation
@@ -372,12 +375,10 @@ export function resolveTurnPolicy(packet) {
   const requestedSend = continuation === "send";
   const profileName = packet?.dispatch?.profile;
   const profile = profileName ? DISPATCH_PROFILES[profileName] : null;
-  const eligibleSameSessionSend =
-    packet?.packet_version === 3
-    && profileName === "collaborative"
-    && profile?.allow_same_session_send === true
-    && packet?.environment?.operation !== "x-search";
-  const allowSameSessionSend = requestedSend && eligibleSameSessionSend;
+  if (requestedSend && !isSameSessionSendEligible(packet)) {
+    throw new ContractError("In-session send requires packet_version 3, collaborative profile, and a non-x-search operation.");
+  }
+  const allowSameSessionSend = requestedSend;
   return {
     continuation,
     allow_same_session_send: allowSameSessionSend,
@@ -694,11 +695,20 @@ function validateTurnSnapshot(packet, result) {
   if (turn.state === "open" && turn.response_sha256 !== null) {
     throw new ContractError("open turn response_sha256 must be null");
   }
+  if (turn.state === "awaiting_input" && turn.response_sha256 === null) {
+    throw new ContractError("awaiting_input turn response_sha256 must be SHA-256");
+  }
   if (turn.stop_reason !== null && (typeof turn.stop_reason !== "string" || !turn.stop_reason)) {
     throw new ContractError("turn stop_reason must be a string or null");
   }
   if (!Number.isInteger(turn.turns_remaining) || turn.turns_remaining < 0) {
     throw new ContractError("turn turns_remaining cannot be negative");
+  }
+  if (turn.turns_remaining > policy.turns_max - turn.index) {
+    throw new ContractError("turn turns_remaining exceeds the turn policy");
+  }
+  if (result.terminal !== (turn.state === "final")) {
+    throw new ContractError("terminal flag must match final turn state");
   }
 
   if (result.continuable === true) {

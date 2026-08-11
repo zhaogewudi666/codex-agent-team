@@ -6,7 +6,6 @@ import test from "node:test";
 
 import {
   ContractError,
-  FOLLOWUP_MESSAGE_BYTES_MAX,
   acquireLease,
   assertPathWithin,
   buildWorkerPacket,
@@ -190,9 +189,8 @@ test("path boundaries reject lexical traversal and symlink escapes", () => {
   }
 });
 
-test("packet v1 resolveTurnPolicy never throws and stays one-shot", () => {
+test("packet v1 legal continuations stay one-shot", () => {
   const packet = basePacket();
-  assert.equal(FOLLOWUP_MESSAGE_BYTES_MAX, 16_384);
   assert.deepEqual(resolveTurnPolicy(packet), {
     continuation: "poll",
     turns_max: 1,
@@ -200,7 +198,7 @@ test("packet v1 resolveTurnPolicy never throws and stays one-shot", () => {
     allow_same_session_send: false,
     followup_message_bytes_max: 16_384
   });
-  packet.budget.continuation = "send";
+  packet.budget.continuation = "restart-with-handoff";
   assert.doesNotThrow(() => resolveTurnPolicy(packet));
   assert.equal(resolveTurnPolicy(packet).allow_same_session_send, false);
   assert.equal(resolveTurnPolicy(packet).turns_max, 1);

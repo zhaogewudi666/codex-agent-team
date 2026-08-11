@@ -2,9 +2,10 @@
 //
 // The repository forbids casual dependencies, so these tests validate provider
 // snapshots against the frozen schemas with a small structural checker that
-// supports exactly the keywords used by schemas/*.json:
+// supports the keywords exercised by the repository's schema snapshot tests:
 // type, required, properties, additionalProperties:false, items, enum, const,
-// pattern, minLength, maxLength, minimum, maximum, minItems.
+// pattern, minLength, maxLength, minimum, maximum, minItems, allOf,
+// if/then/else, not, and contains.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -58,6 +59,25 @@ export function collectSchemaErrors(schema, value, path = "$") {
     }
   }
 
+  if (Array.isArray(schema.allOf)) {
+    for (const entry of schema.allOf) {
+      errors.push(...collectSchemaErrors(entry, value, path));
+    }
+  }
+
+  if (schema.if && typeof schema.if === "object") {
+    const conditionMatches = collectSchemaErrors(schema.if, value, path).length === 0;
+    const branch = conditionMatches ? schema.then : schema.else;
+    if (branch && typeof branch === "object") {
+      errors.push(...collectSchemaErrors(branch, value, path));
+    }
+  }
+
+  if (schema.not && typeof schema.not === "object"
+    && collectSchemaErrors(schema.not, value, path).length === 0) {
+    errors.push(`${path}: must not match forbidden schema`);
+  }
+
   if (Object.hasOwn(schema, "const") && value !== schema.const) {
     errors.push(`${path}: expected const ${JSON.stringify(schema.const)} but received ${describe(value)}`);
   }
@@ -95,6 +115,10 @@ export function collectSchemaErrors(schema, value, path = "$") {
       value.forEach((entry, index) => {
         errors.push(...collectSchemaErrors(schema.items, entry, `${path}[${index}]`));
       });
+    }
+    if (schema.contains
+      && !value.some((entry, index) => collectSchemaErrors(schema.contains, entry, `${path}[${index}]`).length === 0)) {
+      errors.push(`${path}: expected at least one item matching contains`);
     }
   }
 

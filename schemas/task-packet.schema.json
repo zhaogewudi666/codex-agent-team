@@ -228,10 +228,35 @@
           "dispatch": {
             "properties": {"profile": {"const": "collaborative"}},
             "required": ["profile"]
+          },
+          "environment": {
+            "properties": {"operation": {"not": {"const": "x-search"}}},
+            "required": ["operation"]
           }
         },
-        "required": ["dispatch"]
+        "required": ["dispatch", "environment"]
       }
+    },
+    {
+      "if": {
+        "properties": {"dispatch": {"required": ["model_catalog_digest"]}},
+        "required": ["dispatch"]
+      },
+      "then": {"properties": {"packet_version": {"const": 3}}}
+    },
+    {
+      "if": {
+        "properties": {"dispatch": {"required": ["quota_snapshot_digest"]}},
+        "required": ["dispatch"]
+      },
+      "then": {"properties": {"packet_version": {"const": 3}}}
+    },
+    {
+      "if": {
+        "properties": {"dispatch": {"required": ["route_decision_digest"]}},
+        "required": ["dispatch"]
+      },
+      "then": {"properties": {"packet_version": {"const": 3}}}
     }
   ]
 }

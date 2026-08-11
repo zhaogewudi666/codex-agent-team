@@ -21,6 +21,7 @@ import {
 } from "../../src/contract/index.mjs";
 import {boundWorkerResult} from "../../src/contract/result.mjs";
 import {createHandoff, validateHandoff} from "../../src/contract/handoff.mjs";
+import {collectSchemaErrors} from "../claude/helpers/schema-validator.mjs";
 
 const basePacket = (version = 2) => ({
   packet_version: version,
@@ -287,14 +288,33 @@ test("task packet schema requires the same forbidden actions as runtime", async 
   const schema = JSON.parse(await readFile(new URL("../../schemas/task-packet.schema.json", import.meta.url), "utf8"));
   const required = schema.properties.forbidden_actions.allOf.map((rule) => rule.contains.const);
   assert.deepEqual(required, REQUIRED_FORBIDDEN_ACTIONS);
-  assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff", "send"]);
-  assert.deepEqual(schema.properties.dispatch.properties.profile.enum, ["fast", "standard", "rigorous", "collaborative"]);
   assert.deepEqual(schema.properties.packet_version.enum, [1, 2, 3]);
   assert.equal(schema.properties.context_capsule.properties.capsule_version.const, 1);
-  assert.equal(schema.properties.dispatch.properties.model_catalog_digest.pattern, "^[0-9a-f]{64}$");
-  assert.equal(schema.properties.dispatch.properties.quota_snapshot_digest.pattern, "^[0-9a-f]{64}$");
-  assert.equal(schema.properties.dispatch.properties.route_decision_digest.pattern, "^[0-9a-f]{64}$");
-  assert.equal(Object.hasOwn(schema.properties.dispatch, "required") && schema.properties.dispatch.required.includes("model_catalog_digest"), false);
+});
+
+test("task packet schema enforces v3-only routing and safe same-session send", async () => {
+  const schema = JSON.parse(await readFile(new URL("../../schemas/task-packet.schema.json", import.meta.url), "utf8"));
+  const valid = basePacket(3);
+  valid.dispatch.profile = "collaborative";
+  valid.budget.continuation = "send";
+  assert.deepEqual(collectSchemaErrors(schema, valid), []);
+
+  for (const digestKey of ["model_catalog_digest", "quota_snapshot_digest", "route_decision_digest"]) {
+    const legacy = basePacket(2);
+    legacy.dispatch[digestKey] = "d".repeat(64);
+    assert.ok(
+      collectSchemaErrors(schema, legacy).some((error) => error.includes("$.packet_version") && error.includes("const 3")),
+      `${digestKey} must require packet_version 3`
+    );
+  }
+
+  const xSearch = structuredClone(valid);
+  xSearch.environment.operation = "x-search";
+  assert.ok(collectSchemaErrors(schema, xSearch).some((error) => error.includes("$.environment.operation")));
+
+  const missingForbiddenAction = structuredClone(valid);
+  missingForbiddenAction.forbidden_actions = missingForbiddenAction.forbidden_actions.filter((action) => action !== "commit");
+  assert.ok(collectSchemaErrors(schema, missingForbiddenAction).some((error) => error.includes("$.forbidden_actions")));
 });
 
 test("worker result schema requires bounded worktree and normalized failure evidence", async () => {
@@ -779,20 +799,20 @@ test("collaborative and send are packet-v3-only; legacy one-shot profiles keep n
     illegalSend.budget.continuation = "send";
     assert.ok(inspectTaskPacket(illegalSend).errors.some(({code, path}) =>
       code === "continuation_send_unsupported" && path === "/budget/continuation"));
+    assert.throws(() => resolveTurnPolicy(illegalSend), /send/i);
   }
 
   const v1Send = basePacket(1);
   v1Send.budget.continuation = "send";
   assert.ok(inspectTaskPacket(v1Send).errors.some(({code}) => code === "continuation_send_unsupported"));
-  assert.equal(resolveTurnPolicy(v1Send).allow_same_session_send, false);
-  assert.equal(resolveTurnPolicy(v1Send).turns_max, 1);
+  assert.throws(() => resolveTurnPolicy(v1Send), /send/i);
 
   const xSearchSend = basePacket(3);
   xSearchSend.dispatch.profile = "collaborative";
   xSearchSend.budget.continuation = "send";
   xSearchSend.environment.operation = "x-search";
   assert.ok(inspectTaskPacket(xSearchSend).errors.some(({code}) => code === "continuation_send_unsupported"));
-  assert.equal(resolveTurnPolicy(xSearchSend).allow_same_session_send, false);
+  assert.throws(() => resolveTurnPolicy(xSearchSend), /send/i);
 });
 
 test("packet-v3 route model and quota digests are optional format-validated and packet-digest bound", () => {
@@ -925,13 +945,33 @@ test("result v3 accepts legacy and turn snapshots while frozen result v2 rejects
   openWithResponse.turn.response_sha256 = "6".repeat(64);
   assert.throws(() => validateWorkerResult(packet, openWithResponse), /turn/i);
 
+  const terminalAwaitingInput = structuredClone(awaiting);
+  terminalAwaitingInput.status = "completed";
+  terminalAwaitingInput.provider_status = "completed";
+  terminalAwaitingInput.terminal = true;
+  terminalAwaitingInput.continuable = false;
+  assert.throws(() => validateWorkerResult(packet, terminalAwaitingInput), /turn|terminal/i);
+
+  const runningFinal = structuredClone(awaiting);
+  runningFinal.continuable = false;
+  runningFinal.turn.state = "final";
+  assert.throws(() => validateWorkerResult(packet, runningFinal), /turn|terminal/i);
+
+  const awaitingWithoutResponse = structuredClone(awaiting);
+  awaitingWithoutResponse.turn.response_sha256 = null;
+  assert.throws(() => validateWorkerResult(packet, awaitingWithoutResponse), /response/i);
+
+  const excessiveRemaining = structuredClone(openTurn);
+  excessiveRemaining.turn.turns_remaining = 12;
+  assert.throws(() => validateWorkerResult(packet, excessiveRemaining), /remaining|turn/i);
+
   const continuableWithoutTurn = structuredClone(awaiting);
   delete continuableWithoutTurn.turn;
   assert.throws(() => validateWorkerResult(packet, continuableWithoutTurn), /continuable/i);
 
   const continuableWrongState = structuredClone(awaiting);
   continuableWrongState.turn.state = "final";
-  assert.throws(() => validateWorkerResult(packet, continuableWrongState), /continuable/i);
+  assert.throws(() => validateWorkerResult(packet, continuableWrongState), /continuable|terminal/i);
 
   const oneShotContinuable = structuredClone(awaiting);
   oneShotContinuable.turn.turns_remaining = 0;
@@ -940,5 +980,5 @@ test("result v3 accepts legacy and turn snapshots while frozen result v2 rejects
   const standardPacket = basePacket(3);
   standardPacket.dispatch.profile = "standard";
   const standardContinuable = structuredClone(awaiting);
-  assert.throws(() => validateWorkerResult(standardPacket, standardContinuable), /continuable|send/i);
+  assert.throws(() => validateWorkerResult(standardPacket, standardContinuable), /continuable|send|remaining/i);
 });
