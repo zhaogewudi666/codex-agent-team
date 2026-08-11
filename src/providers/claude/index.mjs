@@ -28,7 +28,7 @@ import {
 } from "./invocation.mjs";
 import { planSpawn } from "./request.mjs";
 import { ClaudeSession } from "./session.mjs";
-import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture} from "../../shared/native-canary.mjs";
+import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture, runNativeWriterCanary, verifyNativeWriterProof} from "../../shared/native-canary.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {computePacketDigest, resolvePacketRuntimeLimits, resolveTurnPolicy} from "../../contract/index.mjs";
 import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
@@ -120,6 +120,9 @@ export function createClaudeProvider(options = {}) {
   const onAvailabilitySignal = typeof options.onAvailabilitySignal === "function"
     ? options.onAvailabilitySignal
     : null;
+  const nativeWriterCanary = typeof options.nativeWriterCanary === "function"
+    ? options.nativeWriterCanary
+    : runNativeWriterCanary;
 
   /** @type {Map<string, ClaudeSession>} */
   const sessions = new Map();
@@ -256,7 +259,109 @@ export function createClaudeProvider(options = {}) {
     });
   };
 
-  async function health({ native = false, model } = {}) {
+  async function health({ native = false, model, operation = "readonly" } = {}) {
+    if (operation === "worker") {
+      if (native !== true) {
+        return {
+          provider: PROVIDER_NAME,
+          healthy: false,
+          available: false,
+          provider_version: providerVersion,
+          protocol: PROTOCOL,
+          inherited_mcp_count: 0,
+          injected_mcp_servers: [WORKER_REPO_MCP_NAME],
+          candidate_kind: "external-provider",
+          capabilities: routeCapabilities(),
+          health_evidence: {cli_probe: "not_requested", native_canary: "not_requested", continuation_canary: "not_requested", worker_canary: "failed", proven_operations: []},
+          error: buildErrorPayload({
+            errorClass: "configuration",
+            operation: "worker",
+            method: "health",
+            providerErrorCode: "native_writer_operation_requires_native",
+            safeParameterKeys: ["native", "operation"],
+            remediation: "Call health with native=true and one exact model to run the provider-owned disposable writer canary.",
+            message: "Native writer health requires native=true."
+          })
+        };
+      }
+      const readonly = await health({native: true, model, operation: "readonly"});
+      readonly.health_evidence.worker_canary = "failed";
+      if (readonly.healthy !== true || readonly.health_evidence.continuation_canary !== "passed") {
+        readonly.healthy = false;
+        return readonly;
+      }
+      const attestation = readonly.native_canary?.attestation;
+      try {
+        const writerProofInput = {
+          provider: PROVIDER_NAME,
+          model: attestation.model,
+          providerVersion: readonly.provider_version,
+          protocol: PROTOCOL,
+          buildInfo: {
+            version: attestation.plugin_version,
+            commit: attestation.build_commit,
+            digest: attestation.facade_digest
+          },
+          spawn,
+          poll,
+          send,
+          close,
+          cancel,
+          timeoutSeconds: nativeTimeoutSeconds,
+          clock
+        };
+        const candidateWriterProof = await nativeWriterCanary(writerProofInput);
+        if (!verifyNativeWriterProof(candidateWriterProof, writerProofInput)) {
+          throw Object.assign(new Error("The native writer canary returned an invalid proof."), {
+            kind: "protocol", code: "native_writer_proof_invalid"
+          });
+        }
+        const publicWriterProof = structuredClone(candidateWriterProof);
+        if (!verifyNativeWriterProof(publicWriterProof, writerProofInput)) {
+          throw Object.assign(new Error("The native writer proof changed during public projection."), {
+            kind: "protocol", code: "native_writer_proof_invalid"
+          });
+        }
+        readonly.writer_proof = Object.freeze(publicWriterProof);
+        readonly.health_evidence.worker_canary = "passed";
+        readonly.health_evidence.proven_operations = ["readonly", "worker"];
+        return readonly;
+      } catch (error) {
+        readonly.healthy = false;
+        delete readonly.writer_proof;
+        readonly.writer_error = buildErrorPayload({
+          errorClass: error?.kind === "path_boundary" ? "path_boundary" : "provider",
+          operation: "worker",
+          method: "health",
+          providerErrorCode: safeToken(error?.code) ?? "native_writer_canary_failed",
+          safeParameterKeys: ["nativeModel"],
+          remediation: "Rerun the exact provider-owned disposable linked-worktree canary; do not route a writer from failed proof.",
+          message: "The native Claude Code writer capability canary failed."
+        });
+        return readonly;
+      }
+    }
+    if (operation !== "readonly") {
+      return {
+        provider: PROVIDER_NAME,
+        healthy: false,
+        available: false,
+        provider_version: providerVersion,
+        protocol: PROTOCOL,
+        inherited_mcp_count: 0,
+        injected_mcp_servers: [WORKER_REPO_MCP_NAME],
+        candidate_kind: "external-provider",
+        capabilities: routeCapabilities(),
+        health_evidence: {cli_probe: "not_requested", native_canary: "not_requested", continuation_canary: "not_requested", proven_operations: []},
+        error: buildErrorPayload({
+          errorClass: "configuration", operation: null, method: "health",
+          providerErrorCode: "native_health_operation_invalid",
+          safeParameterKeys: ["operation"],
+          remediation: "Use readonly or worker.",
+          message: "Native health operation must be readonly or worker."
+        })
+      };
+    }
     const result = {
       provider: PROVIDER_NAME,
       healthy: false,

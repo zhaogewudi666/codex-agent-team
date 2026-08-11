@@ -9,6 +9,7 @@ import test from "node:test";
 
 import {validateWorkerResult} from "../../src/contract/index.mjs";
 import {AcpTransport, createGrokProvider} from "../../src/providers/grok/index.mjs";
+import {computeNativeWriterOwnedPathsDigest, computeNativeWriterProofDigest} from "../../src/shared/native-canary.mjs";
 
 const buildInfo = {
   version: "0.1.0",
@@ -761,6 +762,80 @@ test("provider and model mismatches are hard failures with no fallback", async (
     provider.spawn({operation: "readonly", task: "Inspect", cwd}),
     (error) => error.kind === "configuration" && error.parameterKeys.includes("model")
   );
+});
+
+test("native writer health extends readonly proof through one provider-owned canary", async () => {
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const calls = [];
+  let proof = null;
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeWriterCanary: async (input) => {
+      calls.push(input);
+      const body = {
+        proof_version: 1, operation: "worker", provider: input.provider, provider_version: input.providerVersion,
+        model: input.model, protocol: input.protocol, plugin_version: input.buildInfo.version, build_commit: input.buildInfo.commit,
+        facade_digest: input.buildInfo.digest, packet_digest: "1".repeat(64), base_sha: "2".repeat(40),
+        worktree_identity_digest: "3".repeat(64), owned_paths: ["src/value.mjs"], owned_paths_digest: computeNativeWriterOwnedPathsDigest(),
+        acceptance_digest: "5".repeat(64), final_result_digest: "6".repeat(64), deliberate_mcp_servers: ["repo"], same_session_turns: 2
+      };
+      proof = {...body, proof_digest: computeNativeWriterProofDigest(body)};
+      return proof;
+    }
+  });
+  const health = await provider.health({native: true, model: "grok-4.5", operation: "worker"});
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.worker_canary, "passed");
+  assert.deepEqual(health.health_evidence.proven_operations, ["readonly", "worker"]);
+  assert.deepEqual(health.writer_proof, proof);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, "grok-build");
+  assert.equal(calls[0].model, "grok-4.5");
+});
+
+test("Grok keeps an invalid candidate writer proof private on health failure", async () => {
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const secret = "candidate-secret-must-not-escape";
+  const privatePath = "/tmp/candidate-writer-private-path";
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeWriterCanary: async () => ({
+      proof_digest: "invalid",
+      private_path: privatePath,
+      api_token: secret,
+      unbounded_candidate: "x".repeat(200_000)
+    })
+  });
+
+  const health = await provider.health({native: true, model: "grok-4.5", operation: "worker"});
+  const serialized = JSON.stringify(health);
+  assert.equal(health.healthy, false);
+  assert.equal(health.health_evidence.worker_canary, "failed");
+  assert.equal(Object.hasOwn(health, "writer_proof"), false);
+  assert.doesNotMatch(serialized, /candidate-secret-must-not-escape|candidate-writer-private-path|unbounded_candidate/);
+});
+
+test("Grok health rejects writer operation without native mode and keeps ordinary health write-free", async () => {
+  let writerCalls = 0;
+  const provider = createProvider(fakeTransportFactory(), {nativeWriterCanary: async () => { writerCalls += 1; }});
+  assert.equal((await provider.health()).healthy, true);
+  assert.equal(writerCalls, 0);
+  const invalid = await provider.health({operation: "worker"});
+  assert.equal(invalid.healthy, false);
+  assert.match(String(invalid.error), /native=true/i);
+  assert.equal(writerCalls, 0);
 });
 
 test("terminal sessions reject send, cancel is idempotent, and close removes state", async (t) => {

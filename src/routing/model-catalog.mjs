@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 const MODEL_STATES = new Set(["candidate", "verified", "degraded", "deprecated", "unavailable"]);
 const TIERS = new Set(["frontier", "balanced", "fast"]);
 const MAX_DISCOVERY_BYTES = 64 * 1024;
+export const MAX_WORKER_PROOF_TTL_MS = 60 * 60_000;
 
 const canonicalJson = (value) => {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -42,6 +43,37 @@ const timestamp = (value) => {
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : null;
 };
 
+const normalizeWorkerProof = (value, {provider, exactModel, providerVersion, now}) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const proofDigest = typeof value.proof_digest === "string" ? value.proof_digest : null;
+  const observedAt = timestamp(value.observed_at);
+  const expiresAt = timestamp(value.expires_at);
+  const buildIdentityDigest = typeof value.build_identity_digest === "string" ? value.build_identity_digest : null;
+  const observedAtMs = Date.parse(observedAt ?? "");
+  const expiresAtMs = Date.parse(expiresAt ?? "");
+  if (!/^[0-9a-f]{64}$/.test(proofDigest ?? "")
+    || !/^[0-9a-f]{64}$/.test(buildIdentityDigest ?? "")
+    || value.provider !== provider
+    || value.model !== exactModel
+    || value.provider_version !== providerVersion
+    || observedAt === null
+    || expiresAt === null
+    || !Number.isFinite(now)
+    || observedAtMs > now
+    || expiresAtMs <= now
+    || expiresAtMs <= observedAtMs
+    || expiresAtMs - observedAtMs > MAX_WORKER_PROOF_TTL_MS) return null;
+  return Object.freeze({
+    proof_digest: proofDigest,
+    provider,
+    model: exactModel,
+    provider_version: providerVersion,
+    observed_at: observedAt,
+    expires_at: expiresAt,
+    build_identity_digest: buildIdentityDigest
+  });
+};
+
 function normalizeModel(provider, input, observedAt) {
   const state = MODEL_STATES.has(input?.status) ? input.status : "candidate";
   const exactModel = boundedText(input?.exact_model, 256);
@@ -53,6 +85,13 @@ function normalizeModel(provider, input, observedAt) {
   const healthy = input?.healthy === true;
   const nativeProof = input?.native_proof === true;
   const providerVersion = boundedText(input?.provider_version, 128);
+  const rawOperations = boundedStrings(input?.operations);
+  const workerProof = normalizeWorkerProof(input?.worker_proof, {
+    provider,
+    exactModel,
+    providerVersion,
+    now: Date.parse(observedAt)
+  });
   return Object.freeze({
     provider,
     discovery_id: discoveryId,
@@ -61,7 +100,7 @@ function normalizeModel(provider, input, observedAt) {
     tier: TIERS.has(input?.tier) ? input.tier : "balanced",
     released_at: timestamp(input?.released_at),
     capabilities: boundedStrings(input?.capabilities),
-    operations: boundedStrings(input?.operations),
+    operations: workerProof === null ? rawOperations.filter((operation) => operation !== "worker") : rawOperations,
     context_window: Number.isInteger(input?.context_window) && input.context_window > 0
       ? Math.min(input.context_window, 10_000_000)
       : null,
@@ -72,6 +111,7 @@ function normalizeModel(provider, input, observedAt) {
     quota_bucket: boundedText(input?.quota_bucket, 128) ?? "default",
     source: boundedText(input?.source, 128) ?? "unknown",
     observed_at: timestamp(input?.observed_at) ?? observedAt,
+    worker_proof: workerProof,
     selectable: state === "verified" && exactModel !== null && providerVersion !== null && entitled && healthy && nativeProof
   });
 }
@@ -192,6 +232,7 @@ export function createModelCatalog({
     }
 
     const entries = [...prior.values()]
+      .map((entry) => normalizeModel(entry.provider, entry, observedAt))
       .filter((entry) => entry.provider !== "codex-host" || discoveredKeys.has(`${entry.provider}\0${entry.discovery_id}`))
       .sort((left, right) => left.provider.localeCompare(right.provider)
         || left.discovery_id.localeCompare(right.discovery_id));

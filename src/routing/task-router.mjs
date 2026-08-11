@@ -1,3 +1,5 @@
+import {MAX_WORKER_PROOF_TTL_MS} from "./model-catalog.mjs";
+
 const TIER = Object.freeze({fast: 1, balanced: 2, frontier: 3});
 const EXTERNAL_PROVIDERS = new Set(["claude-code", "grok-build"]);
 
@@ -10,7 +12,28 @@ const releasedAt = (value) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-export function createTaskRouter({ledger = null} = {}) {
+export const freshWorkerProof = (entry, clock) => {
+  const proof = entry?.worker_proof;
+  const observedAt = Date.parse(proof?.observed_at ?? "");
+  const expiresAt = Date.parse(proof?.expires_at ?? "");
+  const now = clock.now();
+  return proof
+    && /^[0-9a-f]{64}$/.test(proof.proof_digest ?? "")
+    && /^[0-9a-f]{64}$/.test(proof.build_identity_digest ?? "")
+    && proof.provider === entry.provider
+    && proof.model === entry.exact_model
+    && proof.provider_version === entry.provider_version
+    && Number.isFinite(observedAt)
+    && Number.isFinite(expiresAt)
+    && observedAt <= now
+    && expiresAt > now
+    && expiresAt > observedAt
+    && expiresAt - observedAt <= MAX_WORKER_PROOF_TTL_MS
+    ? proof
+    : null;
+};
+
+export function createTaskRouter({ledger = null, clock = {now: Date.now}} = {}) {
   return Object.freeze({
     resolve(taskFacts, {models = [], availability = []} = {}) {
       const required = new Set((Array.isArray(taskFacts?.required_capabilities) ? taskFacts.required_capabilities : []).slice(0, 32));
@@ -37,6 +60,7 @@ export function createTaskRouter({ledger = null} = {}) {
         const acceptedCount = ledger?.acceptedCount(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0;
         const evidence = ledger?.performance(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown")
           ?? {samples: 0, quality: null, ttvr_ms: null, cost_units: null};
+        const workerProof = operation === "worker" ? freshWorkerProof(entry, clock) : null;
         const currentOverride = quota.state === "low"
           && override?.provider === entry.provider
           && override?.bucket === quota.bucket
@@ -46,7 +70,7 @@ export function createTaskRouter({ledger = null} = {}) {
         if (reason === null && quota.state === "low" && !currentOverride) reason = "provider_quota_reserved";
         if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown")) reason = "provider_quota_exhausted";
         if (reason === null && quota.state === "probing") reason = "provider_quota_probing";
-        if (reason === null && operation === "worker" && acceptedCount === 0) reason = "model_unproven_for_write";
+        if (reason === null && operation === "worker" && workerProof === null) reason = "model_unproven_for_write";
         if (reason !== null) {
           rejections.push({provider: entry.provider, model: entry.exact_model, reason});
           continue;
@@ -62,6 +86,7 @@ export function createTaskRouter({ledger = null} = {}) {
           reserve_override: currentOverride,
           starvation: ledger?.starvation(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0,
           accepted_count: acceptedCount,
+          worker_proof_digest: workerProof?.proof_digest ?? null,
           evidence
         });
       }
@@ -96,7 +121,10 @@ export function createTaskRouter({ledger = null} = {}) {
 
       const selected = eligible[0] ? {
         ...eligible[0],
-        exploration: canExplore && (eligible[0].starvation >= 10 || eligible[0].accepted_count === 0)
+        exploration: canExplore
+          ? (eligible[0].starvation >= 10 || eligible[0].accepted_count === 0)
+          : operation === "worker" && eligible[0].accepted_count === 0 && eligible[0].worker_proof_digest !== null,
+        worker_exploration: operation === "worker" && eligible[0].accepted_count === 0 && eligible[0].worker_proof_digest !== null
       } : null;
       return {
         selected,

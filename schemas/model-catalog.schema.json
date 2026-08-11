@@ -34,8 +34,26 @@
           "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
           "source": {"type": "string", "minLength": 1, "maxLength": 128},
           "observed_at": {"type": "string", "format": "date-time"},
+          "worker_proof": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["proof_digest", "provider", "model", "provider_version", "observed_at", "expires_at", "build_identity_digest"],
+            "properties": {
+              "proof_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "provider": {"enum": ["claude-code", "grok-build"]},
+              "model": {"type": "string", "minLength": 1, "maxLength": 256},
+              "provider_version": {"type": "string", "minLength": 1, "maxLength": 128},
+              "observed_at": {"type": "string", "format": "date-time"},
+              "expires_at": {"type": "string", "format": "date-time"},
+              "build_identity_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          },
           "selectable": {"type": "boolean"}
-        }
+        },
+        "allOf": [{
+          "if": {"properties": {"operations": {"contains": {"const": "worker"}}}},
+          "then": {"required": ["worker_proof"], "properties": {"worker_proof": {"type": "object"}}}
+        }]
       }
     },
     "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}

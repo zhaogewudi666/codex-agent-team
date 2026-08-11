@@ -1,7 +1,7 @@
 import {createModelCatalog, routingDigest} from "./model-catalog.mjs";
 import {createQuotaCatalog} from "./quota-catalog.mjs";
 import {createRoutingEvidenceLedger} from "./evidence-ledger.mjs";
-import {createTaskRouter} from "./task-router.mjs";
+import {createTaskRouter, freshWorkerProof} from "./task-router.mjs";
 
 const ROUTE_DIGEST_KEYS = Object.freeze([
   "model_catalog_digest",
@@ -88,6 +88,7 @@ export function createRoutingEngine({
   const quotas = new Map();
   const consumedOverrides = new Map();
   const recordedOutcomes = new Map();
+  const workerProofClaims = new Map();
   let latestPlan = null;
 
   const resolve = async (taskFacts = {}) => {
@@ -104,14 +105,22 @@ export function createRoutingEngine({
       })
     ]);
     const quota = await quotaCatalog.snapshot();
+    for (const [proofDigest, claim] of workerProofClaims) {
+      if (claim.expires_at < clock.now()) workerProofClaims.delete(proofDigest);
+    }
     catalogs.set(catalog.digest, catalog);
     quotas.set(quota.digest, quota);
     if (catalogs.size > 50) catalogs.delete(catalogs.keys().next().value);
     if (quotas.size > 50) quotas.delete(quotas.keys().next().value);
 
+    const routingModels = catalog.entries.map((entry) => {
+      const proofDigest = entry.worker_proof?.proof_digest;
+      const unavailable = typeof proofDigest === "string" && (workerProofClaims.has(proofDigest) || workerProofClaims.size >= 256);
+      return unavailable ? {...entry, worker_proof: null} : entry;
+    });
     const routed = hasPacketBindingFacts(taskFacts)
       ? router.resolve({...taskFacts, invocation_id: invocationId}, {
-          models: catalog.entries,
+          models: routingModels,
           availability: quota.entries
         })
       : {
@@ -153,7 +162,9 @@ export function createRoutingEngine({
         quota_bucket: selected.quota_bucket,
         quota_state: selected.quota_state,
         reserve_override: selected.reserve_override === true,
-        exploration: selected.exploration === true
+        exploration: selected.exploration === true,
+        worker_exploration: selected.worker_exploration === true,
+        worker_proof_digest: selected.worker_proof_digest
       },
       alternatives: routed.alternatives.map((entry) => ({
         provider: entry.provider,
@@ -168,6 +179,16 @@ export function createRoutingEngine({
       quota_snapshot_digest: quota.digest
     };
     const routeDecisionDigest = routingDigest("route-decision", decision);
+    if (decision.selected?.worker_exploration === true) {
+      const selectedModel = catalog.entries.find((entry) => entry.provider === decision.selected.provider
+        && entry.exact_model === decision.selected.model);
+      const expiresAt = Date.parse(selectedModel?.worker_proof?.expires_at ?? "");
+      workerProofClaims.set(decision.selected.worker_proof_digest, {
+        state: "reserved",
+        decision_digest: routeDecisionDigest,
+        expires_at: Number.isFinite(expiresAt) ? expiresAt : clock.now()
+      });
+    }
     decisions.set(routeDecisionDigest, decision);
     eligibleByDecision.set(routeDecisionDigest, eligibleRoutes);
     if (decisions.size > 50) {
@@ -267,6 +288,31 @@ export function createRoutingEngine({
         nextRoute: await nextRoute(decision)
       });
     }
+    let workerExploration = false;
+    if (decision.selected.worker_exploration === true) {
+      workerExploration = true;
+      const proofDigest = decision.selected.worker_proof_digest;
+      const claim = workerProofClaims.get(proofDigest);
+      if (phase === "spawn") {
+        if (!claim || claim.decision_digest !== evidence.values.route_decision_digest || claim.state !== "reserved") {
+          throw new RoutingError("This isolated writer exploration proof was already consumed or does not match the route decision.", {
+            code: "worker_exploration_consumed",
+            kind: "capability",
+            parameterKeys: ["packet.dispatch.route_decision_digest"]
+          });
+        }
+        claim.state = "consumed";
+        claim.consumed_at = clock.now();
+      } else if (phase === "send") {
+        if (!claim || claim.decision_digest !== evidence.values.route_decision_digest || claim.state !== "consumed") {
+          throw new RoutingError("The writer exploration session has no consumed spawn proof.", {
+            code: "worker_exploration_unadmitted",
+            kind: "capability",
+            parameterKeys: ["packet.dispatch.route_decision_digest"]
+          });
+        }
+      }
+    }
     const liveModel = modelCatalog.snapshot()?.entries?.find((entry) =>
       entry.provider === decision.selected.provider && entry.exact_model === decision.selected.model);
     if (!liveModel?.selectable || typeof liveModel.provider_version !== "string"
@@ -275,6 +321,17 @@ export function createRoutingEngine({
         code: "model_unavailable",
         nextRoute: await nextRoute(decision)
       });
+    }
+    if (decision.operation === "worker") {
+      const proof = freshWorkerProof(liveModel, clock);
+      const fresh = proof?.proof_digest === decision.selected.worker_proof_digest;
+      if (!fresh) {
+        throw new RoutingError("The provider-owned writer proof is stale or no longer matches the exact selected identity.", {
+          code: "worker_proof_stale",
+          kind: "capability",
+          parameterKeys: ["packet.dispatch.route_decision_digest"]
+        });
+      }
     }
     const liveQuota = await quotaCatalog.snapshot();
     const availability = liveQuota.entries.find((entry) => entry.provider === decision.selected.provider
@@ -323,7 +380,8 @@ export function createRoutingEngine({
         provider: decision.selected.provider,
         model: decision.selected.model,
         provider_version: decision.selected.provider_version
-      }
+      },
+      worker_exploration: workerExploration
     };
   };
 

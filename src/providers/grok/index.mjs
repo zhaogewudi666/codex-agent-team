@@ -8,7 +8,7 @@ import {promisify} from "node:util";
 import {computePacketDigest, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, resolveTurnPolicy, validateTaskPacket} from "../../contract/index.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
-import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture} from "../../shared/native-canary.mjs";
+import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture, runNativeWriterCanary, verifyNativeWriterProof} from "../../shared/native-canary.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {inspectRouteEvidence} from "../../routing/index.mjs";
@@ -1409,6 +1409,9 @@ export function createGrokProvider(options = {}) {
   const nativeContinuationProofFactory = typeof options.nativeContinuationProof === "function"
     ? options.nativeContinuationProof
     : null;
+  const nativeWriterCanary = typeof options.nativeWriterCanary === "function"
+    ? options.nativeWriterCanary
+    : runNativeWriterCanary;
   const routeAdmission = typeof options.admitRoute === "function" ? options.admitRoute : null;
   const onAvailabilitySignal = typeof options.onAvailabilitySignal === "function"
     ? options.onAvailabilitySignal
@@ -1637,7 +1640,87 @@ export function createGrokProvider(options = {}) {
   }
 
   const provider = {
-    async health({native = false, model } = {}) {
+    async health({native = false, model, operation = "readonly" } = {}) {
+      if (operation === "worker") {
+        if (native !== true) {
+          return {
+            healthy: false,
+            provider: PROVIDER,
+            provider_version: providerVersion,
+            model: typeof model === "string" && model.trim().length > 0 ? model.trim() : configuredModel,
+            protocol: PROTOCOL,
+            inherited_mcp_count: 0,
+            injected_mcp_servers: [WORKER_REPO_MCP_NAME],
+            candidate_kind: "external-provider",
+            capabilities: routeCapabilities(),
+            health_evidence: {cli_probe: "not_requested", native_canary: "not_requested", continuation_canary: "not_requested", worker_canary: "failed", proven_operations: []},
+            error: "Native writer health requires native=true."
+          };
+        }
+        const readonly = await provider.health({native: true, model, operation: "readonly"});
+        readonly.health_evidence.worker_canary = "failed";
+        if (readonly.healthy !== true || readonly.health_evidence.continuation_canary !== "passed") {
+          readonly.healthy = false;
+          return readonly;
+        }
+        const attestation = readonly.native_canary?.attestation;
+        try {
+          const writerProofInput = {
+            provider: PROVIDER,
+            model: attestation.model,
+            providerVersion: readonly.provider_version,
+            protocol: PROTOCOL,
+            buildInfo: {
+              version: attestation.plugin_version,
+              commit: attestation.build_commit,
+              digest: attestation.facade_digest
+            },
+            spawn: provider.spawn,
+            poll: provider.poll,
+            send: provider.send,
+            close: provider.close,
+            cancel: provider.cancel,
+            timeoutSeconds: nativeTimeoutSeconds,
+            clock
+          };
+          const candidateWriterProof = await nativeWriterCanary(writerProofInput);
+          if (!verifyNativeWriterProof(candidateWriterProof, writerProofInput)) {
+            throw Object.assign(new Error("The native writer canary returned an invalid proof."), {
+              kind: "protocol", code: "native_writer_proof_invalid"
+            });
+          }
+          const publicWriterProof = structuredClone(candidateWriterProof);
+          if (!verifyNativeWriterProof(publicWriterProof, writerProofInput)) {
+            throw Object.assign(new Error("The native writer proof changed during public projection."), {
+              kind: "protocol", code: "native_writer_proof_invalid"
+            });
+          }
+          readonly.writer_proof = Object.freeze(publicWriterProof);
+          readonly.health_evidence.worker_canary = "passed";
+          readonly.health_evidence.proven_operations = ["readonly", "worker"];
+          return readonly;
+        } catch (error) {
+          readonly.healthy = false;
+          delete readonly.writer_proof;
+          readonly.writer_error = "The native Grok writer capability canary failed.";
+          return readonly;
+        }
+      }
+      if (operation !== "readonly") {
+        return {
+          healthy: false,
+          provider: PROVIDER,
+          provider_version: providerVersion,
+          model: configuredModel,
+          protocol: PROTOCOL,
+          inherited_mcp_count: 0,
+          injected_mcp_servers: [WORKER_REPO_MCP_NAME],
+          candidate_kind: "external-provider",
+          capabilities: routeCapabilities(),
+          health_evidence: {cli_probe: "not_requested", native_canary: "not_requested", continuation_canary: "not_requested", proven_operations: []},
+          error: "Native health operation must be readonly or worker."
+        };
+      }
       let started = null;
       let fixture = null;
       const healthEvidence = {

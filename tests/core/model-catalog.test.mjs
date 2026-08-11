@@ -25,6 +25,17 @@ const externalModel = (overrides = {}) => ({
   ...overrides
 });
 
+const workerProof = (model, overrides = {}) => ({
+  proof_digest: "d".repeat(64),
+  provider: "claude-code",
+  model,
+  provider_version: "1.0.0",
+  observed_at: "2026-08-11T00:00:00.000Z",
+  expires_at: "2026-08-11T00:15:00.000Z",
+  build_identity_digest: "e".repeat(64),
+  ...overrides
+});
+
 test("Claude aliases remain discovery inputs while native exact identity becomes the selectable model", async () => {
   const catalog = createModelCatalog({
     clock,
@@ -154,4 +165,45 @@ test("catalog lifecycle preserves every supported state without making non-verif
 
   assert.deepEqual(snapshot.entries.map(({status}) => status), states);
   assert.deepEqual(snapshot.entries.map(({selectable}) => selectable), [false, true, false, false, false]);
+});
+
+test("catalog strips worker operation unless an exact fresh proof has a bounded forward TTL", async () => {
+  const cases = [
+    ["valid", workerProof("model-valid"), true],
+    ["missing", undefined, false],
+    ["expired", workerProof("model-expired", {expires_at: "2026-08-10T23:59:59.999Z"}), false],
+    ["future", workerProof("model-future", {observed_at: "2026-08-11T00:00:00.001Z"}), false],
+    ["inverted", workerProof("model-inverted", {observed_at: "2026-08-11T00:10:00.000Z", expires_at: "2026-08-11T00:05:00.000Z"}), false],
+    ["oversized-ttl", workerProof("model-oversized-ttl", {expires_at: "2026-08-11T01:00:00.001Z"}), false],
+    ["oversized-digest", workerProof("model-oversized-digest", {proof_digest: `${"d".repeat(64)}0`}), false],
+    ["identity-drift", workerProof("different-model"), false]
+  ];
+  const catalog = createModelCatalog({
+    clock,
+    adapters: {
+      "claude-code": {
+        discover: async () => cases.map(([name, proof]) => externalModel({
+          discovery_id: name,
+          exact_model: `model-${name}`,
+          worker_proof: proof
+        }))
+      }
+    }
+  });
+
+  const snapshot = await catalog.refresh({invocation_id: "worker-proof-bounds"});
+  for (const [name, , valid] of cases) {
+    const entry = snapshot.entries.find(({discovery_id}) => discovery_id === name);
+    assert.equal(entry.operations.includes("worker"), valid, name);
+    assert.equal(entry.worker_proof !== null, valid, name);
+  }
+  await assertMatchesSchema("model-catalog.schema.json", snapshot, "bounded worker catalog");
+
+  const contradictory = structuredClone(snapshot);
+  const valid = contradictory.entries.find(({discovery_id}) => discovery_id === "valid");
+  valid.worker_proof = null;
+  await assert.rejects(
+    assertMatchesSchema("model-catalog.schema.json", contradictory, "worker operation without proof"),
+    /worker operation without proof must match|worker_proof|expected type/i
+  );
 });

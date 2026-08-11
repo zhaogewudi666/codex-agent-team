@@ -10,6 +10,7 @@ import test from "node:test";
 import { FakeClaudeCli, flagValue, hasFlag, streamEvents, toolNames } from "./helpers/fake-claude-cli.mjs";
 import { assertSanitizedErrorPayload, createProviderUnderTest } from "./helpers/provider.mjs";
 import { CLAUDE_MODEL } from "./helpers/task-packet.mjs";
+import {computeNativeWriterOwnedPathsDigest, computeNativeWriterProofDigest} from "../../src/shared/native-canary.mjs";
 
 const FIRST_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
 const SECOND_MARKER = "CODEX_AGENT_TEAM_CLAUDE_CONTINUATION_OK";
@@ -266,6 +267,79 @@ test("native health accepts a per-call model without mutating provider defaults"
   assert.equal(fallback.healthy, true);
   assert.equal(fallback.native_canary.attestation.model, CLAUDE_MODEL);
   assert.equal(flagValue(cli.launches[3].args, "--model"), CLAUDE_MODEL);
+});
+
+test("native worker health extends readonly proof through one provider-owned canary", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.227");
+  scriptTwoTurnCanary(cli);
+  const calls = [];
+  let proof = null;
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeCanaryCwd: process.cwd(),
+    nativeWriterCanary: async (input) => {
+      calls.push(input);
+      const body = {
+        proof_version: 1, operation: "worker", provider: input.provider, provider_version: input.providerVersion,
+        model: input.model, protocol: input.protocol, plugin_version: input.buildInfo.version, build_commit: input.buildInfo.commit,
+        facade_digest: input.buildInfo.digest, packet_digest: "1".repeat(64), base_sha: "2".repeat(40),
+        worktree_identity_digest: "3".repeat(64), owned_paths: ["src/value.mjs"], owned_paths_digest: computeNativeWriterOwnedPathsDigest(),
+        acceptance_digest: "5".repeat(64), final_result_digest: "6".repeat(64), deliberate_mcp_servers: ["repo"], same_session_turns: 2
+      };
+      proof = {...body, proof_digest: computeNativeWriterProofDigest(body)};
+      return proof;
+    }
+  });
+  const health = await provider.health({native: true, model: "claude-opus-5", operation: "worker"});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.worker_canary, "passed");
+  assert.deepEqual(health.health_evidence.proven_operations, ["readonly", "worker"]);
+  assert.deepEqual(health.writer_proof, proof);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, "claude-code");
+  assert.equal(calls[0].model, "claude-opus-5");
+  assert.equal(calls[0].providerVersion, "2.1.227");
+});
+
+test("Claude keeps an invalid candidate writer proof private on health failure", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.227");
+  scriptTwoTurnCanary(cli);
+  const secret = "candidate-secret-must-not-escape";
+  const privatePath = "/tmp/candidate-writer-private-path";
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeCanaryCwd: process.cwd(),
+    nativeWriterCanary: async () => ({
+      proof_digest: "invalid",
+      private_path: privatePath,
+      api_token: secret,
+      unbounded_candidate: "x".repeat(200_000)
+    })
+  });
+
+  const health = await provider.health({native: true, model: "claude-opus-5", operation: "worker"});
+  const serialized = JSON.stringify(health);
+  assert.equal(health.healthy, false);
+  assert.equal(health.health_evidence.worker_canary, "failed");
+  assert.equal(Object.hasOwn(health, "writer_proof"), false);
+  assert.doesNotMatch(serialized, /candidate-secret-must-not-escape|candidate-writer-private-path|unbounded_candidate/);
+});
+
+test("Claude health rejects writer operation without native mode and keeps readonly health write-free", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.227");
+  let writerCalls = 0;
+  const provider = await createProviderUnderTest({cli, nativeWriterCanary: async () => { writerCalls += 1; }});
+  const ordinary = await provider.health();
+  assert.equal(ordinary.healthy, true);
+  assert.equal(writerCalls, 0);
+  const invalid = await provider.health({operation: "worker"});
+  assert.equal(invalid.healthy, false);
+  assert.equal(invalid.error.provider_error_code, "native_writer_operation_requires_native");
+  assert.equal(writerCalls, 0);
 });
 
 test("native health falls back to environment model when per-call model is absent", async () => {

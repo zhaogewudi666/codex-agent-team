@@ -30,7 +30,7 @@
     "selected": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "required": ["provider", "model", "tier", "provider_version", "quota_bucket", "quota_state", "reserve_override", "exploration"],
+      "required": ["provider", "model", "tier", "provider_version", "quota_bucket", "quota_state", "reserve_override", "exploration", "worker_exploration", "worker_proof_digest"],
       "properties": {
         "provider": {"enum": ["claude-code", "grok-build"]},
         "model": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -39,7 +39,9 @@
         "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
         "quota_state": {"enum": ["unknown", "available", "low"]},
         "reserve_override": {"type": "boolean"},
-        "exploration": {"type": "boolean"}
+        "exploration": {"type": "boolean"},
+        "worker_exploration": {"type": "boolean"},
+        "worker_proof_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "alternatives": {
@@ -60,5 +62,9 @@
     "rejection_metrics": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
     "model_catalog_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "quota_snapshot_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-  }
+  },
+  "allOf": [{
+    "if": {"properties": {"operation": {"const": "worker"}, "selected": {"type": "object"}}},
+    "then": {"properties": {"selected": {"properties": {"worker_proof_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}}
+  }]
 }

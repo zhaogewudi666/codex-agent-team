@@ -10,6 +10,7 @@ import test from "node:test";
 
 import {createMcpServer, createServerOwnedRoutingSuppliers, serveStdio, TOOL_DEFINITIONS} from "../../src/mcp/server.mjs";
 import {createModelDiscoveryAdapters} from "../../src/routing/model-catalog.mjs";
+import {computeNativeWriterOwnedPathsDigest, computeNativeWriterProofDigest} from "../../src/shared/native-canary.mjs";
 
 const fakeProvider = (provider) => ({
   health: async () => ({provider, healthy: true}),
@@ -120,6 +121,39 @@ test("runtime tool definitions bind routing tools and graceful session close", (
     assert.match(tool.description, /awaiting_input/i);
     assert.match(tool.description, /graceful/i);
   }
+  assert.deepEqual(byName.get("agent_team_health").inputSchema.properties.operation.enum, ["readonly", "worker"]);
+});
+
+test("MCP health permits only an exact native writer operation and forwards no caller proof", async () => {
+  const calls = [];
+  const provider = (name) => ({
+    ...fakeProvider(name),
+    health: async (options) => {
+      calls.push({name, options});
+      return {provider: name, healthy: false};
+    }
+  });
+  const server = createMcpServer({
+    claude: provider("claude-code"),
+    grok: provider("grok-build"),
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  for (const argumentsValue of [{operation: "worker"}, {native: true, operation: "admin"}]) {
+    const response = await server.handle({jsonrpc: "2.0", id: 80, method: "tools/call", params: {
+      name: "agent_team_health", arguments: argumentsValue
+    }});
+    assert.equal(response.result.isError, true);
+  }
+  assert.deepEqual(calls, []);
+
+  await server.handle({jsonrpc: "2.0", id: 81, method: "tools/call", params: {
+    name: "agent_team_health",
+    arguments: {native: true, operation: "worker", claude_model: "claude-opus-5", grok_model: "grok-4.5"}
+  }});
+  assert.deepEqual(calls, [
+    {name: "claude-code", options: {native: true, model: "claude-opus-5", operation: "worker"}},
+    {name: "grok-build", options: {native: true, model: "grok-4.5", operation: "worker"}}
+  ]);
 });
 
 test("MCP health reads check-only update status without running a check", async () => {
@@ -285,6 +319,148 @@ test("server-owned native health proof freezes exact model identity while candid
     .discover({invocation_id: "unconfigured"});
   assert.equal(unconfiguredModels[0].status, "candidate");
   assert.equal(unconfiguredModels[0].native_proof, false);
+});
+
+test("server records writer capability only from an exact current-build provider proof", async () => {
+  let now = Date.parse("2026-08-12T00:00:00.000Z");
+  const buildInfo = {version: "0.5.0", commit: "build-commit", digest: "a".repeat(64)};
+  const suppliers = createServerOwnedRoutingSuppliers({
+    clock: {now: () => now},
+    env: {CODEX_AGENT_TEAM_CLAUDE_MODEL: "claude-opus-5"}
+  });
+  const proofBody = {
+    proof_version: 1,
+    operation: "worker",
+    provider: "claude-code",
+    provider_version: "2.1.227",
+    model: "claude-opus-5",
+    protocol: "stream-json",
+    plugin_version: buildInfo.version,
+    build_commit: buildInfo.commit,
+    facade_digest: buildInfo.digest,
+    packet_digest: "1".repeat(64),
+    base_sha: "2".repeat(40),
+    worktree_identity_digest: "3".repeat(64),
+    owned_paths: ["src/value.mjs"],
+    owned_paths_digest: computeNativeWriterOwnedPathsDigest(),
+    acceptance_digest: "5".repeat(64),
+    final_result_digest: "6".repeat(64),
+    deliberate_mcp_servers: ["repo"],
+    same_session_turns: 2
+  };
+  const workerProof = {...proofBody, proof_digest: computeNativeWriterProofDigest(proofBody)};
+  const health = {
+    provider: "claude-code",
+    healthy: true,
+    provider_version: "2.1.227",
+    protocol: "stream-json",
+    health_evidence: {native_canary: "passed", continuation_canary: "passed", worker_canary: "passed", proven_operations: ["readonly", "worker"]},
+    native_canary: {attestation: {
+      provider: "claude-code",
+      provider_version: "2.1.227",
+      model: "claude-opus-5",
+      protocol: "stream-json",
+      plugin_version: buildInfo.version,
+      build_commit: buildInfo.commit,
+      facade_digest: buildInfo.digest
+    }},
+    writer_proof: workerProof
+  };
+  assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+  let [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "writer-proof"});
+  assert.deepEqual(entry.operations, ["readonly", "worker"]);
+  assert.equal(entry.worker_proof.proof_digest, workerProof.proof_digest);
+  assert.equal(entry.worker_proof.provider, entry.provider);
+  assert.equal(entry.worker_proof.model, entry.exact_model);
+  assert.equal(entry.worker_proof.provider_version, entry.provider_version);
+  assert.match(entry.worker_proof.build_identity_digest, /^[0-9a-f]{64}$/);
+  const originalWriterExpiry = entry.worker_proof.expires_at;
+
+  for (const field of ["plugin_version", "build_commit", "facade_digest"]) {
+    for (const mutation of ["missing", "drifted"]) {
+      const invalidWriterClaim = structuredClone(health);
+      if (mutation === "missing") delete invalidWriterClaim.native_canary.attestation[field];
+      else invalidWriterClaim.native_canary.attestation[field] = field === "facade_digest" ? "b".repeat(64) : `different-${field}`;
+      assert.equal(
+        suppliers.recordNativeHealth("claude-code", invalidWriterClaim, {candidate: "claude-opus-5", buildInfo}),
+        false,
+        `${mutation} native attestation ${field} cannot authorize a writer claim`
+      );
+      [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"]
+        .discover({invocation_id: `writer-build-${field}-${mutation}`});
+      assert.equal(entry.native_proof, false);
+      assert.equal(entry.worker_proof ?? null, null);
+      assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+    }
+  }
+
+  const readonlyRefresh = {
+    ...health,
+    health_evidence: {native_canary: "passed", continuation_canary: "passed", worker_canary: "not_requested", proven_operations: ["readonly"]}
+  };
+  delete readonlyRefresh.writer_proof;
+  now += 60_000;
+  assert.equal(suppliers.recordNativeHealth("claude-code", readonlyRefresh, {candidate: "claude-opus-5", buildInfo}), true);
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "readonly-refresh"});
+  assert.deepEqual(entry.operations, ["readonly", "worker"], "same-identity readonly refresh preserves the still-fresh writer proof");
+  assert.equal(entry.worker_proof.proof_digest, workerProof.proof_digest);
+  assert.equal(entry.worker_proof.expires_at, originalWriterExpiry, "readonly refresh cannot extend writer proof expiry");
+
+  for (const field of ["plugin_version", "build_commit", "facade_digest"]) {
+    for (const mutation of ["missing", "drifted"]) {
+      const invalidBuildRefresh = structuredClone(readonlyRefresh);
+      if (mutation === "missing") delete invalidBuildRefresh.native_canary.attestation[field];
+      else invalidBuildRefresh.native_canary.attestation[field] = field === "facade_digest" ? "b".repeat(64) : `different-${field}`;
+      assert.equal(
+        suppliers.recordNativeHealth("claude-code", invalidBuildRefresh, {candidate: "claude-opus-5", buildInfo}),
+        true,
+        `${mutation} native attestation ${field} may retain readonly proof only`
+      );
+      [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"]
+        .discover({invocation_id: `readonly-build-${field}-${mutation}`});
+      assert.deepEqual(entry.operations, ["readonly"]);
+      assert.equal(entry.worker_proof, null, `${mutation} ${field} must revoke the previous writer proof`);
+      assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+    }
+  }
+
+  for (const workerCanary of ["failed", "unexpected-state"]) {
+    const nonPreservingRefresh = structuredClone(readonlyRefresh);
+    nonPreservingRefresh.health_evidence.worker_canary = workerCanary;
+    assert.equal(suppliers.recordNativeHealth("claude-code", nonPreservingRefresh, {candidate: "claude-opus-5", buildInfo}), true);
+    [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: `writer-${workerCanary}`});
+    assert.deepEqual(entry.operations, ["readonly"]);
+    assert.equal(entry.worker_proof, null, `${workerCanary} must revoke the previous writer proof`);
+    assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+  }
+
+  const contradictoryRefresh = structuredClone(readonlyRefresh);
+  contradictoryRefresh.writer_proof = workerProof;
+  suppliers.recordNativeHealth("claude-code", contradictoryRefresh, {candidate: "claude-opus-5", buildInfo});
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "writer-contradictory"});
+  assert.equal(entry.worker_proof ?? null, null, "a proof attached to not_requested state must revoke prior writer capability");
+  assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+
+  const driftedRefresh = structuredClone(readonlyRefresh);
+  driftedRefresh.native_canary.attestation.model = "claude-opus-5-drift";
+  assert.equal(suppliers.recordNativeHealth("claude-code", driftedRefresh, {candidate: "claude-opus-5", buildInfo}), true);
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "identity-drift"});
+  assert.deepEqual(entry.operations, ["readonly"]);
+  assert.equal(entry.worker_proof, null, "an exact-model drift revokes the previous writer proof");
+
+  assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "writer-restored"});
+  assert.deepEqual(entry.operations, ["readonly", "worker"]);
+  const forged = {...health, writer_proof: {...workerProof, facade_digest: "b".repeat(64)}};
+  assert.equal(suppliers.recordNativeHealth("claude-code", forged, {candidate: "claude-opus-5", buildInfo}), false);
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "forged-clears"});
+  assert.equal(entry.native_proof, false, "a failed fresh proof clears older mutable capability");
+
+  assert.equal(suppliers.recordNativeHealth("claude-code", health, {candidate: "claude-opus-5", buildInfo}), true);
+  now += 16 * 60_000;
+  [entry] = await createModelDiscoveryAdapters(suppliers.modelDiscovery)["claude-code"].discover({invocation_id: "writer-stale"});
+  assert.equal(entry.native_proof, false);
+  assert.equal(entry.worker_proof ?? null, null);
 });
 
 test("MCP repo tools forward only typed inputs to the repository command runner", async () => {

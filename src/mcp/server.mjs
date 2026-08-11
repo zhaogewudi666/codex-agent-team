@@ -9,9 +9,10 @@ import {loadBuildInfo} from "../shared/build-info.mjs";
 import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../contract/index.mjs";
 import {summarizeMcpValue} from "../contract/result.mjs";
 import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
-import {createRoutingEngine} from "../routing/index.mjs";
+import {computeRoutingDigest, createRoutingEngine} from "../routing/index.mjs";
 import {createModelDiscoveryAdapters} from "../routing/model-catalog.mjs";
 import {createQuotaTelemetryAdapters} from "../routing/quota-adapters.mjs";
+import {verifyNativeWriterProof} from "../shared/native-canary.mjs";
 import {createProductionUpdateComposition, readCheckOnlyUpdateStatus} from "../updates/cli-runtime.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
@@ -93,6 +94,10 @@ const taskFactsSchema = {
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({
     native: {type: "boolean"},
+    operation: {
+      enum: ["readonly", "worker"],
+      description: "Exact provider-owned native canary operation. worker is valid only with native=true and never writes a caller repository."
+    },
     claude_model: {
       type: "string",
       minLength: 1,
@@ -277,7 +282,7 @@ export function createServerOwnedRoutingSuppliers({
     const age = proof ? clock.now() - proof.observed_at : Number.POSITIVE_INFINITY;
     return proof && age >= 0 && age <= maximumFreshness ? proof : null;
   };
-  const recordNativeHealth = (provider, health, {candidate = null} = {}) => {
+  const recordNativeHealth = (provider, health, {candidate = null, buildInfo = null} = {}) => {
     const attestation = health?.native_canary?.attestation;
     const requestedCandidate = boundedCandidate(candidate);
     const knownCandidates = [...candidates.values()].filter((entry) => entry.provider === provider);
@@ -285,6 +290,7 @@ export function createServerOwnedRoutingSuppliers({
     if (exactCandidate === null) return false;
     addCandidate(provider, exactCandidate);
     const key = `${provider}\0${exactCandidate}`;
+    const previousProof = freshProof(provider, exactCandidate);
     proofs.delete(key);
     const providerVersion = boundedProviderVersion(health?.provider_version);
     const exactModel = boundedCandidate(attestation?.model);
@@ -299,11 +305,72 @@ export function createServerOwnedRoutingSuppliers({
       && protocol !== null
       && attestation?.protocol === protocol;
     if (!exact) return false;
-    const operations = (Array.isArray(health?.health_evidence?.proven_operations)
+    const hasExplicitOperations = Array.isArray(health?.health_evidence?.proven_operations);
+    const reportedOperations = (hasExplicitOperations
       ? health.health_evidence.proven_operations
       : ["readonly"])
       .filter((value) => typeof value === "string" && value.length > 0)
       .slice(0, 16);
+    const workerCanary = health?.health_evidence?.worker_canary;
+    const hasWriterProof = Object.hasOwn(health ?? {}, "writer_proof");
+    const exactWriterClaim = workerCanary === "passed"
+      && JSON.stringify(reportedOperations) === JSON.stringify(["readonly", "worker"])
+      && hasWriterProof;
+    const writerArtifactsReported = workerCanary === "passed"
+      || reportedOperations.includes("worker")
+      || hasWriterProof;
+    if (writerArtifactsReported && !exactWriterClaim) return false;
+    const buildIdentityComplete = [buildInfo?.version, buildInfo?.commit, buildInfo?.digest]
+      .every((value) => typeof value === "string" && value.length > 0);
+    const attestedBuildExact = buildIdentityComplete
+      && [attestation?.plugin_version, attestation?.build_commit, attestation?.facade_digest]
+        .every((value) => typeof value === "string" && value.length > 0)
+      && attestation.plugin_version === buildInfo.version
+      && attestation.build_commit === buildInfo.commit
+      && attestation.facade_digest === buildInfo.digest;
+    const writerExact = exactWriterClaim && attestedBuildExact && verifyNativeWriterProof(health.writer_proof, {
+      provider,
+      model: exactModel,
+      providerVersion,
+      protocol,
+      buildInfo
+    });
+    if (exactWriterClaim && !writerExact) return false;
+    const buildIdentityDigest = buildIdentityComplete
+      ? computeRoutingDigest("worker-build-identity", {
+          version: buildInfo.version,
+          commit: buildInfo.commit,
+          digest: buildInfo.digest
+        })
+      : null;
+    const now = clock.now();
+    const previousWorkerProof = previousProof?.worker_proof;
+    const ordinaryReadonlyRefresh = hasExplicitOperations
+      && JSON.stringify(reportedOperations) === JSON.stringify(["readonly"])
+      && !hasWriterProof
+      && (workerCanary === undefined || workerCanary === "not_requested");
+    const preserveWriterProof = ordinaryReadonlyRefresh
+      && attestedBuildExact
+      && previousProof?.exact_model === exactModel
+      && previousProof?.provider_version === providerVersion
+      && previousProof?.protocol === protocol
+      && previousWorkerProof?.provider === provider
+      && previousWorkerProof?.model === exactModel
+      && previousWorkerProof?.provider_version === providerVersion
+      && previousWorkerProof?.build_identity_digest === buildIdentityDigest
+      && Date.parse(previousWorkerProof?.observed_at ?? "") <= now
+      && Date.parse(previousWorkerProof?.expires_at ?? "") > now
+      && Date.parse(previousWorkerProof.expires_at) - Date.parse(previousWorkerProof.observed_at) <= maximumFreshness;
+    const operations = writerExact || preserveWriterProof ? ["readonly", "worker"] : ["readonly"];
+    const workerProof = writerExact ? Object.freeze({
+      proof_digest: health.writer_proof.proof_digest,
+      provider,
+      model: exactModel,
+      provider_version: providerVersion,
+      observed_at: new Date(now).toISOString(),
+      expires_at: new Date(now + maximumFreshness).toISOString(),
+      build_identity_digest: buildIdentityDigest
+    }) : preserveWriterProof ? previousWorkerProof : null;
     const proof = Object.freeze({
       provider,
       discovery_id: exactCandidate,
@@ -319,8 +386,9 @@ export function createServerOwnedRoutingSuppliers({
       provider_version: providerVersion,
       quota_bucket: "default",
       source: "server-native-health",
-      observed_at: clock.now(),
-      protocol
+      observed_at: now,
+      protocol,
+      worker_proof: workerProof
     });
     proofs.set(key, proof);
     trimMap(proofs);
@@ -455,13 +523,26 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
     const target = route(name);
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
     if (target.method === "health") {
+      const allowedHealthKeys = new Set(["native", "operation", "claude_model", "grok_model"]);
+      const unexpectedHealthKey = Object.keys(args).find((key) => !allowedHealthKeys.has(key));
+      if (unexpectedHealthKey) {
+        throw Object.assign(new Error("agent_team_health received an unsupported field."), {
+          kind: "configuration", code: "health_argument_invalid", parameterKeys: [unexpectedHealthKey]
+        });
+      }
       const hasClaudeModel = Object.hasOwn(args, "claude_model");
       const hasGrokModel = Object.hasOwn(args, "grok_model");
-      if ((hasClaudeModel || hasGrokModel) && args.native !== true) {
+      const hasOperation = Object.hasOwn(args, "operation");
+      if ((hasClaudeModel || hasGrokModel || hasOperation) && args.native !== true) {
         throw Object.assign(
-          new Error("Exact provider model overrides are valid only with native=true for agent_team_health."),
-          {kind: "configuration", parameterKeys: [hasClaudeModel ? "claude_model" : "grok_model", "native"]}
+          new Error("Exact provider model and operation overrides are valid only with native=true for agent_team_health."),
+          {kind: "configuration", parameterKeys: [hasClaudeModel ? "claude_model" : hasGrokModel ? "grok_model" : "operation", "native"]}
         );
+      }
+      if (hasOperation && args.operation !== "readonly" && args.operation !== "worker") {
+        throw Object.assign(new Error("operation must be readonly or worker."), {
+          kind: "configuration", code: "health_operation_invalid", parameterKeys: ["operation"]
+        });
       }
       let claudeModel = null;
       if (hasClaudeModel) {
@@ -491,14 +572,18 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
         const grokHealthOptions = grokModel === null
           ? {native: true}
           : {native: true, model: grokModel};
+        if (hasOperation) {
+          claudeHealthOptions.operation = args.operation;
+          grokHealthOptions.operation = args.operation;
+        }
         const [claudeHealth, grokHealth, routingSnapshot, updateStatus] = await Promise.all([
           claude.health(claudeHealthOptions),
           grok.health(grokHealthOptions),
           routing.snapshot(),
           readUpdateStatus()
         ]);
-        routingEvidence?.recordNativeHealth?.("claude-code", claudeHealth, {candidate: claudeModel});
-        routingEvidence?.recordNativeHealth?.("grok-build", grokHealth, {candidate: grokModel});
+        routingEvidence?.recordNativeHealth?.("claude-code", claudeHealth, {candidate: claudeModel, buildInfo});
+        routingEvidence?.recordNativeHealth?.("grok-build", grokHealth, {candidate: grokModel, buildInfo});
         return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot, updates: updateStatus};
       }
       const [claudeHealth, grokHealth, routingSnapshot, updateStatus] = await Promise.all([

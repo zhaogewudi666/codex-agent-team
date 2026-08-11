@@ -50,6 +50,17 @@ const task = (overrides = {}) => ({
   ...overrides
 });
 
+const workerProof = (overrides = {}) => ({
+  proof_digest: "d".repeat(64),
+  provider: "grok-build",
+  model: "grok-new",
+  provider_version: "1.0.0",
+  observed_at: new Date(NOW).toISOString(),
+  expires_at: new Date(NOW + 15 * 60_000).toISOString(),
+  build_identity_digest: "e".repeat(64),
+  ...overrides
+});
+
 test("hard capability, entitlement, health, context, operation, and quota gates run before tier ranking", () => {
   const router = createTaskRouter({clock});
   const models = [
@@ -198,7 +209,9 @@ test("ten-task starvation selects one suitable read-only exploration lane but ne
   }
   const router = createTaskRouter({clock, ledger});
   const models = [
-    model("claude-code", "claude-balanced", "balanced", "2026-08-10"),
+    model("claude-code", "claude-balanced", "balanced", "2026-08-10", {
+      worker_proof: workerProof({provider: "claude-code", model: "claude-balanced"})
+    }),
     model("grok-build", "grok-balanced", "balanced", "2026-08-01")
   ];
   const facts = {models, availability: [available("claude-code"), available("grok-build")]};
@@ -212,7 +225,7 @@ test("ten-task starvation selects one suitable read-only exploration lane but ne
   assert.notEqual(worker.selected.exploration, true);
 });
 
-test("a model with no accepted evidence can explore read-only but cannot own a worker", async () => {
+test("accepted evidence never replaces a fresh exact writer proof", async () => {
   const ledger = createRoutingEvidenceLedger();
   const router = createTaskRouter({clock, ledger});
   const facts = {
@@ -239,7 +252,116 @@ test("a model with no accepted evidence can explore read-only but cannot own a w
     ttvr_ms: 500,
     cost_units: 1
   });
+  const workerAfterEvidence = router.resolve(task({operation: "worker"}), facts);
+  assert.equal(workerAfterEvidence.selected, null);
+  assert.equal(workerAfterEvidence.rejections[0].reason, "model_unproven_for_write");
+
+  facts.models[0].worker_proof = workerProof();
   assert.equal(router.resolve(task({operation: "worker"}), facts).selected.model, "grok-new");
+});
+
+test("one fresh exact writer proof admits a zero-evidence isolated worker exploration", () => {
+  const router = createTaskRouter({clock});
+  const proven = model("grok-build", "grok-new", "balanced", "2026-08-11", {
+    worker_proof: workerProof()
+  });
+  const selected = router.resolve(task({operation: "worker"}), {
+    models: [proven],
+    availability: [available("grok-build")]
+  }).selected;
+  assert.equal(selected.model, "grok-new");
+  assert.equal(selected.exploration, true);
+  assert.equal(selected.worker_exploration, true);
+  assert.equal(selected.worker_proof_digest, "d".repeat(64));
+
+  for (const invalid of [
+    workerProof({provider: "claude-code"}),
+    workerProof({model: "other"}),
+    workerProof({provider_version: "2.0.0"}),
+    workerProof({expires_at: new Date(NOW - 1).toISOString()}),
+    workerProof({observed_at: new Date(NOW + 1).toISOString()}),
+    workerProof({expires_at: new Date(NOW + 60 * 60_000 + 1).toISOString()}),
+    workerProof({proof_digest: "bad"})
+  ]) {
+    const rejected = router.resolve(task({operation: "worker"}), {
+      models: [{...proven, worker_proof: invalid}], availability: [available("grok-build")]
+    });
+    assert.equal(rejected.selected, null);
+    assert.equal(rejected.rejections[0].reason, "model_unproven_for_write");
+  }
+});
+
+test("routing consumes one writer proof at spawn and rejects replay and concurrent decisions", async () => {
+  const discovered = model("grok-build", "grok-new", "balanced", "2026-08-11", {worker_proof: workerProof()});
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {"grok-build": {discover: async () => [discovered]}},
+    quotaAdapters: {"grok-build": {probe: async () => [available("grok-build")]}}
+  });
+  const facts = task({operation: "worker", invocation_id: "writer-proof-first"});
+  const concurrentPlans = await Promise.all([
+    engine.resolve(facts),
+    engine.resolve({...facts, invocation_id: "writer-proof-concurrent"})
+  ]);
+  assert.equal(concurrentPlans.filter((plan) => plan.selected?.worker_exploration === true).length, 1);
+  assert.equal(concurrentPlans.filter((plan) => plan.selected === null).length, 1);
+  const first = concurrentPlans.find((plan) => plan.selected !== null);
+  const unavailable = concurrentPlans.find((plan) => plan.selected === null);
+  assert.equal(unavailable.rejections[0].reason, "model_unproven_for_write");
+  await assertMatchesSchema("route-decision.schema.json", first.decision, "worker route decision");
+  const missingDecisionProof = structuredClone(first.decision);
+  missingDecisionProof.selected.worker_proof_digest = null;
+  await assert.rejects(
+    assertMatchesSchema("route-decision.schema.json", missingDecisionProof, "worker decision without proof"),
+    /worker decision without proof must match|worker_proof_digest|expected type/i
+  );
+
+  const packet = {
+    task_id: facts.task_id,
+    task_level: facts.task_level,
+    objective: facts.objective,
+    environment: {provider: "grok-build", model: "grok-new", operation: "worker"},
+    dispatch: {
+      model_catalog_digest: first.model_catalog_digest,
+      quota_snapshot_digest: first.quota_snapshot_digest,
+      route_decision_digest: first.route_decision_digest
+    }
+  };
+  const concurrentAdmissions = await Promise.allSettled([
+    engine.admit({packet, phase: "spawn"}),
+    engine.admit({packet, phase: "spawn"})
+  ]);
+  assert.equal(concurrentAdmissions.filter(({status}) => status === "fulfilled").length, 1);
+  assert.equal(concurrentAdmissions.find(({status}) => status === "fulfilled").value.worker_exploration, true);
+  assert.equal(concurrentAdmissions.find(({status}) => status === "rejected").reason.code, "worker_exploration_consumed");
+  assert.equal((await engine.admit({packet, phase: "send"})).admitted, true, "the admitted same session may continue");
+});
+
+test("writer exploration mismatch or failed admission consumes proof until a fresh digest arrives", async () => {
+  let proof = workerProof();
+  let quotaState = "available";
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {"grok-build": {discover: async () => [model("grok-build", "grok-new", "balanced", "2026-08-11", {worker_proof: proof})]}},
+    quotaAdapters: {"grok-build": {probe: async () => [available("grok-build", quotaState)]}}
+  });
+  const facts = task({operation: "worker", invocation_id: "writer-proof-failure"});
+  const first = await engine.resolve(facts);
+  const packet = {
+    task_id: facts.task_id, task_level: facts.task_level, objective: facts.objective,
+    environment: {provider: "grok-build", model: "grok-new", operation: "worker"},
+    dispatch: {model_catalog_digest: first.model_catalog_digest, quota_snapshot_digest: first.quota_snapshot_digest, route_decision_digest: first.route_decision_digest}
+  };
+  quotaState = "exhausted";
+  await engine.resolve({...facts, invocation_id: "quota-refresh"});
+  await assert.rejects(engine.admit({packet, phase: "spawn"}), (error) => error.code === "provider_quota_exhausted");
+  quotaState = "available";
+  assert.equal((await engine.resolve({...facts, invocation_id: "same-proof"})).selected, null);
+
+  proof = workerProof({proof_digest: "f".repeat(64)});
+  const fresh = await engine.resolve({...facts, invocation_id: "fresh-proof"});
+  assert.equal(fresh.selected.model, "grok-new");
+  assert.equal(fresh.selected.worker_proof_digest, "f".repeat(64));
 });
 
 test("route admission binds exact digests, rejects partial or tampered packets, and exposes the next route", async () => {
