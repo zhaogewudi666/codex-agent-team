@@ -31,9 +31,10 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["mode", "task10_complete", "catalog_digest", "catalog_age_ms"],
+          "required": ["mode", "catalog_coverage_complete", "task10_complete", "catalog_digest", "catalog_age_ms"],
           "properties": {
-            "mode": {"enum": ["catalog_complete", "explicit_subset"]},
+            "mode": {"enum": ["catalog_complete", "explicit_subset", "unproven"]},
+            "catalog_coverage_complete": {"type": "boolean"},
             "task10_complete": {"type": "boolean"},
             "catalog_digest": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
             "catalog_age_ms": {"type": ["integer", "null"], "minimum": 0, "maximum": 900000}
@@ -99,6 +100,7 @@
           ,"catalog_entry_invalid"
           ,"catalog_coverage_mismatch"
           ,"candidate_model_sensitive"
+          ,"candidate_model_unrecognized"
           ,"inventory_budget_exceeded"
           ,"inventory_budget_invalid"
         ]
@@ -157,6 +159,13 @@
                 "provider_budget",
                 "provider_protocol",
                 "provider_transport",
+                "provider_permission",
+                "provider_timeout",
+                "provider_configuration",
+                "provider_capability",
+                "provider_path_boundary",
+                "provider_stale_activation",
+                "provider_cancelled",
                 "native_attestation_boundary_failed",
                 "catalog_provider_version_mismatch",
                 "adapter_close_failed",
@@ -164,8 +173,16 @@
               ]
             },
             "stage": {"enum": ["health", "native_attestation", "native_canary", "continuation_canary", "close"]},
-            "category": {"enum": ["authentication", "budget", "protocol", "transport", "provider"]}
-          }
+            "category": {"enum": ["authentication", "budget", "protocol", "transport", "provider", "permission", "timeout", "configuration", "capability", "path_boundary", "stale_activation", "cancelled"]},
+            "failure_reason": {"enum": ["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown", "timeout", "configuration", "capability", "path_boundary", "stale_activation", "cancelled"]},
+            "retryability": {"enum": ["after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"]}
+          },
+          "allOf": [
+            {
+              "if": {"required": ["stage"], "properties": {"stage": {"const": "health"}}},
+              "then": {"required": ["failure_reason", "retryability"]}
+            }
+          ]
         }
       ]
     },
@@ -327,7 +344,7 @@
       "then": {
         "properties": {
           "build": {"type": "object"},
-          "coverage": {"type": "object", "properties": {"mode": {"const": "catalog_complete"}, "task10_complete": {"const": true}}},
+          "coverage": {"type": "object", "properties": {"mode": {"const": "catalog_complete"}, "catalog_coverage_complete": {"const": true}, "task10_complete": {"const": true}}},
           "candidates": {"properties": {"claude": {"minItems": 1}, "grok": {"minItems": 1}}},
           "cases": {"minItems": 2, "items": {"required": ["healthy"], "properties": {"healthy": {"const": true}}}},
           "repository_scope": {"type": "object", "properties": {"unchanged": {"const": true}, "proven": {"const": true}, "failure": {"type": "null"}, "after": {"type": "object"}}},
@@ -336,12 +353,25 @@
       }
     },
     {
-      "if": {"properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"const": "catalog_complete"}}}}},
-      "then": {"properties": {"coverage": {"properties": {"task10_complete": {"const": true}, "catalog_digest": {"$ref": "#/$defs/digest"}, "catalog_age_ms": {"type": "integer"}}}}}
+      "if": {"required": ["coverage"], "properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"const": "catalog_complete"}}}}},
+      "then": {"properties": {"coverage": {"properties": {"catalog_coverage_complete": {"const": true}, "catalog_digest": {"$ref": "#/$defs/digest"}, "catalog_age_ms": {"type": "integer"}}}}}
     },
     {
-      "if": {"properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"const": "explicit_subset"}}}}},
-      "then": {"properties": {"healthy": {"const": false}, "coverage": {"properties": {"task10_complete": {"const": false}, "catalog_digest": {"type": "null"}, "catalog_age_ms": {"type": "null"}}}}}
+      "if": {"required": ["coverage"], "properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"enum": ["explicit_subset", "unproven"]}}}}},
+      "then": {"properties": {"healthy": {"const": false}, "coverage": {"properties": {"catalog_coverage_complete": {"const": false}, "task10_complete": {"const": false}, "catalog_digest": {"type": "null"}, "catalog_age_ms": {"type": "null"}}}}}
+    },
+    {
+      "if": {"required": ["coverage"], "properties": {"coverage": {"type": "object", "required": ["task10_complete"], "properties": {"task10_complete": {"const": true}}}}},
+      "then": {
+        "properties": {
+          "healthy": {"const": true},
+          "coverage": {"properties": {"mode": {"const": "catalog_complete"}, "catalog_coverage_complete": {"const": true}}},
+          "candidates": {"properties": {"claude": {"minItems": 1}, "grok": {"minItems": 1}}},
+          "cases": {"minItems": 2, "items": {"required": ["healthy"], "properties": {"healthy": {"const": true}}}},
+          "repository_scope": {"type": "object", "properties": {"unchanged": {"const": true}, "proven": {"const": true}, "failure": {"type": "null"}, "after": {"type": "object"}}},
+          "failure_codes": {"maxItems": 0}
+        }
+      }
     }
   ]
 }

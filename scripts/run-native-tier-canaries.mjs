@@ -182,25 +182,43 @@ export async function createNativeCanaryProvider({provider, model, buildInfo}) {
   invalidInput("candidate_provider_invalid");
 }
 
-function normalizeCandidate(value) {
+const MODEL_ID_PATTERNS = Object.freeze({
+  claude: /^claude-[A-Za-z0-9][A-Za-z0-9._-]{0,248}$/,
+  grok: /^grok-[A-Za-z0-9][A-Za-z0-9._-]{0,250}$/
+});
+
+function candidateHasSensitiveShape(value) {
+  return /[\u0000-\u001f\u007f-\u009f]/u.test(value)
+    || /^(?:hf_[A-Za-z0-9._-]+|(?:sk|xai)-[A-Za-z0-9._-]{8,}|(?:ghp_|github_pat_)[A-Za-z0-9._-]{8,})$/i.test(value)
+    || /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}$/.test(value)
+    || /(?:^|[^a-z0-9])(?:authorization|bearer|token|password|passwd|secret|api[_ -]?key|private[_ -]?key)(?:$|[^a-z0-9])/i.test(value)
+    || value.includes("/")
+    || value.includes("\\")
+    || /(?:^|[.-])\.\.(?:$|[.-])/.test(value)
+    || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)
+    || /^[^\s/:]+:[^\s@]+@[^\s]+$/.test(value);
+}
+
+function validateCandidate(provider, value, selectable = null) {
   if (typeof value !== "string") invalidInput("candidate_model_invalid");
-  const candidate = value.trim();
-  if (candidate.length === 0
-    || Buffer.byteLength(candidate) > 256
-    || /[\u0000-\u001f\u007f-\u009f]/u.test(candidate)) {
-    invalidInput("candidate_model_invalid");
+  if (candidateHasSensitiveShape(value)) invalidInput("candidate_model_sensitive");
+  if (value.length === 0
+    || value !== value.trim()
+    || Buffer.byteLength(value) > 256
+    || !MODEL_ID_PATTERNS[provider]?.test(value)) {
+    invalidInput("candidate_model_unrecognized");
   }
-  const sensitive = /(?:^|[^a-z0-9])(?:authorization|bearer|token|password|passwd|secret|api[_ -]?key|private[_ -]?key)(?:$|[^a-z0-9])/i.test(candidate)
-    || /^(?:sk|xai)-[A-Za-z0-9._-]{12,}$/i.test(candidate)
-    || /^(?:ghp|github_pat)_[A-Za-z0-9_]{12,}$/i.test(candidate)
-    || candidate.startsWith("/")
-    || candidate.startsWith("~/")
-    || /^[A-Za-z]:[\\/]/.test(candidate)
-    || /^(?:\\\\|\/\/)[^/\\]/.test(candidate)
-    || /^[A-Za-z][A-Za-z0-9+.-]*:(?:\/\/|\/)/.test(candidate)
-    || /^[^\s/:]+:[^\s@]+@[^\s]+$/.test(candidate);
-  if (sensitive) invalidInput("candidate_model_sensitive");
-  return candidate;
+  if (selectable !== null && !selectable.has(`${PROVIDERS[provider].name}\0${value}`)) {
+    invalidInput("candidate_model_unrecognized");
+  }
+  return value;
+}
+
+function validateCandidateSet(rawCandidates, selectable = null) {
+  return Object.fromEntries(Object.keys(PROVIDERS).map((provider) => [
+    provider,
+    rawCandidates[provider].map((value) => validateCandidate(provider, value, selectable))
+  ]));
 }
 
 function validateBuildIdentity(identity) {
@@ -230,9 +248,31 @@ export async function loadCatalogManifest({file, maximumBytes = MAX_CATALOG_BYTE
   }
 }
 
-const isoMilliseconds = (value) => typeof value === "string" ? Date.parse(value) : Number.NaN;
+function isRfc3339DateTime(value) {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (match === null) return false;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, , zone] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  const maximumDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day > maximumDay) return false;
+  if (zone !== "Z") {
+    const zoneHour = Number(zone.slice(1, 3));
+    const zoneMinute = Number(zone.slice(4, 6));
+    if (zoneHour > 23 || zoneMinute > 59) return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
 
-function validateCatalogCoverage(catalog, candidates, now) {
+const isoMilliseconds = (value) => isRfc3339DateTime(value) ? Date.parse(value) : Number.NaN;
+
+function validateCatalogCoverage(catalog, rawCandidates, now) {
   if (catalog === null || typeof catalog !== "object" || Array.isArray(catalog)
     || catalog.catalog_version !== 1
     || !Array.isArray(catalog.entries)
@@ -262,6 +302,7 @@ function validateCatalogCoverage(catalog, candidates, now) {
       || entry.healthy !== true
       || entry.native_proof !== true
       || exactModel === null
+      || !MODEL_ID_PATTERNS[entry.provider === "claude-code" ? "claude" : "grok"]?.test(exactModel)
       || providerVersion === null
       || providerVersion.length === 0
       || providerVersion.length > 128
@@ -278,6 +319,7 @@ function validateCatalogCoverage(catalog, candidates, now) {
       tier: entry.tier
     });
   }
+  const candidates = validateCandidateSet(rawCandidates, selectable);
   const expectedKeys = [
     ...candidates.claude.map((model) => `claude-code\0${model}`),
     ...candidates.grok.map((model) => `grok-build\0${model}`)
@@ -288,16 +330,18 @@ function validateCatalogCoverage(catalog, candidates, now) {
   return {
     coverage: {
       mode: "catalog_complete",
-      task10_complete: true,
+      catalog_coverage_complete: true,
+      task10_complete: false,
       catalog_digest: catalog.digest,
       catalog_age_ms: catalogAge
     },
-    selectable
+    selectable,
+    candidates
   };
 }
 
 function parseInvocation(argv, env) {
-  const candidates = {claude: [], grok: []};
+  const rawCandidates = {claude: [], grok: []};
   let catalogFile = null;
   let allowSubset = false;
   for (let index = 0; index < argv.length; index += 1) {
@@ -330,22 +374,23 @@ function parseInvocation(argv, env) {
       }
     }
     if (provider === null) invalidInput("candidate_argument_invalid");
-    candidates[provider].push(normalizeCandidate(value));
+    if (typeof value !== "string") invalidInput("candidate_model_invalid");
+    rawCandidates[provider].push(value);
   }
   for (const [provider, environmentName] of [
     ["claude", "CODEX_AGENT_TEAM_CLAUDE_MODEL"],
     ["grok", "CODEX_AGENT_TEAM_GROK_MODEL"]
   ]) {
     if (typeof env?.[environmentName] === "string" && env[environmentName].trim().length > 0) {
-      candidates[provider].push(normalizeCandidate(env[environmentName]));
+      rawCandidates[provider].push(env[environmentName]);
     }
-    candidates[provider] = [...new Set(candidates[provider])];
-    if (candidates[provider].length === 0) invalidInput("candidate_provider_missing");
-    if (candidates[provider].length > 8) invalidInput("candidate_limit_exceeded");
+    rawCandidates[provider] = [...new Set(rawCandidates[provider])];
+    if (rawCandidates[provider].length === 0) invalidInput("candidate_provider_missing");
+    if (rawCandidates[provider].length > 8) invalidInput("candidate_limit_exceeded");
   }
   if (catalogFile === null && !allowSubset) invalidInput("catalog_required");
   if (catalogFile !== null && allowSubset) invalidInput("catalog_argument_invalid");
-  return {candidates, catalogFile, allowSubset};
+  return {rawCandidates, catalogFile, allowSubset};
 }
 
 function attestationMatches(attestation, {detail, model, buildIdentity, providerVersion, protocol}) {
@@ -363,23 +408,90 @@ function attestationMatches(attestation, {detail, model, buildIdentity, provider
     && attestation.injected_mcp_servers[0] === "repo";
 }
 
+const PUBLIC_FAILURE_CLASSES = new Set([
+  "authentication", "budget", "protocol", "transport", "provider", "permission", "timeout",
+  "configuration", "capability", "path_boundary", "stale_activation", "cancelled"
+]);
+const PUBLIC_FAILURE_REASONS = new Set([
+  "authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout",
+  "transport", "protocol", "permission", "provider_unknown", "timeout", "configuration", "capability",
+  "path_boundary", "stale_activation", "cancelled"
+]);
+const PUBLIC_RETRYABILITY = new Set([
+  "after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"
+]);
+
+const publicToken = (value) => typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value)
+  ? value
+  : null;
+
+function defaultRetryability(category) {
+  return ({
+    authentication: "after_external_resolution",
+    budget: "after_external_resolution",
+    permission: "fresh_session",
+    timeout: "fresh_session",
+    stale_activation: "fresh_session",
+    transport: "backoff",
+    protocol: "not_retryable",
+    configuration: "not_retryable",
+    capability: "not_retryable",
+    path_boundary: "not_retryable",
+    cancelled: "not_retryable",
+    provider: "unknown"
+  })[category] ?? "unknown";
+}
+
+function classFromReason(reason) {
+  if (["balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout"].includes(reason)) return "budget";
+  if (PUBLIC_FAILURE_CLASSES.has(reason)) return reason;
+  if (reason === "provider_unknown") return "provider";
+  return null;
+}
+
+function classFromDiagnostic(value) {
+  const diagnostic = typeof value === "string" ? value.slice(0, 512).toLowerCase() : "";
+  if (/path[_ -]?boundary|outside (?:the )?(?:frozen )?(?:path|ownership)/.test(diagnostic)) return "path_boundary";
+  if (/stale[_ -]?activation|version mismatch/.test(diagnostic)) return "stale_activation";
+  if (/config|invalid (?:model|provider|setting)/.test(diagnostic)) return "configuration";
+  if (/capabilit|unsupported|unavailable operation/.test(diagnostic)) return "capability";
+  if (/permission|denied|not allowed/.test(diagnostic)) return "permission";
+  if (/cancelled|canceled|abort/.test(diagnostic)) return "cancelled";
+  if (/timeout|timed out|deadline/.test(diagnostic)) return "timeout";
+  if (/auth|credential/.test(diagnostic)) return "authentication";
+  if (/quota|balance|budget|rate limit/.test(diagnostic)) return "budget";
+  if (/protocol|schema|attest|identity/.test(diagnostic)) return "protocol";
+  if (/transport|spawn|process|stdin|stdout|close|quiesc/.test(diagnostic)) return "transport";
+  return null;
+}
+
 function classifyPublicFailure(value) {
-  const publicFields = [
-    value?.failure_reason,
-    value?.kind,
-    value?.class,
-    value?.code,
-    value?.error?.failure_reason,
-    value?.error?.kind,
-    value?.error?.class,
-    value?.error?.code
-  ].filter((entry) => typeof entry === "string").map((entry) => entry.slice(0, 128).toLowerCase());
-  const matches = (pattern) => publicFields.some((entry) => pattern.test(entry));
-  if (matches(/auth|credential|permission/)) return "authentication";
-  if (matches(/quota|balance|budget|limit|timeout|rate/)) return "budget";
-  if (matches(/protocol|schema|attest|identity/)) return "protocol";
-  if (matches(/transport|spawn|process|stdin|stdout|close|quiesc/)) return "transport";
-  return "provider";
+  const typedSources = [value, value?.payload, value?.error]
+    .filter((entry) => entry !== null && typeof entry === "object");
+  let category = null;
+  let failureReason = null;
+  let retryability = null;
+  for (const source of typedSources) {
+    const exactClass = publicToken(source.class) ?? publicToken(source.kind);
+    const exactReason = publicToken(source.failure_reason);
+    const exactRetryability = publicToken(source.retryability);
+    if (category === null && PUBLIC_FAILURE_CLASSES.has(exactClass)) category = exactClass;
+    if (failureReason === null && PUBLIC_FAILURE_REASONS.has(exactReason)) failureReason = exactReason;
+    if (retryability === null && PUBLIC_RETRYABILITY.has(exactRetryability)) retryability = exactRetryability;
+  }
+  category ??= classFromReason(failureReason);
+  const diagnostic = typeof value?.error === "string"
+    ? value.error
+    : typeof value === "string"
+      ? value
+      : typeof value?.message === "string"
+        ? value.message
+        : null;
+  category ??= classFromDiagnostic(diagnostic);
+  category ??= "provider";
+  failureReason ??= category === "provider" ? "provider_unknown" : category;
+  retryability ??= defaultRetryability(category);
+  return {category, failureReason, retryability};
 }
 
 const healthFailureCode = (category) => ({
@@ -387,23 +499,39 @@ const healthFailureCode = (category) => ({
   budget: "provider_budget",
   protocol: "provider_protocol",
   transport: "provider_transport",
-  provider: "provider_health_failed"
-})[category];
+  provider: "provider_health_failed",
+  permission: "provider_permission",
+  timeout: "provider_timeout",
+  configuration: "provider_configuration",
+  capability: "provider_capability",
+  path_boundary: "provider_path_boundary",
+  stale_activation: "provider_stale_activation",
+  cancelled: "provider_cancelled"
+})[category] ?? "provider_health_failed";
 
-const failureRecord = (code, stage, category) => ({code, stage, category});
+const failureRecord = (code, stage, category, details = null) => ({
+  code,
+  stage,
+  category,
+  ...(details === null ? {} : {
+    failure_reason: details.failureReason,
+    retryability: details.retryability
+  })
+});
 
 function buildReceipt(provider, model, health, buildIdentity, catalogEntry, catalogDigest) {
   const detail = PROVIDERS[provider];
   const first = health?.native_canary;
   const final = health?.continuation_canary;
   if (health?.healthy !== true) {
-    const category = classifyPublicFailure(health);
-    return failedReceipt(provider, model, healthFailureCode(category), "health", category, {
+    const failure = classifyPublicFailure(health);
+    return failedReceipt(provider, model, healthFailureCode(failure.category), "health", failure.category, {
       providerAttestationSource: first?.attestation && typeof first.attestation === "object"
         ? "health.native_canary.attestation"
         : "unavailable",
       catalogEntry,
-      catalogDigest
+      catalogDigest,
+      failure
     });
   }
   const providerVersion = typeof health.provider_version === "string"
@@ -545,7 +673,8 @@ function buildReceipt(provider, model, health, buildIdentity, catalogEntry, cata
 function failedReceipt(provider, model, code, stage, category = "provider", {
   providerAttestationSource = "unavailable",
   catalogEntry = null,
-  catalogDigest = null
+  catalogDigest = null,
+  failure = null
 } = {}) {
   return {
     provider: PROVIDERS[provider].name,
@@ -581,7 +710,7 @@ function failedReceipt(provider, model, code, stage, category = "provider", {
       evidence_source: "unavailable",
       same_cwd: false
     },
-    failure: failureRecord(code, stage, category)
+    failure: failureRecord(code, stage, category, failure)
   };
 }
 
@@ -594,15 +723,19 @@ export async function runNativeTierCanaries({
   captureRepositoryInventory: captureInventory = captureRepositoryInventory,
   createProvider = createNativeCanaryProvider
 } = {}) {
-  const {candidates, catalogFile, allowSubset} = parseInvocation(argv, env);
+  const {rawCandidates, catalogFile, allowSubset} = parseInvocation(argv, env);
   const buildIdentity = validateBuildIdentity(await loadBuildIdentity());
   let catalogState;
+  let candidates;
   if (catalogFile !== null) {
-    catalogState = validateCatalogCoverage(await loadCatalog({file: catalogFile}), candidates, clock.now());
+    catalogState = validateCatalogCoverage(await loadCatalog({file: catalogFile}), rawCandidates, clock.now());
+    candidates = catalogState.candidates;
   } else {
+    candidates = validateCandidateSet(rawCandidates);
     catalogState = {
       coverage: {
         mode: "explicit_subset",
+        catalog_coverage_complete: false,
         task10_complete: false,
         catalog_digest: null,
         catalog_age_ms: null
@@ -629,10 +762,11 @@ export async function runNativeTierCanaries({
           catalogState.coverage.catalog_digest
         );
       } catch (error) {
-        const category = classifyPublicFailure(error);
-        receipt = failedReceipt(provider, model, healthFailureCode(category), "health", category, {
+        const failure = classifyPublicFailure(error);
+        receipt = failedReceipt(provider, model, healthFailureCode(failure.category), "health", failure.category, {
           catalogEntry,
-          catalogDigest: catalogState.coverage.catalog_digest
+          catalogDigest: catalogState.coverage.catalog_digest,
+          failure
         });
       } finally {
         if (adapter !== null) {
@@ -683,7 +817,7 @@ export async function runNativeTierCanaries({
         facade_digest: buildIdentity.digest,
         identity_source: "loadBuildInfo"
       },
-      coverage: catalogState.coverage,
+      coverage: {...catalogState.coverage, task10_complete: false},
       candidates,
       cases,
       repository_scope: {
@@ -711,11 +845,12 @@ export async function runNativeTierCanaries({
     ...(!unchanged ? ["repository_inventory_drift"] : []),
     ...(allowSubset ? ["catalog_subset_only"] : [])
   ];
+  const healthy = cases.every((receipt) => receipt.healthy)
+    && unchanged
+    && catalogState.coverage.catalog_coverage_complete === true;
   return {
     schema_version: 1,
-    healthy: cases.every((receipt) => receipt.healthy)
-      && unchanged
-      && catalogState.coverage.task10_complete === true,
+    healthy,
     build: {
       plugin_version: buildIdentity.version,
       source_commit: buildIdentity.commit,
@@ -723,7 +858,7 @@ export async function runNativeTierCanaries({
       facade_digest: buildIdentity.digest,
       identity_source: "loadBuildInfo"
     },
-    coverage: catalogState.coverage,
+    coverage: {...catalogState.coverage, task10_complete: healthy},
     candidates,
     cases,
     repository_scope: {before, after, unchanged, proven: true, failure: null, drift},
@@ -736,7 +871,13 @@ function preflightFailure(code) {
     schema_version: 1,
     healthy: false,
     build: null,
-    coverage: null,
+    coverage: {
+      mode: "unproven",
+      catalog_coverage_complete: false,
+      task10_complete: false,
+      catalog_digest: null,
+      catalog_age_ms: null
+    },
     candidates: {claude: [], grok: []},
     cases: [],
     repository_scope: null,
@@ -790,7 +931,7 @@ function collectSchemaErrors(schema, value, path = "$", root = EVIDENCE_SCHEMA) 
     if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) errors.push(`${path}:pattern`);
     if (typeof schema.minLength === "number" && value.length < schema.minLength) errors.push(`${path}:minLength`);
     if (typeof schema.maxLength === "number" && value.length > schema.maxLength) errors.push(`${path}:maxLength`);
-    if (schema.format === "date-time" && !Number.isFinite(Date.parse(value))) errors.push(`${path}:format`);
+    if (schema.format === "date-time" && !isRfc3339DateTime(value)) errors.push(`${path}:format`);
   }
   if (typeof value === "number") {
     if (typeof schema.minimum === "number" && value < schema.minimum) errors.push(`${path}:minimum`);

@@ -369,7 +369,13 @@ test("a thrown provider case preserves earlier receipts and continues later cand
     {exact_model: "claude-sonnet-5", healthy: false},
     {exact_model: "grok-4.5", healthy: true}
   ]);
-  assert.deepEqual(report.cases[1].failure, {code: "provider_health_failed", stage: "health", category: "provider"});
+  assert.deepEqual(report.cases[1].failure, {
+    code: "provider_health_failed",
+    stage: "health",
+    category: "provider",
+    failure_reason: "provider_unknown",
+    retryability: "unknown"
+  });
   assert.doesNotMatch(JSON.stringify(report), /do-not-print|exploded/);
   assert.deepEqual(closed, ["claude-opus-5", "claude-sonnet-5", "grok-4.5"]);
 });
@@ -805,7 +811,13 @@ test("public health failures retain a bounded taxonomy and claim attestation sou
     return health;
   });
 
-  assert.deepEqual(report.cases[0].failure, {code: "provider_authentication", stage: "health", category: "authentication"});
+  assert.deepEqual(report.cases[0].failure, {
+    code: "provider_authentication",
+    stage: "health",
+    category: "authentication",
+    failure_reason: "authentication",
+    retryability: "after_external_resolution"
+  });
   assert.equal(report.cases[0].provider_attestation_source, "unavailable");
   assert.doesNotMatch(JSON.stringify(report), /must-not-print|token=/);
 });
@@ -834,6 +846,7 @@ test("catalog-complete coverage is fresh, digest-bound, exact, and one-to-one wi
   assert.equal(report.healthy, true);
   assert.deepEqual(report.coverage, {
     mode: "catalog_complete",
+    catalog_coverage_complete: true,
     task10_complete: true,
     catalog_digest: catalog.digest,
     catalog_age_ms: 300000
@@ -867,9 +880,166 @@ test("missing catalog requires explicit subset mode and subset mode cannot claim
   assert.equal(subset.healthy, false);
   assert.deepEqual(subset.coverage, {
     mode: "explicit_subset",
+    catalog_coverage_complete: false,
     task10_complete: false,
     catalog_digest: null,
     catalog_age_ms: null
   });
   assert.ok(subset.failure_codes.includes("catalog_subset_only"));
+});
+
+test("catalog-bound CLI rejects sensitive and unrecognized raw candidates without echo or adapter startup", async () => {
+  const runner = await importRunner();
+  const fixtures = [
+    {value: `hf_${"a".repeat(32)}`, code: "candidate_model_sensitive", source: "env"},
+    {value: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtb2RlbCJ9.signature", code: "candidate_model_sensitive"},
+    {value: "../../private-model", code: "candidate_model_sensitive"},
+    {value: "claude/models/private", code: "candidate_model_sensitive"},
+    {value: "claude-password-secret", code: "candidate_model_sensitive"},
+    {value: "claude-opus-5\u0000secret", code: "candidate_model_sensitive"},
+    {value: "claude-sonnet-not-in-catalog", code: "candidate_model_unrecognized"}
+  ];
+  for (const fixture of fixtures) {
+    const writes = [];
+    let starts = 0;
+    const exitCode = await runner.runNativeTierCanariesCli({
+      argv: [
+        "--catalog-file", "catalog.json",
+        ...(fixture.source === "env" ? [] : ["--claude-model", fixture.value]),
+        "--grok-model", "grok-4.5"
+      ],
+      env: fixture.source === "env" ? {CODEX_AGENT_TEAM_CLAUDE_MODEL: fixture.value} : {},
+      stdout: {write: (value) => writes.push(value)},
+      dependencies: {
+        ...canonicalCatalogOptions(),
+        loadBuildIdentity: async () => build,
+        captureRepositoryInventory: async () => inventories[0],
+        createProvider: async () => { starts += 1; }
+      }
+    });
+    assert.equal(exitCode, 1);
+    assert.equal(starts, 0);
+    assert.equal(writes.length, 1);
+    assert.doesNotMatch(writes[0], new RegExp(fixture.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    const report = JSON.parse(writes[0]);
+    assert.deepEqual(report.failure_codes, [fixture.code]);
+    assert.deepEqual(report.candidates, {claude: [], grok: []});
+    assert.equal(report.coverage.task10_complete, false);
+  }
+});
+
+test("catalog date-time fields require semantically valid RFC3339 timestamps", async () => {
+  const runner = await importRunner();
+  const malformedCatalogs = [
+    freshCatalog({generated_at: "2026-08-12"}),
+    freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, observed_at: "2026-08-12"} : entry)}),
+    freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-08-12"} : entry)}),
+    freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-02-30T00:00:00Z"} : entry)})
+  ];
+  for (const catalogWithoutDigest of malformedCatalogs) {
+    const body = {...catalogWithoutDigest};
+    delete body.digest;
+    const catalog = {...body, digest: catalogDigest(body)};
+    const writes = [];
+    let starts = 0;
+    const exitCode = await runner.runNativeTierCanariesCli({
+      argv: withCatalog(["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]),
+      env: {},
+      stdout: {write: (value) => writes.push(value)},
+      dependencies: {
+        clock: {now: () => Date.parse("2026-08-12T00:05:00.000Z")},
+        loadCatalogManifest: async () => catalog,
+        loadBuildIdentity: async () => build,
+        captureRepositoryInventory: async () => inventories[0],
+        createProvider: async () => { starts += 1; }
+      }
+    });
+    assert.equal(exitCode, 1);
+    assert.equal(starts, 0);
+    assert.equal(JSON.parse(writes[0]).coverage.task10_complete, false);
+  }
+});
+
+test("typed and Grok string health errors preserve exact public class and retryability without raw text", async () => {
+  const typed = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {
+        healthy: false,
+        provider: "claude-code",
+        error: {
+          class: "permission",
+          failure_reason: "permission",
+          retryability: "fresh_session",
+          message: "token=must-not-print"
+        }
+      }
+    : health);
+  assert.deepEqual(typed.cases[0].failure, {
+    code: "provider_permission",
+    stage: "health",
+    category: "permission",
+    failure_reason: "permission",
+    retryability: "fresh_session"
+  });
+  assert.doesNotMatch(JSON.stringify(typed), /must-not-print|token=/);
+
+  const grokString = await runWithHealthOverride((provider, _model, health) => provider === "grok"
+    ? {healthy: false, provider: "grok-build", error: "Grok configuration failure token=must-not-print"}
+    : health);
+  assert.deepEqual(grokString.cases[1].failure, {
+    code: "provider_configuration",
+    stage: "health",
+    category: "configuration",
+    failure_reason: "configuration",
+    retryability: "not_retryable"
+  });
+  assert.doesNotMatch(JSON.stringify(grokString), /must-not-print|token=/);
+});
+
+test("every public provider class remains exact instead of collapsing into another category", async () => {
+  const fixtures = [
+    ["permission", "provider_permission", "permission", "fresh_session"],
+    ["timeout", "provider_timeout", "budget_timeout", "fresh_session"],
+    ["configuration", "provider_configuration", "configuration", "not_retryable"],
+    ["capability", "provider_capability", "capability", "not_retryable"],
+    ["path_boundary", "provider_path_boundary", "path_boundary", "not_retryable"],
+    ["stale_activation", "provider_stale_activation", "stale_activation", "fresh_session"],
+    ["cancelled", "provider_cancelled", "cancelled", "not_retryable"]
+  ];
+  for (const [failureClass, code, failureReason, retryability] of fixtures) {
+    const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+      ? {
+          healthy: false,
+          provider: "claude-code",
+          error: {
+            class: failureClass,
+            failure_reason: failureReason,
+            retryability,
+            message: "credential=must-not-print"
+          }
+        }
+      : health);
+    assert.deepEqual(report.cases[0].failure, {
+      code,
+      stage: "health",
+      category: failureClass,
+      failure_reason: failureReason,
+      retryability
+    });
+    assert.doesNotMatch(JSON.stringify(report), /must-not-print|credential=/);
+  }
+});
+
+test("Task10 completion requires both catalog coverage and every successful canary", async () => {
+  const runner = await importRunner();
+  const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: {class: "authentication", retryability: "after_external_resolution"}}
+    : health);
+
+  assert.equal(report.coverage.catalog_coverage_complete, true);
+  assert.equal(report.coverage.task10_complete, false);
+  assert.equal(report.healthy, false);
+
+  const forged = structuredClone(report);
+  forged.coverage.task10_complete = true;
+  assert.ok(runner.validateNativeTierEvidence(forged).some((error) => error.endsWith(":const")));
 });
