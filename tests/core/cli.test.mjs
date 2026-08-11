@@ -29,10 +29,13 @@ test("agent-team CLI exposes doctor without adding dispatch commands", () => {
   assert.doesNotMatch(completed.stdout, /\brun\b|\bdispatch\b|\bwatch\b/);
 });
 
-test("agent-team CLI passes its loaded build identity into both providers", async () => {
+test("agent-team CLI composes exact provider identity gates around the loaded build", async () => {
   const source = await readFile(join(root, "scripts", "agent-team.mjs"), "utf8");
-  assert.match(source, /createClaudeProvider\(\{buildInfo: expectedBuild\}\)/);
-  assert.match(source, /createGrokProvider\(\{buildInfo: expectedBuild\}\)/);
+  assert.match(source, /createProductionUpdateComposition\(\)/);
+  assert.match(source, /createClaudeProvider\(\{[\s\S]*buildInfo: expectedBuild,[\s\S]*cliPath:/);
+  assert.match(source, /createGrokProvider\(\{[\s\S]*buildInfo: expectedBuild,[\s\S]*binary:/);
+  assert.match(source, /wrapProvider\("claude-code", rawClaude\)/);
+  assert.match(source, /wrapProvider\("grok-build", rawGrok\)/);
 });
 
 test("publishable content scan rejects host paths and credential-shaped values", async (t) => {

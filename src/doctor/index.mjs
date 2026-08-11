@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
+import {readCheckOnlyUpdateStatus} from "../updates/cli-runtime.mjs";
 
 const sameBuild = (left, right) =>
   left?.version === right?.version && left?.commit === right?.commit && left?.digest === right?.digest;
@@ -25,7 +26,9 @@ export function createDoctor({
   expectedBuild,
   activeBuild = null,
   runCommand = defaultRunCommand,
-  providers = {}
+  providers = {},
+  updates = null,
+  updateProviders = []
 }) {
   const projectRoot = resolve(root);
   if (!expectedBuild) {
@@ -35,6 +38,7 @@ export function createDoctor({
   return {
     async run({native = false} = {}) {
       const checks = [];
+      let updateStatus = await readCheckOnlyUpdateStatus(null, {configuredProviders: updateProviders});
       try {
         const manifest = await readJson(join(projectRoot, ".codex-plugin", "plugin.json"));
         checks.push(result(
@@ -117,11 +121,26 @@ export function createDoctor({
         }
       }
 
+      if (typeof updates?.status === "function") {
+        updateStatus = await readCheckOnlyUpdateStatus(updates, {configuredProviders: updateProviders});
+        const configured = new Set(updateStatus.configured_providers);
+        const blocked = updateStatus.status !== "available"
+          || Object.entries(updateStatus.providers ?? {}).some(([provider, state]) =>
+            configured.has(provider) && state?.status === "adapter_update_required");
+        checks.push(result(
+          "provider-update-status",
+          !blocked,
+          JSON.stringify(updateStatus),
+          blocked ? "Repair the configured provider update identity before dispatch." : null
+        ));
+      }
+
       return {
         healthy: checks.every((check) => check.ok),
         native,
         activation_verified: checks.some((check) => check.id === "active-build" && check.ok),
         expected_build: expectedBuild,
+        updates: updateStatus,
         checks
       };
     }

@@ -13,3 +13,10 @@ export {
   createMemoryActivationStore
 } from "./activation-store.mjs";
 export {PROVIDER_KEYS} from "./provider-names.mjs";
+export {
+  createCoordinatorUpdatesRuntime,
+  createProductionUpdateComposition,
+  createProductionUpdatesRuntime,
+  createUnavailableUpdatesRuntime,
+  readCheckOnlyUpdateStatus
+} from "./cli-runtime.mjs";

@@ -1,8 +1,7 @@
 import {homedir} from "node:os";
 import {isAbsolute, join} from "node:path";
 import {createJsonActivationStore} from "./activation-store.mjs";
-import {deriveUpdatePlan} from "./coordinator.mjs";
-import {createUpdateCoordinator} from "./coordinator.mjs";
+import {createProviderGate, createUpdateCoordinator, deriveUpdatePlan} from "./coordinator.mjs";
 import {PROVIDER_KEYS} from "./provider-names.mjs";
 import {createProviderRegistry} from "./provider-registry.mjs";
 
@@ -18,6 +17,45 @@ function unconfiguredState(provider) {
     stage: "checker_unconfigured",
     failure_class: "provider_check_unconfigured"
   });
+}
+
+const SAFE_STATUS_TOKEN = /^[a-z][a-z0-9_]{0,63}$/;
+const safeStatusToken = (value, fallback) => typeof value === "string" && SAFE_STATUS_TOKEN.test(value)
+  ? value
+  : fallback;
+
+export async function readCheckOnlyUpdateStatus(updates, {configuredProviders = []} = {}) {
+  const configured = [...new Set(configuredProviders)].filter((provider) => PROVIDER_KEYS.includes(provider));
+  if (typeof updates?.status !== "function") {
+    return Object.freeze({
+      mode: "check_only",
+      activation: "disabled",
+      configured_providers: Object.freeze(configured),
+      providers: null,
+      status: "unconfigured"
+    });
+  }
+  try {
+    return Object.freeze({
+      mode: "check_only",
+      activation: "disabled",
+      configured_providers: Object.freeze(configured),
+      providers: await updates.status(),
+      status: "available"
+    });
+  } catch (error) {
+    return Object.freeze({
+      mode: "check_only",
+      activation: "disabled",
+      configured_providers: Object.freeze(configured),
+      providers: null,
+      status: "unavailable",
+      error: Object.freeze({
+        kind: safeStatusToken(error?.kind || error?.class, "provider"),
+        code: safeStatusToken(error?.code, "update_status_failed")
+      })
+    });
+  }
 }
 
 export function createUnavailableUpdatesRuntime() {
@@ -70,7 +108,7 @@ function defaultStateFilePath(env, homeDirectory) {
   return join(stateRoot, "codex-agent-team", "provider-updates.json");
 }
 
-export function createProductionUpdatesRuntime({
+export function createProductionUpdateComposition({
   env = process.env,
   homeDirectory = homedir(),
   providerDefinitions = exactProviderDefinitions(env),
@@ -104,7 +142,56 @@ export function createProductionUpdatesRuntime({
     store: activationStore,
     checkUpdate
   });
-  return createCoordinatorUpdatesRuntime({coordinator, invocationIdFactory});
+  const configuredProviders = new Set(Object.keys(providerDefinitions));
+  const configuredProviderList = Object.freeze([...configuredProviders].filter((provider) => PROVIDER_KEYS.includes(provider)));
+  const probeGroups = new Map();
+  const updates = createCoordinatorUpdatesRuntime({coordinator, invocationIdFactory});
+  return Object.freeze({
+    updates,
+    configuredProviders: configuredProviderList,
+    executablePath(provider) {
+      const value = providerDefinitions[provider]?.executablePath;
+      return typeof value === "string" && value.length > 0 ? value : null;
+    },
+    wrapProvider(provider, runtime) {
+      return configuredProviders.has(provider)
+        ? createProviderGate({providerName: provider, provider: runtime, coordinator})
+        : runtime;
+    },
+    async withProviderProbe(provider, callback) {
+      if (typeof callback !== "function") {
+        const error = new Error("A provider probe callback is required.");
+        error.code = "invalid_probe_callback";
+        throw error;
+      }
+      if (!configuredProviders.has(provider)) return callback();
+      let group = probeGroups.get(provider);
+      if (!group) {
+        const release = coordinator.acquireLease(provider, "probe");
+        group = {
+          users: 0,
+          release,
+          ready: coordinator.assertFreshIdentity(provider)
+        };
+        probeGroups.set(provider, group);
+      }
+      group.users += 1;
+      try {
+        await group.ready;
+        return await callback();
+      } finally {
+        group.users -= 1;
+        if (group.users === 0 && probeGroups.get(provider) === group) {
+          probeGroups.delete(provider);
+          group.release();
+        }
+      }
+    }
+  });
+}
+
+export function createProductionUpdatesRuntime(options = {}) {
+  return createProductionUpdateComposition(options).updates;
 }
 
 export function createCoordinatorUpdatesRuntime({coordinator, invocationIdFactory = randomInvocationId} = {}) {

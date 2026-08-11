@@ -12,6 +12,7 @@ import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
 import {createRoutingEngine} from "../routing/index.mjs";
 import {createModelDiscoveryAdapters} from "../routing/model-catalog.mjs";
 import {createQuotaTelemetryAdapters} from "../routing/quota-adapters.mjs";
+import {createProductionUpdateComposition, readCheckOnlyUpdateStatus} from "../updates/cli-runtime.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
@@ -226,7 +227,9 @@ const boundedProviderVersion = (value) => typeof value === "string" && value.tri
 async function defaultGrokModelsText({env = process.env} = {}) {
   const childEnv = {};
   for (const key of SAFE_PROBE_ENV) if (typeof env?.[key] === "string") childEnv[key] = env[key];
-  const binary = boundedCandidate(env?.CODEX_AGENT_TEAM_GROK_BIN) ?? "grok";
+  const binary = boundedCandidate(env?.CODEX_AGENT_TEAM_GROK_BUILD_EXECUTABLE)
+    ?? boundedCandidate(env?.CODEX_AGENT_TEAM_GROK_BIN)
+    ?? "grok";
   const result = await execFileAsync(binary, ["models"], {
     env: childEnv,
     shell: false,
@@ -235,6 +238,11 @@ async function defaultGrokModelsText({env = process.env} = {}) {
     maxBuffer: GROK_MODELS_MAX_BYTES
   });
   return String(result.stdout ?? "").slice(0, GROK_MODELS_MAX_BYTES);
+}
+
+function resolvedGrokBinary(env, exactExecutable = null) {
+  if (typeof exactExecutable === "string" && exactExecutable.length > 0) return exactExecutable;
+  return boundedCandidate(env?.CODEX_AGENT_TEAM_GROK_BIN) ?? "grok";
 }
 
 export function createServerOwnedRoutingSuppliers({
@@ -438,10 +446,11 @@ const route = (name) => {
   return entry ? {provider, method: entry[0], operation: entry[1]} : null;
 };
 
-export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner, routing = createRoutingEngine(), routingEvidence = null}) {
+export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner, routing = createRoutingEngine(), routingEvidence = null, updates = null, updateProviders = []}) {
   if (!claude || !grok || !buildInfo) throw new Error("claude, grok, and buildInfo are required");
   const providers = {claude, grok};
   let closePromise = null;
+  const readUpdateStatus = () => readCheckOnlyUpdateStatus(updates, {configuredProviders: updateProviders});
   const handleTool = async (name, args = {}) => {
     const target = route(name);
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
@@ -482,21 +491,23 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
         const grokHealthOptions = grokModel === null
           ? {native: true}
           : {native: true, model: grokModel};
-        const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
+        const [claudeHealth, grokHealth, routingSnapshot, updateStatus] = await Promise.all([
           claude.health(claudeHealthOptions),
           grok.health(grokHealthOptions),
-          routing.snapshot()
+          routing.snapshot(),
+          readUpdateStatus()
         ]);
         routingEvidence?.recordNativeHealth?.("claude-code", claudeHealth, {candidate: claudeModel});
         routingEvidence?.recordNativeHealth?.("grok-build", grokHealth, {candidate: grokModel});
-        return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
+        return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot, updates: updateStatus};
       }
-      const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
+      const [claudeHealth, grokHealth, routingSnapshot, updateStatus] = await Promise.all([
         claude.health(undefined),
         grok.health(undefined),
-        routing.snapshot()
+        routing.snapshot(),
+        readUpdateStatus()
       ]);
-      return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
+      return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot, updates: updateStatus};
     }
     if (target.method === "route") return routing.resolve(args.task_facts);
     if (target.method === "route-outcome") return routing.record({...validateRouteOutcome(args), kind: "route_outcome"});
@@ -619,12 +630,13 @@ export function serveStdio({server, input = process.stdin, output = process.stdo
   return closed;
 }
 
-export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = {}, routingSuppliers = null, env = process.env} = {}) {
+export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = {}, routingSuppliers = null, env = process.env, updateComposition = null} = {}) {
   const [{createClaudeProvider}, {createGrokProvider}] = await Promise.all([
     import("../providers/claude/index.mjs"),
     import("../providers/grok/index.mjs")
   ]);
   const buildInfo = await loadBuildInfo(import.meta.url);
+  const providerUpdates = updateComposition ?? createProductionUpdateComposition({env});
   const suppliers = routingSuppliers ?? createServerOwnedRoutingSuppliers({env});
   let routing = null;
   const admitRoute = (input) => routing.admit(input);
@@ -632,18 +644,38 @@ export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = 
     suppliers.recordAvailability?.(signal);
     return routing.record(signal);
   };
-  const claude = createClaudeProvider({buildInfo, env, nativeModel: env?.CODEX_AGENT_TEAM_CLAUDE_MODEL, admitRoute, onAvailabilitySignal});
-  const grok = createGrokProvider({buildInfo, env, model: env?.CODEX_AGENT_TEAM_GROK_MODEL, admitRoute, onAvailabilitySignal});
+  const rawClaude = createClaudeProvider({
+    buildInfo,
+    env,
+    cliPath: providerUpdates.executablePath("claude-code") ?? undefined,
+    nativeModel: env?.CODEX_AGENT_TEAM_CLAUDE_MODEL,
+    admitRoute,
+    onAvailabilitySignal
+  });
+  const exactGrokExecutable = providerUpdates.executablePath("grok-build");
+  const rawGrok = createGrokProvider({
+    buildInfo,
+    env,
+    binary: resolvedGrokBinary(env, exactGrokExecutable),
+    model: env?.CODEX_AGENT_TEAM_GROK_MODEL,
+    admitRoute,
+    onAvailabilitySignal
+  });
+  const claude = providerUpdates.wrapProvider("claude-code", rawClaude);
+  const grok = providerUpdates.wrapProvider("grok-build", rawGrok);
   routing = createRoutingEngine({
     modelAdapters: createModelDiscoveryAdapters({...suppliers.modelDiscovery, ...modelDiscovery}),
-    quotaAdapters: createQuotaTelemetryAdapters({...suppliers.quotaTelemetry, ...quotaTelemetry})
+    quotaAdapters: createQuotaTelemetryAdapters({...suppliers.quotaTelemetry, ...quotaTelemetry}),
+    withProviderProbe: providerUpdates.withProviderProbe
   });
   const server = createMcpServer({
     claude,
     grok,
     buildInfo,
     routing,
-    routingEvidence: suppliers
+    routingEvidence: suppliers,
+    updates: providerUpdates.updates,
+    updateProviders: providerUpdates.configuredProviders
   });
   return serveStdio({server});
 }

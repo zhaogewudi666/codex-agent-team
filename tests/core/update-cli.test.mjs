@@ -3,7 +3,11 @@ import test from "node:test";
 
 import {runAgentTeamCli} from "../../scripts/agent-team.mjs";
 import {createMemoryActivationStore} from "../../src/updates/activation-store.mjs";
-import {createProductionUpdatesRuntime} from "../../src/updates/cli-runtime.mjs";
+import {createRoutingEngine} from "../../src/routing/index.mjs";
+import {
+  createProductionUpdateComposition,
+  createProductionUpdatesRuntime
+} from "../../src/updates/cli-runtime.mjs";
 
 function capture() {
   let value = "";
@@ -100,4 +104,102 @@ test("production update runtime persists exact local identity when remote checke
     store
   });
   assert.deepEqual(await reopened.status(), await runtime.status());
+});
+
+test("production composition gates only exact configured providers and shares probe leases", async () => {
+  const calls = [];
+  const identity = {provider: "claude-code", version: "4.5.6", identity_digest: "a".repeat(64)};
+  const composition = createProductionUpdateComposition({
+    providerDefinitions: {"claude-code": {executablePath: "/exact/claude"}},
+    registryFactory: () => ({inspect: async (provider) => {
+      calls.push(`inspect:${provider}`);
+      return identity;
+    }}),
+    store: createMemoryActivationStore()
+  });
+  const raw = {
+    spawn: async () => ({session_id: "session-1"}),
+    poll: async () => ({}),
+    send: async () => ({}),
+    cancel: async () => ({}),
+    close: async () => ({closed: true}),
+    health: async () => ({healthy: true}),
+    list: async () => ({sessions: []})
+  };
+
+  assert.equal(composition.executablePath("claude-code"), "/exact/claude");
+  assert.equal(composition.executablePath("grok-build"), null);
+  assert.notEqual(composition.wrapProvider("claude-code", raw), raw);
+  assert.equal(composition.wrapProvider("grok-build", raw), raw);
+
+  let releaseFirst;
+  const firstBlocked = new Promise((resolve) => { releaseFirst = resolve; });
+  const first = composition.withProviderProbe("claude-code", async () => {
+    calls.push("model");
+    await firstBlocked;
+  });
+  const second = composition.withProviderProbe("claude-code", async () => { calls.push("quota"); });
+  await second;
+  releaseFirst();
+  await first;
+  assert.deepEqual(calls, ["inspect:claude-code", "model", "quota"]);
+  assert.deepEqual(composition.configuredProviders, ["claude-code"]);
+  assert.deepEqual(Object.keys(composition.updates).sort(), ["check", "plan", "status"]);
+});
+
+test("one routed resolution shares the configured provider probe across model and quota refresh", async () => {
+  const calls = [];
+  const composition = createProductionUpdateComposition({
+    providerDefinitions: {"claude-code": {executablePath: "/exact/claude"}},
+    registryFactory: () => ({inspect: async () => ({
+      provider: "claude-code",
+      version: "4.5.6",
+      identity_digest: "a".repeat(64)
+    })}),
+    store: createMemoryActivationStore()
+  });
+  const routing = createRoutingEngine({
+    withProviderProbe: composition.withProviderProbe,
+    modelAdapters: {"claude-code": {discover: async () => {
+      calls.push("model");
+      return [{
+        discovery_id: "claude-frontier",
+        exact_model: "claude-frontier",
+        status: "verified",
+        tier: "frontier",
+        released_at: "2026-08-12T00:00:00.000Z",
+        capabilities: ["code"],
+        operations: ["readonly"],
+        context_window: 1000000,
+        entitled: true,
+        healthy: true,
+        native_proof: true,
+        provider_version: "4.5.6",
+        quota_bucket: "weekly",
+        source: "test-native"
+      }];
+    }}},
+    quotaAdapters: {"claude-code": {probe: async () => {
+      calls.push("quota");
+      return [{provider: "claude-code", bucket: "weekly", state: "available", observed_at: Date.now(), source: "native-status"}];
+    }}}
+  });
+
+  const decision = await routing.resolve({
+    invocation_id: "shared-probe",
+    task_id: "shared-probe-task",
+    task_class: "review",
+    task_level: "L2",
+    operation: "readonly",
+    objective: "Review one bounded interface.",
+    quality_floor: "frontier",
+    required_capabilities: ["code"],
+    context_tokens: 100,
+    material: true,
+    quota_buckets: [{provider: "claude-code", bucket: "weekly"}]
+  });
+
+  assert.deepEqual(calls.sort(), ["model", "quota"]);
+  assert.equal(decision.selected.provider, "claude-code");
+  assert.equal(decision.selected.quota_state, "available");
 });

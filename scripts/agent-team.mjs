@@ -4,7 +4,10 @@ import {dirname} from "node:path";
 import process from "node:process";
 import {fileURLToPath, pathToFileURL} from "node:url";
 import {loadBuildInfo} from "../src/shared/build-info.mjs";
-import {createProductionUpdatesRuntime} from "../src/updates/cli-runtime.mjs";
+import {
+  createProductionUpdateComposition,
+  createProductionUpdatesRuntime
+} from "../src/updates/cli-runtime.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -34,11 +37,26 @@ async function doctor(args, stdout) {
     import("../src/providers/grok/index.mjs")
   ]);
   const expectedBuild = await loadBuildInfo(new URL("../src/mcp/server.mjs", import.meta.url));
+  const providerUpdates = createProductionUpdateComposition();
+  const rawClaude = createClaudeProvider({
+    buildInfo: expectedBuild,
+    cliPath: providerUpdates.executablePath("claude-code") ?? undefined
+  });
+  const rawGrok = createGrokProvider({
+    buildInfo: expectedBuild,
+    binary: providerUpdates.executablePath("grok-build") ?? process.env.CODEX_AGENT_TEAM_GROK_BIN ?? undefined
+  });
   const providers = {
-    claude: createClaudeProvider({buildInfo: expectedBuild}),
-    grok: createGrokProvider({buildInfo: expectedBuild})
+    claude: providerUpdates.wrapProvider("claude-code", rawClaude),
+    grok: providerUpdates.wrapProvider("grok-build", rawGrok)
   };
-  const instance = createDoctor({root, expectedBuild, providers});
+  const instance = createDoctor({
+    root,
+    expectedBuild,
+    providers,
+    updates: providerUpdates.updates,
+    updateProviders: providerUpdates.configuredProviders
+  });
   const report = await instance.run({native: args.includes("--native")});
   if (args.includes("--json")) stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   else {

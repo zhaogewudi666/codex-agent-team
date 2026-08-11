@@ -122,6 +122,34 @@ test("runtime tool definitions bind routing tools and graceful session close", (
   }
 });
 
+test("MCP health reads check-only update status without running a check", async () => {
+  const calls = [];
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)},
+    updates: {
+      status: async () => {
+        calls.push("status");
+        return {"claude-code": null, "grok-build": null};
+      },
+      check: async () => assert.fail("health must not run update checks")
+    }
+  });
+
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+  assert.deepEqual(calls, ["status"]);
+  assert.equal(payload.updates.mode, "check_only");
+  assert.equal(payload.updates.activation, "disabled");
+  assert.deepEqual(payload.updates.providers, {"claude-code": null, "grok-build": null});
+});
+
 test("MCP records one bounded route outcome without starting or scheduling a provider", async () => {
   const calls = [];
   const routing = {
