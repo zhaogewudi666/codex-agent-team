@@ -193,8 +193,19 @@
           "allOf": [
             {
               "if": {"required": ["stage"], "properties": {"stage": {"const": "health"}}},
+              "then": {"required": ["failure_reason", "retryability"]}
+            },
+            {
+              "if": {"required": ["failure_reason"]},
               "then": {
-                "required": ["failure_reason", "retryability"],
+                "required": ["retryability"],
+                "allOf": [{"$ref": "#/$defs/failureReasonRetryability"}]
+              }
+            },
+            {
+              "if": {"required": ["retryability"]},
+              "then": {
+                "required": ["failure_reason"],
                 "allOf": [{"$ref": "#/$defs/failureReasonRetryability"}]
               }
             }

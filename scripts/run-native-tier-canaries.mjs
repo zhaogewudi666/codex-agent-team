@@ -445,6 +445,10 @@ const PUBLIC_FAILURE_CLASSES = new Set(PUBLIC_FAILURE_TAXONOMY.categories);
 const PUBLIC_FAILURE_REASONS = new Set(PUBLIC_FAILURE_TAXONOMY.failure_reasons);
 const PUBLIC_RETRYABILITY = new Set(PUBLIC_FAILURE_TAXONOMY.retryability);
 
+// This is an intentionally normalized runner-local copy of the providers'
+// frozen public error contract. Keeping only public codes, reasons, and
+// diagnostic categories avoids coupling evidence verification to either
+// provider's internal source layout. Schema assertions below prevent drift.
 const freezeFailureRule = ({defaultClasses, exactCodes, ...rule}) => Object.freeze({
   ...rule,
   defaultClasses: Object.freeze([...defaultClasses]),
@@ -577,26 +581,40 @@ function classFromDiagnostic(value) {
   return null;
 }
 
+const MAX_TYPED_FAILURE_OBJECTS = 64;
+const MAX_TYPED_FAILURE_DEPTH = 16;
+
 function boundedTypedFailureSources(value) {
   const sources = [];
-  const pending = [value];
+  const pending = [{source: value, depth: 0}];
   const seen = new Set();
-  while (pending.length > 0 && sources.length < 8) {
-    const source = pending.shift();
+  while (pending.length > 0) {
+    const {source, depth} = pending.shift();
     if (source === null || typeof source !== "object" || Array.isArray(source) || seen.has(source)) continue;
+    if (depth > MAX_TYPED_FAILURE_DEPTH || sources.length >= MAX_TYPED_FAILURE_OBJECTS) {
+      return {sources, overflow: true};
+    }
     seen.add(source);
     sources.push(source);
     for (const key of ["payload", "error"]) {
       if (source[key] !== null && typeof source[key] === "object" && !Array.isArray(source[key])) {
-        pending.push(source[key]);
+        pending.push({source: source[key], depth: depth + 1});
       }
     }
   }
-  return sources;
+  return {sources, overflow: false};
 }
 
 function classifyPublicFailure(value) {
-  const typedSources = boundedTypedFailureSources(value);
+  const {sources: typedSources, overflow} = boundedTypedFailureSources(value);
+  if (overflow) {
+    const protocol = FAILURE_RULE_BY_REASON.get("protocol");
+    return {
+      category: protocol.inferredCategory,
+      failureReason: protocol.reason,
+      retryability: protocol.retryability
+    };
+  }
   for (const source of typedSources) {
     for (const code of [source.provider_error_code, source.code]) {
       const normalizedCode = publicToken(code)?.toLowerCase() ?? null;

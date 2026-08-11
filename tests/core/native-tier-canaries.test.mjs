@@ -438,7 +438,8 @@ test("candidate input requires both providers and caps each deduplicated set at 
 });
 
 test("adapter close failure becomes a bounded failed receipt and later cases still run", async () => {
-  const {runNativeTierCanaries} = await importRunner();
+  const runner = await importRunner();
+  const {runNativeTierCanaries} = runner;
   let inventoryIndex = 0;
   const calls = [];
   const report = await runNativeTierCanaries({
@@ -461,6 +462,19 @@ test("adapter close failure becomes a bounded failed receipt and later cases sti
   assert.deepEqual(report.cases[0].failure, {code: "adapter_close_failed", stage: "close", category: "transport"});
   assert.deepEqual(calls, [["close", "claude"], ["close", "grok"]]);
   assert.doesNotMatch(JSON.stringify(report), /private|path|diagnostic/);
+
+  const conflictingPair = structuredClone(report);
+  conflictingPair.cases[0].failure.failure_reason = "authentication";
+  conflictingPair.cases[0].failure.retryability = "unknown";
+  assert.ok(runner.validateNativeTierEvidence(conflictingPair).length > 0);
+
+  const missingPairMember = structuredClone(report);
+  missingPairMember.cases[0].failure.failure_reason = "authentication";
+  assert.ok(runner.validateNativeTierEvidence(missingPairMember).length > 0);
+
+  const missingReason = structuredClone(report);
+  missingReason.cases[0].failure.retryability = "after_external_resolution";
+  assert.ok(runner.validateNativeTierEvidence(missingReason).length > 0);
 });
 
 test("CLI surface accepts explicit env candidates and emits one bounded failed JSON receipt", async () => {
@@ -1099,6 +1113,56 @@ test("typed code fields map through the provider contract at every public nestin
   const forgedRetryability = structuredClone(globalConflict);
   forgedRetryability.cases[0].failure.retryability = "unknown";
   assert.ok(runner.validateNativeTierEvidence(forgedRetryability).length > 0);
+
+  let ninthNestedCode = {code: "invalid_api_key"};
+  for (let depth = 0; depth < 8; depth += 1) ninthNestedCode = {error: ninthNestedCode};
+  const deepExactCode = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: ninthNestedCode}
+    : health);
+  assert.deepEqual(deepExactCode.cases[0].failure, {
+    code: "provider_authentication",
+    stage: "health",
+    category: "authentication",
+    failure_reason: "authentication",
+    retryability: "after_external_resolution"
+  });
+
+  let excessiveDepth = {message: "token=must-not-print"};
+  for (let depth = 0; depth < 16; depth += 1) excessiveDepth = {error: excessiveDepth};
+  const overflow = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: excessiveDepth}
+    : health);
+  assert.deepEqual(overflow.cases[0].failure, {
+    code: "provider_protocol",
+    stage: "health",
+    category: "protocol",
+    failure_reason: "protocol",
+    retryability: "not_retryable"
+  });
+  assert.deepEqual(runner.validateNativeTierEvidence(overflow), []);
+  assert.doesNotMatch(JSON.stringify(overflow), /must-not-print|token=/);
+
+  const wideTree = (depth) => depth === 0
+    ? {message: "token=must-not-print"}
+    : {payload: wideTree(depth - 1), error: wideTree(depth - 1)};
+  const objectOverflow = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: wideTree(6)}
+    : health);
+  assert.deepEqual(objectOverflow.cases[0].failure, {
+    code: "provider_protocol",
+    stage: "health",
+    category: "protocol",
+    failure_reason: "protocol",
+    retryability: "not_retryable"
+  });
+  assert.doesNotMatch(JSON.stringify(objectOverflow), /must-not-print|token=/);
+
+  const cyclic = {code: "invalid_api_key"};
+  cyclic.error = cyclic;
+  const cycleProtected = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: cyclic}
+    : health);
+  assert.equal(cycleProtected.cases[0].failure.failure_reason, "authentication");
 });
 
 test("every public provider class remains exact instead of collapsing into another category", async () => {
