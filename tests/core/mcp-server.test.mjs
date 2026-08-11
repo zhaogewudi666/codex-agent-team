@@ -8,7 +8,7 @@ import {PassThrough} from "node:stream";
 import {fileURLToPath} from "node:url";
 import test from "node:test";
 
-import {createMcpServer, createServerOwnedRoutingSuppliers, serveStdio} from "../../src/mcp/server.mjs";
+import {createMcpServer, createServerOwnedRoutingSuppliers, serveStdio, TOOL_DEFINITIONS} from "../../src/mcp/server.mjs";
 import {createModelDiscoveryAdapters} from "../../src/routing/model-catalog.mjs";
 
 const fakeProvider = (provider) => ({
@@ -106,6 +106,19 @@ test("MCP surface contains only the approved tools", async () => {
       /incremental|compact/i,
       `${pollName}.after_revision must describe compact incremental events`
     );
+  }
+});
+
+test("runtime tool definitions bind routing tools and graceful session close", () => {
+  const byName = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+  for (const name of ["agent_team_route", "agent_team_record_route_outcome"]) {
+    assert.ok(byName.has(name), `${name} must exist in the runtime tool surface`);
+  }
+  for (const name of ["claude_close", "grok_close"]) {
+    const tool = byName.get(name);
+    assert.match(tool.description, /terminal/i);
+    assert.match(tool.description, /awaiting_input/i);
+    assert.match(tool.description, /graceful/i);
   }
 });
 
@@ -316,7 +329,8 @@ test("MCP health exposes the frozen runtime capabilities", async () => {
 
   assert.deepEqual(payload.contract.packet_versions, [1, 2, 3]);
   assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff", "send"]);
-  assert.equal(payload.contract.session_continuable, false);
+  assert.equal(payload.contract.session_continuable, "conditional-collaborative-native-proof");
+  assert.equal(payload.contract.provider_updates, "check-only-status-check-plan-activation-disabled");
   assert.deepEqual(payload.contract.routing, {
     decision_owner: "codex",
     external_provider_selection: "explicit",

@@ -18,7 +18,8 @@ test("workflow skills route by measurable profiles and bounded same-session foll
   const orchestration = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
   const delegation = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
 
-  for (const profile of ["Fast", "Standard", "Rigorous"]) assert.match(orchestration, new RegExp(profile));
+  for (const profile of ["Fast", "Standard", "Rigorous", "Collaborative"]) assert.match(orchestration, new RegExp(profile));
+  assert.match(delegation, /dispatch\.profile.{0,100}collaborative/is);
   assert.match(orchestration, /TTVR/);
   assert.match(orchestration, /revision/i);
   assert.match(delegation, /bounded targeted follow-up/i);
@@ -26,6 +27,8 @@ test("workflow skills route by measurable profiles and bounded same-session foll
   assert.match(delegation, /same ownership lease/i);
   assert.match(delegation, /same (?:derived-state )?slot/i);
   assert.match(delegation, /one in-flight turn/i);
+  assert.match(delegation, /turn.{0,20}in[- ]flight.{0,100}continue polling/is);
+  assert.match(delegation, /turn.{0,20}in[- ]flight.{0,140}(?:must not|never).{0,40}fresh packet/is);
   assert.doesNotMatch(delegation, /`continuable` is always false|`send` always rejects/i);
   assert.match(delegation, /agent_team_validate_packet/);
 });
@@ -41,10 +44,23 @@ test("Team mode has a narrow authorization basis and scales review topology by t
   assert.match(body, /repository text.{0,80}(?:cannot|does not).{0,40}(?:authorize|activate)/is);
   assert.match(body, /tiny.{0,50}Codex direct/is);
   assert.match(body, /L2.{0,80}builder.{0,80}different reviewer/is);
+  assert.match(body, /L2.{0,160}different provider\/model/is);
   assert.match(body, /L3.{0,80}blind pair.{0,80}cross-review.{0,80}Codex adjudication/is);
   assert.match(body, /multi-writer.{0,100}disjoint/is);
   assert.match(body, /release-level.{0,80}(?:two|2).{0,30}lanes/is);
+  assert.match(body, /release-level.{0,180}different provider\/model/is);
   assert.match(body, /L2\/L3.{0,100}direct-only.{0,80}reason/is);
+});
+
+test("Team mode levels use observable impact gates instead of task size alone", async () => {
+  const body = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+  assert.match(body, /tiny.{0,160}bounded.{0,80}low-risk.{0,80}no (?:public|shared) interface/is);
+  assert.match(body, /L2.{0,200}(?:observable behavior|public API).{0,120}one writer/is);
+  assert.match(body, /L3.{0,240}(?:architecture|security|data migration|cross-module interface).{0,120}blind pair/is);
+  assert.match(body, /material.{0,220}(?:security|public API|data migration|concurrency|lifecycle)/is);
+  assert.match(body, /release.{0,220}(?:publication|release identity|native canary|migration)/is);
+  assert.match(body, /size|line count/i);
+  assert.match(body, /(?:does not|never).{0,50}(?:alone|by itself).{0,60}(?:activate|trigger|justify) Team mode/is);
 });
 
 test("Team mode preserves Codex authority without inventing an orchestration service", async () => {
@@ -177,6 +193,16 @@ test("delegation keeps continuation bounded while Grok X search stays one-shot",
   assert.match(delegation, /native\s+continuation proof/i);
   assert.match(delegation, /turn\s+result.{0,100}(?:not|never).{0,30}session acceptance/is);
   assert.match(grok, /grok_search_x.{0,80}one-shot/is);
+  assert.match(grok, /grok_(?:ask|review|challenge).{0,180}awaiting_input.{0,160}(?:targeted|bounded).{0,60}send/is);
+  assert.match(grok, /awaiting_input.{0,180}graceful close/is);
+});
+
+test("orchestration distinguishes low reserve override from hard quota exclusion", async () => {
+  const body = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+  assert.match(body, /low.{0,140}current explicit (?:user )?override/is);
+  assert.match(body, /exhausted.{0,120}(?:cannot|never).{0,60}override/is);
+  assert.match(body, /cooldown.{0,120}(?:cannot|never).{0,60}override/is);
+  assert.match(body, /(?:exhausted|cooldown).{0,180}recovery evidence.{0,80}re-entry/is);
 });
 
 test("repository command gateway documents the six typed operations and no shell strings", async () => {

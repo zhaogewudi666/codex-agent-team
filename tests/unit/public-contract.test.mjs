@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import {CONTRACT_CAPABILITIES, DISPATCH_PROFILES} from "../../src/contract/constants.mjs";
+
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
 
 test("task packet schema freezes authority and ownership fields", async () => {
@@ -99,6 +101,48 @@ test("provider adapter contract names the exact shared exports and collaborative
   assert.match(contract, /max_replacements/);
   assert.match(contract, /incremental events/i);
   assert.match(contract, /full bounded snapshot/i);
+  assert.match(contract, /Collaborative.{0,120}2.{0,40}2.{0,80}12.{0,80}64 KiB/is);
+});
+
+test("runtime contract exposes conditional continuation and check-only provider updates", () => {
+  assert.equal(CONTRACT_CAPABILITIES.session_continuable, "conditional-collaborative-native-proof");
+  assert.equal(CONTRACT_CAPABILITIES.provider_updates, "check-only-status-check-plan-activation-disabled");
+  assert.deepEqual({
+    max_external_lanes: DISPATCH_PROFILES.collaborative.max_external_lanes,
+    max_replacements: DISPATCH_PROFILES.collaborative.max_replacements,
+    turns_max: DISPATCH_PROFILES.collaborative.turns_max,
+    response_bytes_max: DISPATCH_PROFILES.collaborative.response_bytes_max,
+    allow_same_session_send: DISPATCH_PROFILES.collaborative.allow_same_session_send
+  }, {
+    max_external_lanes: 2,
+    max_replacements: 2,
+    turns_max: 12,
+    response_bytes_max: 64 * 1024,
+    allow_same_session_send: true
+  });
+});
+
+test("workspace policy fixture applies one uniform shape across Rust Node and Go", async () => {
+  const fixture = await readJson(new URL("../fixtures/contracts/workspace-policy-ecosystems.json", import.meta.url));
+  assert.equal(fixture.fixture_version, 1);
+  assert.deepEqual(fixture.cases.map(({ecosystem}) => ecosystem), ["rust", "node", "go"]);
+  const expectedKeys = [
+    "ecosystem",
+    "focused_command",
+    "generated_root_policy",
+    "manifest",
+    "requires_remote_cache",
+    "requires_sccache"
+  ];
+  for (const entry of fixture.cases) {
+    assert.deepEqual(Object.keys(entry).sort(), expectedKeys);
+    assert.equal(entry.generated_root_policy, "stable-derived-slot-outside-owned-paths");
+    assert.equal(entry.requires_remote_cache, false);
+    assert.equal(entry.requires_sccache, false);
+    assert.ok(Array.isArray(entry.focused_command));
+    assert.ok(entry.focused_command.every((part) => typeof part === "string" && part.length > 0));
+    assert.doesNotMatch(JSON.stringify(entry), /\/Users\/|[A-Za-z]:\\\\Users\\\\/);
+  }
 });
 
 test("routing and update contract exposes dynamic evidence routing and check-only updates", async () => {

@@ -94,8 +94,8 @@ export const CONTRACT_CAPABILITIES = Object.freeze({
   continuation_semantics: "profile-gated-turn-boundary-send",
   model_routing: "live-catalog-exact-freeze",
   quota_routing: "dynamic-availability-remove-and-readmit",
-  provider_updates: "compatible-auto-update-with-rollback",
-  session_continuable: false,
+  provider_updates: "check-only-status-check-plan-activation-disabled",
+  session_continuable: "conditional-collaborative-native-proof",
   limits: RESULT_LIMITS,
   context_capsule: Object.freeze({version: 1, limits: CONTEXT_CAPSULE_LIMITS})
 });

@@ -34,6 +34,12 @@ typed balance/quota failure wait for external account resolution, and on a
 rate limit use only bounded backoff. Any replacement is a visible fresh packet,
 never a silent provider fallback.
 
+For `grok_ask`, `grok_review`, and `grok_challenge`, an `awaiting_input`
+boundary requires an explicit choice: use one bounded targeted `send` for a
+specific unresolved point when continuation proof and budget remain, or request
+a graceful close and proceed to Codex evaluation. While a turn is in flight,
+continue polling. `grok_search_x` remains one-shot and never enters this choice.
+
 For X search, treat model-returned URLs, authors, timestamps, engagement, and
 quotations as candidates until they are present in actual native tool evidence.
 Decode the timestamp from each public status ID and exclude results outside the

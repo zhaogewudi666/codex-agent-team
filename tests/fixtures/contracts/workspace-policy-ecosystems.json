@@ -1,0 +1,29 @@
+{
+  "fixture_version": 1,
+  "cases": [
+    {
+      "ecosystem": "rust",
+      "manifest": "Cargo.toml",
+      "focused_command": ["cargo", "test", "--locked"],
+      "generated_root_policy": "stable-derived-slot-outside-owned-paths",
+      "requires_sccache": false,
+      "requires_remote_cache": false
+    },
+    {
+      "ecosystem": "node",
+      "manifest": "package.json",
+      "focused_command": ["npm", "test"],
+      "generated_root_policy": "stable-derived-slot-outside-owned-paths",
+      "requires_sccache": false,
+      "requires_remote_cache": false
+    },
+    {
+      "ecosystem": "go",
+      "manifest": "go.mod",
+      "focused_command": ["go", "test", "./..."],
+      "generated_root_policy": "stable-derived-slot-outside-owned-paths",
+      "requires_sccache": false,
+      "requires_remote_cache": false
+    }
+  ]
+}

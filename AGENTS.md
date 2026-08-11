@@ -16,11 +16,12 @@ approval or audit ceremony solely because the code is complex.
 ## Team Mode
 
 - Codex is the sole orchestrator, integrator, and final verifier.
-- Tiny tasks stay direct. L2 uses a builder plus a different reviewer. L3 uses
-  a blind pair, cross-review, and Codex adjudication. L2/L3 direct-only work must
-  record a visible reason.
+- Tiny tasks stay direct. L2 uses a builder plus a different reviewer with a
+  different provider/model identity. L3 uses a blind pair, cross-review, and
+  Codex adjudication. L2/L3 direct-only work must record a visible reason.
 - Multiple writers require disjoint owned paths and one linked worktree each.
-  Release-level verification uses two independent lanes.
+  Release-level verification uses two independent lanes with different provider/model
+  identities.
 - Dynamic routing freezes the exact provider/model identity from current
   evidence. There are no permanent provider/model roles and no silent fallback.
 - Do not add a scheduler, database, queue, daemon, A2A layer, or Team UI.

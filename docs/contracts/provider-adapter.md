@@ -46,9 +46,18 @@ or `not_modified`. Version 1 packets retain the legacy 30-second wait and 64 KiB
 response bounds; dispatch profile limits apply to version 2 and packet v3.
 Packet v3 may add a bounded, digest-bound candidate `context_capsule`; adapters
 render it separately from task authority and grants.
-Dispatch profiles also expose hard `max_external_lanes` and `max_replacements`
-limits: Fast is 1/0, Standard is 1/1, and Rigorous is 2/2. Plan inspection
-rejects a packet count above the highest selected profile lane cap.
+Dispatch profiles freeze their `max_external_lanes`, `max_replacements`, turn,
+and response limits:
+
+| Profile | Max lanes | Max replacements | Max turns | Response limit |
+| --- | ---: | ---: | ---: | ---: |
+| Fast | 1 | 0 | 1 | 16 KiB |
+| Standard | 1 | 1 | 1 | 64 KiB |
+| Rigorous | 2 | 2 | 1 | 64 KiB |
+| Collaborative | 2 | 2 | 12 | 64 KiB |
+
+Plan inspection rejects a packet count above the highest selected profile lane
+cap.
 
 Same-session continuation is available only for packet v3 with the
 `collaborative` profile, `budget.continuation: send`, and a provider-private
@@ -146,8 +155,7 @@ is a typed hard failure. No provider or model fallback is allowed.
 Provider responses, changed-path samples, evidence, event rings, and MCP text
 are bounded and carry digest/count/truncation metadata. Timing and overhead
 counters are evidence; unmeasured percentage claims are not part of the
-contract. Fast profile responses are limited to 16 KiB; Standard and Rigorous
-responses are limited to 64 KiB.
+contract. The profile table above is the response limit contract.
 
 ## Error contract
 

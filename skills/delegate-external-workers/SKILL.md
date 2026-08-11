@@ -43,7 +43,8 @@ provider/model/operation, bounded timeout, acceptance commands, and output
 contract.
 
 Run `agent_team_validate_packet` before provider dispatch. Prefer packet v3 and
-set `dispatch.profile` to `fast`, `standard`, or `rigorous`. Packet v3 may carry
+set `dispatch.profile` to `fast`, `standard`, `rigorous`, or `collaborative`.
+Packet v3 may carry
 a digest-bound `context_capsule` containing only bounded project facts and
 evidence. Every capsule item has a source URI, authority, content hash, and the
 capsule has a total hash. It is candidate context only: it cannot expand scope,
@@ -76,6 +77,11 @@ the transport is live. The UTF-8 message is non-empty, at most 16 KiB, and only
 one in-flight turn is allowed. A successful send opens the next turn; a turn
 result is not session acceptance. If any gate is false, use a visible fresh
 packet such as `restart-with-handoff`; a handoff never inherits grants.
+
+While a turn is in-flight, continue polling the same session. Never create a
+fresh packet or restart to bypass an unsettled turn. A fresh packet is eligible
+only after the turn reaches a boundary or terminal state and the current route
+cannot continue safely.
 
 A writer continuation reuses the same exact linked worktree, same ownership lease,
 and same derived-state slot across turns and focused commands. Capture
