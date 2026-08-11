@@ -25,6 +25,9 @@ const SENSITIVE_VALUE_PATTERNS = [
   /\bBearer\s+\S+/i,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   /\b(?:sk|xai)-[A-Za-z0-9._-]{16,}\b|\b(?:ghp|github_pat)_[A-Za-z0-9_]{16,}\b|\bAKIA[A-Z0-9]{16}\b/,
+  /\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|token|private[_-]?key|database[_-]?url|connection[_-]?string|auth(?:orization)?)\s*[:=]\s*[^\s,;]+/i,
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+  /\bMII[A-Za-z0-9+/]{40,}={0,2}(?:\r?\n|$)/,
   /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /(?:^|\s)(?:\/(?!\/)[^\s]+|[A-Za-z]:[\\/][^\s]+|\\\\[^\\/]+[\\/][^\s]+)/,
   /(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+|\/|$)/i,
@@ -158,7 +161,12 @@ function semanticErrors(input) {
       if (arm.artifacts?.noise_floor_bytes !== pair.frozen_facts?.noise_floor_bytes) errors.push(`$.pairs[${index}].arms.${armName}.artifacts.noise_floor_bytes: differs from frozen facts`);
       if (arm.artifacts?.budget_bytes !== pair.frozen_facts?.artifact_budget_bytes) errors.push(`$.pairs[${index}].arms.${armName}.artifacts.budget_bytes: differs from frozen facts`);
     }
-    if (pair.arms.A?.workflow?.startsWith("v05_") || !pair.arms.B?.workflow?.startsWith("v05_")) errors.push(`$.pairs[${index}].arms: workflow labels do not match A/control and B/treatment`);
+    const legacyWorkflows = new Set(["legacy_one_shot", "legacy_fresh_handoff"]);
+    const expectedTreatment = pair.stratum === "continuation_isolation" ? "v05_same_session_team" : "v05_adaptive_team";
+    if (!legacyWorkflows.has(pair.arms.A?.workflow) || pair.arms.B?.workflow !== expectedTreatment) errors.push(`$.pairs[${index}].arms: workflows do not match frozen stratum`);
+    const [firstArm, secondArm] = pair.arm_order === "AB" ? [pair.arms.A, pair.arms.B] : [pair.arms.B, pair.arms.A];
+    if (firstArm?.dispatch_ready_ms >= secondArm?.dispatch_ready_ms) errors.push(`$.pairs[${index}].arms: dispatch order contradicts frozen arm_order or ties`);
+    if (firstArm?.terminal_ms >= secondArm?.dispatch_ready_ms) errors.push(`$.pairs[${index}].arms: counterbalanced arms overlap or tie`);
     if (pair.stratum === "continuation_isolation") {
       if (!pair.frozen_provider || pair.arms.A?.provider !== pair.frozen_provider || pair.arms.B?.provider !== pair.frozen_provider) errors.push(`$.pairs[${index}]: continuation-isolation provider is not frozen across arms`);
       if (pair.arms.A?.model !== pair.arms.B?.model) errors.push(`$.pairs[${index}]: continuation-isolation exact model differs across arms`);
@@ -169,19 +177,37 @@ function semanticErrors(input) {
   }
   const stop = input.stop_state;
   if (isObject(stop)) {
-    if (stop.triggered && (!stop.reason || !stop.stopped_at_pair || !stop.failed_arm || !stop.failed_receipt || !stop.failure_receipt_digest)) errors.push("$.stop_state: a triggered stop needs bounded failed receipt evidence");
-    if (!stop.triggered && (stop.reason !== null || stop.stopped_at_pair !== null || stop.failed_arm !== null || stop.failed_receipt !== null || stop.failure_receipt_digest !== null || stop.unrun_arms?.length)) errors.push("$.stop_state: a non-triggered stop cannot carry stop evidence");
+    if (stop.triggered && (!stop.reason || !stop.stopped_at_pair || !stop.stopped_case_digest || !stop.stopped_frozen_facts || !stop.stopped_frozen_facts_digest || !stop.failed_arm || !stop.failed_receipt || !stop.failure_receipt_digest)) errors.push("$.stop_state: a triggered stop needs bounded case, facts, and failed receipt evidence");
+    if (!stop.triggered && (stop.reason !== null || stop.stopped_at_pair !== null || stop.stopped_case_digest !== null || stop.stopped_frozen_facts !== null || stop.stopped_frozen_facts_digest !== null || stop.failed_arm !== null || stop.failed_receipt !== null || stop.failure_receipt_digest !== null || stop.unrun_arms?.length)) errors.push("$.stop_state: a non-triggered stop cannot carry stop evidence");
     if (stop.triggered && isObject(stop.failed_receipt)) {
       errors.push(...armSemanticErrors(stop.failed_receipt, "$.stop_state.failed_receipt"));
       const [pairId, armName] = stop.failed_arm?.split(":") ?? [];
+      const stoppedCase = CASE_BY_ID.get(pairId);
+      const stoppedFactsDigest = isObject(stop.stopped_frozen_facts) ? digest(canonicalJson(stop.stopped_frozen_facts)) : null;
       if (pairId !== stop.stopped_at_pair || stop.failed_receipt.arm !== armName) errors.push("$.stop_state.failed_arm: does not identify failed receipt");
       if (!["failed", "cancelled", "timed_out", "protocol_failed"].includes(stop.failed_receipt.terminal_state) || stop.failed_receipt.accepted) errors.push("$.stop_state.failed_receipt: must be an actually failed or stopped arm");
+      if (!stoppedCase || stop.stopped_case_digest !== digest(canonicalJson(stoppedCase))) errors.push("$.stop_state.stopped_case_digest: does not bind frozen stopped case");
+      if (stop.stopped_frozen_facts_digest !== stoppedFactsDigest) errors.push("$.stop_state.stopped_frozen_facts_digest: does not bind stopped facts");
+      if (stop.failed_receipt.frozen_facts_digest !== stop.stopped_frozen_facts_digest) errors.push("$.stop_state.failed_receipt.frozen_facts_digest: differs from stopped facts");
+      if (stop.failed_receipt.acceptance?.command_evidence_digest !== stop.stopped_frozen_facts?.acceptance_digest) errors.push("$.stop_state.failed_receipt.acceptance.command_evidence_digest: differs from stopped facts");
+      if (stop.failed_receipt.artifacts?.noise_floor_bytes !== stop.stopped_frozen_facts?.noise_floor_bytes) errors.push("$.stop_state.failed_receipt.artifacts.noise_floor_bytes: differs from stopped facts");
+      if (stop.failed_receipt.artifacts?.budget_bytes !== stop.stopped_frozen_facts?.artifact_budget_bytes) errors.push("$.stop_state.failed_receipt.artifacts.budget_bytes: differs from stopped facts");
+      if (stop.failed_receipt.build_identity !== input.build?.build_identity) errors.push("$.stop_state.failed_receipt.build_identity: differs from benchmark build");
+      const stoppedTreatment = stoppedCase?.stratum === "continuation_isolation" ? "v05_same_session_team" : "v05_adaptive_team";
+      const stoppedWorkflowValid = armName === "A"
+        ? ["legacy_one_shot", "legacy_fresh_handoff"].includes(stop.failed_receipt.workflow)
+        : stop.failed_receipt.workflow === stoppedTreatment;
+      if (!stoppedWorkflowValid) errors.push("$.stop_state.failed_receipt.workflow: differs from frozen stopped case");
+      if (stoppedCase?.stratum === "continuation_isolation" && stop.failed_receipt.provider !== stoppedCase.frozen_provider) errors.push("$.stop_state.failed_receipt.provider: differs from frozen stopped provider");
       if (stop.failure_receipt_digest !== digest(canonicalJson(stop.failed_receipt))) errors.push("$.stop_state.failure_receipt_digest: does not bind failed receipt");
-      const completed = input.pairs?.find((pair) => pair.pair_id === pairId)?.arms?.[armName];
+      const completedPair = input.pairs?.find((pair) => pair.pair_id === pairId);
+      const completed = completedPair?.arms?.[armName];
       if (completed && canonicalJson(completed) !== canonicalJson(stop.failed_receipt)) errors.push("$.stop_state.failed_receipt: differs from referenced completed arm");
+      if (completedPair && (completedPair.case_digest !== stop.stopped_case_digest || completedPair.frozen_facts_digest !== stop.stopped_frozen_facts_digest || canonicalJson(completedPair.frozen_facts) !== canonicalJson(stop.stopped_frozen_facts))) errors.push("$.stop_state: stopped case or facts differ from completed pair");
       if (!CASE_BY_ID.has(pairId)) errors.push("$.stop_state.stopped_at_pair: not present in frozen cases fixture");
       if (new Set(stop.unrun_arms).size !== stop.unrun_arms.length) errors.push("$.stop_state.unrun_arms: duplicate unrun arm");
       if (stop.unrun_arms.includes(stop.failed_arm)) errors.push("$.stop_state.unrun_arms: failed arm cannot also be unrun");
+      if (stoppedCase && stop.unrun_arms.includes(`${pairId}:${stoppedCase.arm_order[1]}`) && armName !== stoppedCase.arm_order[0]) errors.push("$.stop_state.failed_arm: unrun second arm requires failure in frozen first arm");
       for (const unrun of stop.unrun_arms) {
         const [unrunPair] = unrun.split(":");
         if (input.pairs?.some((pair) => pair.pair_id === unrunPair)) errors.push("$.stop_state.unrun_arms: completed pair cannot be unrun");

@@ -170,11 +170,14 @@
     "stop_state": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["triggered", "reason", "stopped_at_pair", "failed_arm", "failed_receipt", "failure_receipt_digest", "unrun_arms"],
+      "required": ["triggered", "reason", "stopped_at_pair", "stopped_case_digest", "stopped_frozen_facts", "stopped_frozen_facts_digest", "failed_arm", "failed_receipt", "failure_receipt_digest", "unrun_arms"],
       "properties": {
         "triggered": {"type": "boolean"},
         "reason": {"type": ["string", "null"], "maxLength": 128},
         "stopped_at_pair": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}$"},
+        "stopped_case_digest": {"$ref": "#/$defs/nullable_digest"},
+        "stopped_frozen_facts": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/frozen_facts"}]},
+        "stopped_frozen_facts_digest": {"$ref": "#/$defs/nullable_digest"},
         "failed_arm": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}:[AB]$"},
         "failed_receipt": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/arm"}]},
         "failure_receipt_digest": {"$ref": "#/$defs/nullable_digest"},

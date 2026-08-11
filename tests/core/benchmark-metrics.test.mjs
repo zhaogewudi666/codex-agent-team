@@ -98,6 +98,17 @@ async function makeInput() {
     const bProvider = entry.frozen_provider ?? (index % 2 === 0 ? "grok" : "claude");
     const a = makeArm({arm: "A", provider: aProvider});
     const b = makeArm({arm: "B", provider: bProvider});
+    if (entry.arm_order === "AB") {
+      a.dispatch_ready_ms = 100;
+      a.terminal_ms = 1_000;
+      b.dispatch_ready_ms = 1_100;
+      b.terminal_ms = 1_700;
+    } else {
+      b.dispatch_ready_ms = 100;
+      b.terminal_ms = 700;
+      a.dispatch_ready_ms = 800;
+      a.terminal_ms = 1_700;
+    }
     if (entry.stratum === "continuation_isolation") {
       b.workflow = "v05_same_session_team";
     }
@@ -135,7 +146,18 @@ async function makeInput() {
     protocol_frozen_at: "2026-08-12T00:00:00.000Z",
     build: {plugin_version: "0.5.0-rc.1", build_identity: "v0.5-test+build.1", git_sha: sha("f")},
     pairs,
-    stop_state: {triggered: false, reason: null, stopped_at_pair: null, failed_arm: null, failed_receipt: null, failure_receipt_digest: null, unrun_arms: []},
+    stop_state: {
+      triggered: false,
+      reason: null,
+      stopped_at_pair: null,
+      stopped_case_digest: null,
+      stopped_frozen_facts: null,
+      stopped_frozen_facts_digest: null,
+      failed_arm: null,
+      failed_receipt: null,
+      failure_receipt_digest: null,
+      unrun_arms: []
+    },
     defect_observation: {
       status: "pending",
       days_observed: 0,
@@ -223,19 +245,51 @@ test("the executable schema rejects unknown and sensitive fields and bounds rece
     "https://10.1.2.3/private",
     ["postgres", "//named-user:prohibited-pass@public.example/db"].join(":"),
     "build-cache.internal",
-    "opaqueCredentialValueABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    "opaqueCredentialValueABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    "PASSWORD=prohibited-password-value",
+    "API_KEY=prohibited-assignment-value",
+    "OPENAI_API_KEY=prohibited-prefixed-assignment",
+    "AWS_SECRET_ACCESS_KEY=prohibited-cloud-assignment",
+    ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=="
   ]) {
     const deepSensitive = structuredClone(valid);
     deepSensitive.pairs[0].arms.A.build_identity = sensitiveValue;
     const errors = await validateBenchmarkInput(deepSensitive);
     assert.match(errors.join("\n"), /sensitive value shape/i);
     assert.doesNotMatch(errors.join("\n"), new RegExp(sensitiveValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.throws(
+      () => summarizeBenchmark(deepSensitive),
+      (error) => {
+        assert.doesNotMatch(error.message, new RegExp(sensitiveValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+        return true;
+      }
+    );
   }
 
   const oversized = structuredClone(valid);
   oversized.pairs[0].arms.A.build_identity = "x".repeat(70_000);
   assert.match((await validateBenchmarkInput(oversized)).join("\n"), /maxLength|receipt.*bytes/i);
   assert.ok(MAX_INPUT_BYTES <= 1_048_576);
+});
+
+test("CLI never emits a summary or raw credential assignment for sensitive input", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-team-benchmark-sensitive-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const input = await makeInput();
+  const rawCredential = "PASSWORD=prohibited-cli-value";
+  input.pairs[0].arms.B.build_identity = rawCredential;
+  const inputPath = join(directory, "sensitive.json");
+  await writeFile(inputPath, `${JSON.stringify(input)}\n`);
+  await assert.rejects(
+    execFileAsync(process.execPath, [fileURLToPath(cliUrl), inputPath], {maxBuffer: 512 * 1024}),
+    (error) => {
+      assert.equal(error.code, 2);
+      assert.equal(error.stdout, "");
+      assert.doesNotMatch(error.stderr, new RegExp(rawCredential));
+      return true;
+    }
+  );
 });
 
 test("bounded file input rejects an oversized file before JSON parsing", async (t) => {
@@ -264,6 +318,24 @@ test("runtime binds the protocol, frozen cases, facts, commands, task metadata, 
     const input = structuredClone(valid);
     mutate(input);
     assert.notDeepEqual(await validateBenchmarkInput(input), []);
+  }
+});
+
+test("frozen stratum workflow and counterbalanced non-overlapping arm order are exact", async () => {
+  const valid = await makeInput();
+  assert.deepEqual(await validateBenchmarkInput(valid), []);
+  const mutations = [
+    (input) => { input.pairs[0].arms.A.workflow = "v05_same_session_team"; },
+    (input) => { input.pairs[0].arms.B.workflow = "v05_adaptive_team"; },
+    (input) => { input.pairs[4].arms.B.workflow = "v05_same_session_team"; },
+    (input) => { input.pairs[0].arms.B.dispatch_ready_ms = input.pairs[0].arms.A.dispatch_ready_ms; },
+    (input) => { input.pairs[1].arms.A.dispatch_ready_ms = input.pairs[1].arms.B.dispatch_ready_ms; },
+    (input) => { input.pairs[0].arms.B.dispatch_ready_ms = input.pairs[0].arms.A.terminal_ms - 1; }
+  ];
+  for (const mutate of mutations) {
+    const input = structuredClone(valid);
+    mutate(input);
+    assert.match((await validateBenchmarkInput(input)).join("\n"), /workflow|order|dispatch|overlap/i);
   }
 });
 
@@ -303,6 +375,8 @@ test("diagnostics cap timeouts and report incomparable units and zero accepted d
   input.pairs[0].arms.A.accepted = false;
   input.pairs[0].arms.A.acceptance.passed = false;
   input.pairs[0].arms.A.terminal_ms = 99_999;
+  input.pairs[0].arms.B.dispatch_ready_ms = 100_000;
+  input.pairs[0].arms.B.terminal_ms = 100_600;
   input.pairs[4].arms.B.cost.unit = "credits";
   for (const pair of input.pairs) {
     pair.arms.A.accepted = false;
@@ -336,16 +410,19 @@ test("a stop receipt preserves partial evidence and lists arms that were not sta
     triggered: true,
     reason: "model_drift",
     stopped_at_pair: "pair-03",
-    failed_arm: "pair-03:B",
-    failed_receipt: structuredClone(input.pairs[2].arms.B),
+    stopped_case_digest: input.pairs[2].case_digest,
+    stopped_frozen_facts: structuredClone(input.pairs[2].frozen_facts),
+    stopped_frozen_facts_digest: input.pairs[2].frozen_facts_digest,
+    failed_arm: "pair-03:A",
+    failed_receipt: structuredClone(input.pairs[2].arms.A),
     failure_receipt_digest: null,
     unrun_arms: ["pair-04:A", "pair-04:B", "pair-05:A", "pair-05:B"]
   };
-  input.pairs[2].arms.B.terminal_state = "protocol_failed";
-  input.pairs[2].arms.B.accepted = false;
-  input.pairs[2].arms.B.acceptance.passed = false;
-  input.pairs[2].arms.B.acceptance.commands_passed = 1;
-  input.stop_state.failed_receipt = structuredClone(input.pairs[2].arms.B);
+  input.pairs[2].arms.A.terminal_state = "protocol_failed";
+  input.pairs[2].arms.A.accepted = false;
+  input.pairs[2].arms.A.acceptance.passed = false;
+  input.pairs[2].arms.A.acceptance.commands_passed = 1;
+  input.stop_state.failed_receipt = structuredClone(input.pairs[2].arms.A);
   input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
   const result = summarizeBenchmark(input);
   assert.equal(result.partial, true);
@@ -357,13 +434,17 @@ test("a stop receipt preserves partial evidence and lists arms that were not sta
 
 test("a stop before the first complete pair still produces a bounded partial summary", async () => {
   const input = await makeInput();
+  const stoppedPair = structuredClone(input.pairs[0]);
   input.pairs = [];
   input.stop_state = {
     triggered: true,
     reason: "ownership_escape",
     stopped_at_pair: "pair-01",
+    stopped_case_digest: stoppedPair.case_digest,
+    stopped_frozen_facts: structuredClone(stoppedPair.frozen_facts),
+    stopped_frozen_facts_digest: stoppedPair.frozen_facts_digest,
     failed_arm: "pair-01:A",
-    failed_receipt: structuredClone((await makeInput()).pairs[0].arms.A),
+    failed_receipt: structuredClone(stoppedPair.arms.A),
     failure_receipt_digest: null,
     unrun_arms: ["pair-01:B", "pair-02:A", "pair-02:B"]
   };
@@ -385,6 +466,9 @@ test("stop evidence must identify and hash an actually failed or stopped receipt
     triggered: true,
     reason: "model_drift",
     stopped_at_pair: "pair-01",
+    stopped_case_digest: input.pairs[0].case_digest,
+    stopped_frozen_facts: structuredClone(input.pairs[0].frozen_facts),
+    stopped_frozen_facts_digest: input.pairs[0].frozen_facts_digest,
     failed_arm: "pair-01:A",
     failed_receipt: structuredClone(input.pairs[0].arms.A),
     failure_receipt_digest: null,
@@ -392,6 +476,49 @@ test("stop evidence must identify and hash an actually failed or stopped receipt
   };
   input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
   assert.match((await validateBenchmarkInput(input)).join("\n"), /failed|stopped|terminal/i);
+});
+
+test("first-pair and later stop receipts bind case, facts, command, artifact, and benchmark build", async () => {
+  for (const pairIndex of [0, 2]) {
+    const original = await makeInput();
+    const stoppedPair = structuredClone(original.pairs[pairIndex]);
+    const failedArmName = stoppedPair.arm_order[0];
+    const unrunArmName = stoppedPair.arm_order[1];
+    const failedReceipt = stoppedPair.arms[failedArmName];
+    failedReceipt.terminal_state = "failed";
+    failedReceipt.accepted = false;
+    failedReceipt.acceptance.passed = false;
+    failedReceipt.acceptance.commands_passed = 1;
+    original.pairs = pairIndex === 0 ? [] : original.pairs.slice(0, pairIndex);
+    original.stop_state = {
+      triggered: true,
+      reason: "protocol_failure",
+      stopped_at_pair: stoppedPair.pair_id,
+      stopped_case_digest: stoppedPair.case_digest,
+      stopped_frozen_facts: structuredClone(stoppedPair.frozen_facts),
+      stopped_frozen_facts_digest: stoppedPair.frozen_facts_digest,
+      failed_arm: `${stoppedPair.pair_id}:${failedArmName}`,
+      failed_receipt: failedReceipt,
+      failure_receipt_digest: digest(stableJson(failedReceipt)),
+      unrun_arms: [`${stoppedPair.pair_id}:${unrunArmName}`]
+    };
+    assert.deepEqual(await validateBenchmarkInput(original), []);
+
+    const mutations = [
+      (input) => { input.stop_state.stopped_case_digest = sha("0"); },
+      (input) => { input.stop_state.stopped_frozen_facts.acceptance_digest = sha("0"); },
+      (input) => { input.stop_state.failed_receipt.acceptance.command_evidence_digest = sha("0"); },
+      (input) => { input.stop_state.failed_receipt.artifacts.noise_floor_bytes -= 1; },
+      (input) => { input.stop_state.failed_receipt.artifacts.budget_bytes -= 1; },
+      (input) => { input.stop_state.failed_receipt.build_identity = "different-safe-build"; }
+    ];
+    for (const mutate of mutations) {
+      const input = structuredClone(original);
+      mutate(input);
+      if (input.stop_state.failed_receipt) input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
+      assert.notDeepEqual(await validateBenchmarkInput(input), []);
+    }
+  }
 });
 
 test("defect release gate binds exact seven-day dates and actual accepted denominators", async () => {
