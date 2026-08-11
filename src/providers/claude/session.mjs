@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 
-import { baseToolName, STATUS } from "./constants.mjs";
+import { baseToolName, STATUS, SUBAGENT_TOOL_ALIASES } from "./constants.mjs";
 import { buildErrorPayload, looksLikeAuthenticationFailure, redact, REMEDIATION, safeToken } from "./errors.mjs";
 import { buildUserMessage } from "./invocation.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
@@ -46,6 +46,11 @@ const READ_PATH_KEYS = Object.freeze({
   Glob: ["path"],
   Grep: ["path"]
 });
+const NATIVE_SUBAGENT_CAPABILITY = "native-subagent";
+const identityToolName = (tool) => {
+  const name = baseToolName(tool);
+  return SUBAGENT_TOOL_ALIASES.includes(name) ? NATIVE_SUBAGENT_CAPABILITY : name;
+};
 
 function canonicalizePathSync(path) {
   const tail = [];
@@ -960,13 +965,24 @@ export class ClaudeSession {
     }
 
     const reportedTools = Array.isArray(event.tools)
-      ? event.tools.map((tool) => typeof tool === "string" ? baseToolName(tool) : "").filter(Boolean)
+      ? event.tools.map((tool) => typeof tool === "string" ? baseToolName(tool) : "")
       : [];
-    const toolSet = new Set(reportedTools);
+    const expectedTools = new Set([...this.#allowedTools].map(identityToolName));
+    const toolSet = new Set(reportedTools.map(identityToolName));
+    const reportedAliases = reportedTools.filter((tool) => SUBAGENT_TOOL_ALIASES.includes(tool));
+    const expectedAliases = new Set([...this.#allowedTools].filter((tool) => SUBAGENT_TOOL_ALIASES.includes(tool)));
+    const reportedOrdinaryTools = reportedTools.filter((tool) => !SUBAGENT_TOOL_ALIASES.includes(tool));
     const toolsMatch = Array.isArray(event.tools)
-      && reportedTools.length === this.#allowedTools.size
-      && toolSet.size === this.#allowedTools.size
-      && [...this.#allowedTools].every((tool) => toolSet.has(tool));
+      && reportedTools.every((tool) => tool.length > 0)
+      && reportedOrdinaryTools.length === new Set(reportedOrdinaryTools).size
+      && reportedAliases.length === new Set(reportedAliases).size
+      && (expectedAliases.size === 0
+        ? reportedAliases.length === 0
+        : reportedAliases.length > 0
+          && reportedAliases.length <= expectedAliases.size
+          && reportedAliases.every((tool) => expectedAliases.has(tool)))
+      && toolSet.size === expectedTools.size
+      && [...expectedTools].every((tool) => toolSet.has(tool));
     if (!toolsMatch) {
       this.#fail({
         errorClass: "protocol",

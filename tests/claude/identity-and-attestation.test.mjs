@@ -179,6 +179,40 @@ test("a session identity mismatch reported by the CLI is a hard failure", async 
   );
 });
 
+test("a native subagent alias attests the same bounded tool capability", async (t) => {
+  const {provider, spawned, child, workspace, packet, cli} = await startSession(t, {emitInit: false});
+  const reportedTools = toolNames(cli.argsOf(), "--tools").filter((tool) => tool !== "Agent");
+
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    tools: reportedTools,
+    agents: ["bounded-reader"]
+  }));
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  assert.equal(snapshot.status, "running");
+  assert.equal(snapshot.error, null);
+});
+
+test("a repeated ordinary tool does not pass native tool identity attestation", async (t) => {
+  const {provider, spawned, child, workspace, packet, cli} = await startSession(t, {emitInit: false});
+  const reportedTools = toolNames(cli.argsOf(), "--tools").filter((tool) => tool !== "Agent");
+
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    tools: [...reportedTools, "Read"],
+    agents: ["bounded-reader"]
+  }));
+  await flush();
+
+  const snapshot = await provider.poll({session_id: spawned.session_id});
+  assert.equal(snapshot.status, "failed");
+  assert.equal(snapshot.error?.provider_error_code, "allowed_tools_identity_mismatch");
+});
+
 test("a CLI that reports inherited MCP servers fails instead of attesting zero", async (t) => {
   const { provider, spawned, child, workspace, packet } = await startSession(t, { emitInit: false });
 
