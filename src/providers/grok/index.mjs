@@ -1218,7 +1218,7 @@ async function finalizeSession(session) {
             diagnosticText: error?.message || error
           });
         session.finalizationError ??= quiescenceFailure;
-        session.error = quiescenceFailure;
+        session.error ??= quiescenceFailure;
         setProviderStatus(session, "failed");
       }
     }
@@ -1791,13 +1791,30 @@ export function createGrokProvider(options = {}) {
         startPromptTurn(session, taskBriefing(validated, request.packet));
         return createSnapshot(session);
       } catch (error) {
+        const primaryError = session?.error ?? error;
         sessions.delete(id);
         if (session) clearDeadlineTimer(session);
+        if (session?.finalizationPromise) {
+          await session.finalizationPromise.catch((finalizationError) => {
+            session.finalizationError ??= typedError(finalizationError, {kind: "provider", method: "close"});
+          });
+        } else {
+          try {
+            await transport.close();
+          } catch (closeError) {
+            if (session) {
+              session.finalizationError ??= typedError(closeError, {
+                kind: "provider",
+                code: "transport_error",
+                method: "close"
+              });
+            }
+          }
+        }
         if (session) releaseSession(session);
-        await transport.close().catch(() => {});
         throw shutdownLatched
           ? adapterShutdownError()
-          : typedError(error, {kind: "protocol", method: error?.method || "initialize"});
+          : typedError(primaryError, {kind: "protocol", method: primaryError?.method || "initialize"});
       }
     },
 

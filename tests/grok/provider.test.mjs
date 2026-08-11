@@ -752,6 +752,44 @@ test("elapsed immutable deadline beats a prompt result before the timer callback
   assert.notEqual(failed.turn.response_sha256, createHash("sha256").update("must-not-be-accepted").digest("hex"));
 });
 
+test("handshake rejection caused by deadline cleanup preserves budget_timeout as the atomic winner", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock();
+  const initializeStarted = deferred();
+  const initialize = deferred();
+  const fake = fakeTransportFactory();
+  fake.transport.request = (method, params, timeoutMs) => {
+    fake.calls.push([method, params, timeoutMs]);
+    if (method !== "initialize") throw new Error(`unexpected method: ${method}`);
+    initializeStarted.resolve();
+    return initialize.promise;
+  };
+  fake.transport.close = async (options) => {
+    fake.calls.push(["close", options]);
+    fake.transport.processExited = true;
+    const error = new Error("Grok ACP transport closed during initialize.");
+    error.kind = "cancelled";
+    error.method = "initialize";
+    initialize.reject(error);
+  };
+  const provider = createProvider(fake, {clock});
+  const packet = collaborativeGrokPacket(cwd);
+  packet.budget.timeout_seconds = 30;
+  const spawning = provider.spawn({packet, operation: "readonly"});
+  await initializeStarted.promise;
+
+  clock.advance(30_000);
+
+  await assert.rejects(
+    spawning,
+    (error) => error.kind === "timeout"
+      && error.code === "budget_timeout"
+      && error.failure_reason === "budget_timeout"
+      && error.method === "session/prompt"
+  );
+});
+
 test("collaborative Grok requires an exact factory proof before advertising or sending continuation", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
