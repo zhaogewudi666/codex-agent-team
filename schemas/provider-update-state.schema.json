@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/provider-update-state.schema.json",
+  "title": "Provider update state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["provider", "generation", "status", "current_version", "current_identity_digest", "stage", "failure_class"],
+  "properties": {
+    "provider": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+    "generation": {"type": "integer", "minimum": 1},
+    "status": {
+      "enum": ["current", "check_failed", "update_ready", "adapter_update_required", "validating", "active", "rolled_back"]
+    },
+    "current_version": {"type": ["string", "null"], "pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$"},
+    "current_identity_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "candidate_version": {"type": ["string", "null"], "pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$"},
+    "candidate_identity_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "stage": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "failure_class": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]{0,63}$"}
+  }
+}
