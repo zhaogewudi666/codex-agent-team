@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
@@ -35,12 +36,18 @@ const inventories = [
   {
     worktree_list_digest: "d".repeat(64),
     repository_state_digest: "9".repeat(64),
+    repository_bound_bytes: 1024,
+    repository_entry_count: 10,
+    index_flags_digest: "8".repeat(64),
     top_level_generated_root_inventory_digest: "e".repeat(64),
     top_level_directory_count: 9
   },
   {
     worktree_list_digest: "d".repeat(64),
     repository_state_digest: "9".repeat(64),
+    repository_bound_bytes: 1024,
+    repository_entry_count: 10,
+    index_flags_digest: "8".repeat(64),
     top_level_generated_root_inventory_digest: "e".repeat(64),
     top_level_directory_count: 9
   }
@@ -63,6 +70,79 @@ const providerDetails = Object.freeze({
   }
 });
 
+const canonicalJson = (value) => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+};
+
+function catalogDigest(value) {
+  return createHash("sha256")
+    .update("codex-agent-team/routing/model-catalog/v1\0")
+    .update(canonicalJson(value))
+    .digest("hex");
+}
+
+function freshCatalog(overrides = {}) {
+  const body = {
+    catalog_version: 1,
+    invocation_id: "native-tier-test",
+    generated_at: "2026-08-12T00:00:00.000Z",
+    host_model_state: "unknown",
+    entries: [
+      {
+        provider: "claude-code",
+        discovery_id: "claude-opus-5",
+        exact_model: "claude-opus-5",
+        status: "verified",
+        tier: "frontier",
+        released_at: "2026-08-01T00:00:00.000Z",
+        capabilities: ["code"],
+        operations: ["readonly"],
+        context_window: 128000,
+        entitled: true,
+        healthy: true,
+        native_proof: true,
+        provider_version: providerDetails.claude.version,
+        quota_bucket: "default",
+        source: "native-health",
+        observed_at: "2026-08-12T00:00:00.000Z",
+        selectable: true
+      },
+      {
+        provider: "grok-build",
+        discovery_id: "grok-4.5",
+        exact_model: "grok-4.5",
+        status: "verified",
+        tier: "frontier",
+        released_at: "2026-08-01T00:00:00.000Z",
+        capabilities: ["code"],
+        operations: ["readonly"],
+        context_window: 128000,
+        entitled: true,
+        healthy: true,
+        native_proof: true,
+        provider_version: providerDetails.grok.version,
+        quota_bucket: "default",
+        source: "native-health",
+        observed_at: "2026-08-12T00:00:00.000Z",
+        selectable: true
+      }
+    ],
+    ...overrides
+  };
+  return {...body, digest: catalogDigest(body)};
+}
+
+const canonicalCatalogOptions = () => ({
+  clock: {now: () => Date.parse("2026-08-12T00:05:00.000Z")},
+  loadCatalogManifest: async () => freshCatalog()
+});
+
+const withCatalog = (argv) => ["--catalog-file", "catalog.json", ...argv];
+
 function successfulHealth(provider, model) {
   const detail = providerDetails[provider];
   const attestation = {
@@ -73,6 +153,8 @@ function successfulHealth(provider, model) {
     provider_version: detail.version,
     model,
     operation: "readonly",
+    cwd: "/native-canary-fixture",
+    worktree: null,
     protocol: detail.protocol,
     inherited_mcp_count: 0,
     injected_mcp_servers: ["repo"]
@@ -129,8 +211,9 @@ test("dual-provider success records exact two-turn evidence and closes every fre
   let inventoryIndex = 0;
 
   const report = await runNativeTierCanaries({
-    argv: ["--claude-model", "claude-opus-5", "--claude-model=claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: withCatalog(["--claude-model", "claude-opus-5", "--claude-model=claude-opus-5", "--grok-model", "grok-4.5"]),
     env: {},
+    ...canonicalCatalogOptions(),
     loadBuildIdentity: async () => build,
     captureRepositoryInventory: async () => inventories[inventoryIndex++],
     createProvider: async ({provider}) => {
@@ -197,8 +280,9 @@ async function runWithHealthOverride(override) {
   const {runNativeTierCanaries} = await importRunner();
   let inventoryIndex = 0;
   return runNativeTierCanaries({
-    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: withCatalog(["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]),
     env: {},
+    ...canonicalCatalogOptions(),
     loadBuildIdentity: async () => build,
     captureRepositoryInventory: async () => inventories[inventoryIndex++],
     createProvider: async ({provider}) => ({
@@ -224,7 +308,8 @@ test("an exact model mismatch is retained as a failed provider receipt", async (
   assert.equal(report.cases[1].provider_attested, false);
   assert.deepEqual(report.cases[1].failure, {
     code: "exact_identity_mismatch",
-    stage: "native_attestation"
+    stage: "native_attestation",
+    category: "protocol"
   });
 });
 
@@ -246,7 +331,8 @@ test("a failed continuation canary withholds native-tier acceptance", async () =
   assert.equal(report.cases[0].provider_attested, true);
   assert.deepEqual(report.cases[0].failure, {
     code: "continuation_canary_failed",
-    stage: "continuation_canary"
+    stage: "continuation_canary",
+    category: "protocol"
   });
   assert.equal(report.cases[1].healthy, true);
 });
@@ -257,6 +343,7 @@ test("a thrown provider case preserves earlier receipts and continues later cand
   const closed = [];
   const report = await runNativeTierCanaries({
     argv: [
+      "--allow-subset",
       "--claude-model", "claude-opus-5",
       "--claude-model", "claude-sonnet-5",
       "--grok-model", "grok-4.5"
@@ -282,7 +369,7 @@ test("a thrown provider case preserves earlier receipts and continues later cand
     {exact_model: "claude-sonnet-5", healthy: false},
     {exact_model: "grok-4.5", healthy: true}
   ]);
-  assert.deepEqual(report.cases[1].failure, {code: "provider_health_failed", stage: "health"});
+  assert.deepEqual(report.cases[1].failure, {code: "provider_health_failed", stage: "health", category: "provider"});
   assert.doesNotMatch(JSON.stringify(report), /do-not-print|exploded/);
   assert.deepEqual(closed, ["claude-opus-5", "claude-sonnet-5", "grok-4.5"]);
 });
@@ -299,8 +386,9 @@ test("generated-root inventory drift fails the run without discarding provider r
   ];
   let inventoryIndex = 0;
   const report = await runNativeTierCanaries({
-    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: withCatalog(["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]),
     env: {},
+    ...canonicalCatalogOptions(),
     loadBuildIdentity: async () => build,
     captureRepositoryInventory: async () => changedInventories[inventoryIndex++],
     createProvider: async ({provider}) => ({
@@ -329,7 +417,7 @@ test("candidate input requires both providers and caps each deduplicated set at 
   };
 
   await assert.rejects(
-    runNativeTierCanaries({...dependencies, argv: ["--claude-model", "claude-opus-5"]}),
+    runNativeTierCanaries({...dependencies, argv: ["--allow-subset", "--claude-model", "claude-opus-5"]}),
     (error) => error?.code === "candidate_provider_missing"
   );
 
@@ -337,7 +425,7 @@ test("candidate input requires both providers and caps each deduplicated set at 
   await assert.rejects(
     runNativeTierCanaries({
       ...dependencies,
-      argv: [...tooManyClaudeModels, "--grok-model", "grok-4.5"]
+      argv: ["--allow-subset", ...tooManyClaudeModels, "--grok-model", "grok-4.5"]
     }),
     (error) => error?.code === "candidate_limit_exceeded"
   );
@@ -348,7 +436,7 @@ test("adapter close failure becomes a bounded failed receipt and later cases sti
   let inventoryIndex = 0;
   const calls = [];
   const report = await runNativeTierCanaries({
-    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: ["--allow-subset", "--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
     env: {},
     loadBuildIdentity: async () => build,
     captureRepositoryInventory: async () => inventories[inventoryIndex++],
@@ -364,7 +452,7 @@ test("adapter close failure becomes a bounded failed receipt and later cases sti
 
   assert.equal(report.healthy, false);
   assert.deepEqual(report.cases.map(({healthy}) => healthy), [false, true]);
-  assert.deepEqual(report.cases[0].failure, {code: "adapter_close_failed", stage: "close"});
+  assert.deepEqual(report.cases[0].failure, {code: "adapter_close_failed", stage: "close", category: "transport"});
   assert.deepEqual(calls, [["close", "claude"], ["close", "grok"]]);
   assert.doesNotMatch(JSON.stringify(report), /private|path|diagnostic/);
 });
@@ -374,13 +462,14 @@ test("CLI surface accepts explicit env candidates and emits one bounded failed J
   const writes = [];
   let inventoryIndex = 0;
   const exitCode = await runner.runNativeTierCanariesCli({
-    argv: [],
+    argv: ["--catalog-file", "catalog.json"],
     env: {
       CODEX_AGENT_TEAM_CLAUDE_MODEL: "claude-opus-5",
       CODEX_AGENT_TEAM_GROK_MODEL: "grok-4.5"
     },
     stdout: {write: (value) => writes.push(value)},
     dependencies: {
+      ...canonicalCatalogOptions(),
       loadBuildIdentity: async () => build,
       captureRepositoryInventory: async () => inventories[inventoryIndex++],
       createProvider: async ({provider}) => ({
@@ -418,9 +507,15 @@ test("default read-only inventory exposes only digests and binds loadBuildInfo t
   assert.equal(fileURLToPath(observedUrl), fileURLToPath(new URL("../../src/mcp/server.mjs", import.meta.url)));
   assert.match(inventory.worktree_list_digest, /^[0-9a-f]{64}$/);
   assert.match(inventory.repository_state_digest, /^[0-9a-f]{64}$/);
+  assert.match(inventory.index_flags_digest, /^[0-9a-f]{64}$/);
+  assert.ok(inventory.repository_bound_bytes > 0);
+  assert.ok(inventory.repository_entry_count > 0);
   assert.match(inventory.top_level_generated_root_inventory_digest, /^[0-9a-f]{64}$/);
   assert.ok(Number.isInteger(inventory.top_level_directory_count));
   assert.deepEqual(Object.keys(inventory).sort(), [
+    "index_flags_digest",
+    "repository_bound_bytes",
+    "repository_entry_count",
     "repository_state_digest",
     "top_level_directory_count",
     "top_level_generated_root_inventory_digest",
@@ -473,7 +568,7 @@ test("an unbound development build identity fails before any provider starts", a
   let providerStarts = 0;
 
   await assert.rejects(runNativeTierCanaries({
-    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: ["--allow-subset", "--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
     env: {},
     loadBuildIdentity: async () => ({version: "0.5.0-rc.1", commit: "development", digest: "c".repeat(64)}),
     captureRepositoryInventory: async () => inventories[0],
@@ -492,7 +587,7 @@ test("untrusted provider health cannot expand bounded JSON or erase the failed c
   let inventoryIndex = 0;
   const huge = `SECRET-${"x".repeat(200_000)}`;
   const exitCode = await runner.runNativeTierCanariesCli({
-    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
+    argv: ["--allow-subset", "--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"],
     env: {},
     stdout: {write: (value) => writes.push(value)},
     dependencies: {
@@ -520,7 +615,7 @@ test("untrusted provider health cannot expand bounded JSON or erase the failed c
   assert.doesNotMatch(writes[0], /SECRET-/);
   const report = JSON.parse(writes[0]);
   assert.equal(report.cases.length, 2);
-  assert.deepEqual(report.cases[0].failure, {code: "exact_identity_mismatch", stage: "native_attestation"});
+  assert.deepEqual(report.cases[0].failure, {code: "exact_identity_mismatch", stage: "native_attestation", category: "protocol"});
   assert.notDeepEqual(report.failure_codes, ["evidence_output_limit_exceeded"]);
 });
 
@@ -539,7 +634,7 @@ test("evidence schema and runtime validation reject a forged successful continua
 
   const forged = structuredClone(report);
   forged.cases[0].continuation_canary.same_native_session = false;
-  assert.deepEqual(runner.validateNativeTierEvidence(forged), ["case_success_evidence_invalid"]);
+  assert.deepEqual(runner.validateNativeTierEvidence(forged), ["$.cases[0].continuation_canary.same_native_session:const"]);
 });
 
 test("package native-tier command emits bounded JSON before any provider on invalid candidate input", () => {
@@ -554,4 +649,227 @@ test("package native-tier command emits bounded JSON before any provider on inva
   assert.equal(report.healthy, false);
   assert.deepEqual(report.failure_codes, ["candidate_argument_invalid"]);
   assert.equal(report.cases.length, 0);
+});
+
+test("credential, path, and URI-shaped model candidates fail before provider startup without echo", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  const forbidden = [
+    ["sk", "ant", "api03", "TEST", "SECRET", "VALUE"].join("-"),
+    "token=private-value",
+    "password:private-value",
+    "private-key-value",
+    "/opt/private/model",
+    "~/private/model",
+    "/Users/example/model",
+    "C:\\Users\\example\\model",
+    "https://models.example.invalid/frontier",
+    "file:/private/model",
+    "postgresql://user:password@example.invalid/db"
+  ];
+  for (const candidate of forbidden) {
+    let starts = 0;
+    await assert.rejects(runNativeTierCanaries({
+      argv: ["--claude-model", candidate, "--grok-model", "grok-4.5", "--allow-subset"],
+      env: {},
+      loadBuildIdentity: async () => build,
+      captureRepositoryInventory: async () => inventories[0],
+      createProvider: async () => { starts += 1; }
+    }), (error) => error?.code === "candidate_model_sensitive" && !String(error).includes(candidate));
+    assert.equal(starts, 0);
+  }
+});
+
+test("successful evidence requires identical attested cwd, null worktree, and a clean continuable first turn", async () => {
+  const report = await runWithHealthOverride((provider, _model, health) => {
+    if (provider === "claude") {
+      health.continuation_canary.attestation = {...health.continuation_canary.attestation};
+      health.continuation_canary.attestation.cwd = "/different-canary-fixture";
+      health.native_canary.attestation.worktree = "/unexpected-worktree";
+      health.native_canary.continuable = false;
+      health.native_canary.error = {class: "provider"};
+    }
+    return health;
+  });
+
+  assert.equal(report.cases[0].healthy, false);
+  assert.equal(report.cases[0].canary_cwd.same_cwd, false);
+  assert.deepEqual(report.cases[0].failure, {code: "native_attestation_boundary_failed", stage: "native_attestation", category: "protocol"});
+  assert.doesNotMatch(JSON.stringify(report), /different-canary-fixture|unexpected-worktree/);
+});
+
+test("repository byte binding detects ignored content and index masking flags and enforces its cap", async (t) => {
+  const runner = await importRunner();
+  const fixture = await mkdtemp(join(tmpdir(), "native-tier-byte-inventory-"));
+  t.after(() => rm(fixture, {recursive: true, force: true}));
+  await writeFile(join(fixture, ".gitignore"), "cache/\n");
+  await writeFile(join(fixture, "tracked.txt"), "tracked\n");
+  await mkdir(join(fixture, "cache"));
+  await writeFile(join(fixture, "cache", "ignored.bin"), "ignored-before\n");
+  for (const args of [
+    ["init", "--quiet"],
+    ["add", ".gitignore", "tracked.txt"],
+    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "fixture"]
+  ]) {
+    const completed = spawnSync("git", ["-C", fixture, ...args], {encoding: "utf8"});
+    assert.equal(completed.status, 0, completed.stderr);
+  }
+  const before = await runner.captureRepositoryInventory({projectRoot: fixture});
+  await writeFile(join(fixture, "cache", "ignored.bin"), "ignored-after\n");
+  const ignoredChanged = await runner.captureRepositoryInventory({projectRoot: fixture});
+  assert.notEqual(before.repository_state_digest, ignoredChanged.repository_state_digest);
+
+  const masked = spawnSync("git", ["-C", fixture, "update-index", "--assume-unchanged", "tracked.txt"], {encoding: "utf8"});
+  assert.equal(masked.status, 0, masked.stderr);
+  const flagsChanged = await runner.captureRepositoryInventory({projectRoot: fixture});
+  assert.notEqual(ignoredChanged.repository_state_digest, flagsChanged.repository_state_digest);
+
+  await assert.rejects(
+    runner.captureRepositoryInventory({projectRoot: fixture, maximumBytes: 16}),
+    (error) => error?.code === "inventory_budget_exceeded"
+  );
+});
+
+test("checked-in JSON Schema is the validator for healthy conditions and additional properties", async () => {
+  const runner = await importRunner();
+  const report = await runWithHealthOverride((_provider, _model, health) => health);
+  const extra = structuredClone(report);
+  extra.cases[0].forged = true;
+  const missingHealthy = structuredClone(report);
+  delete missingHealthy.cases[0].healthy;
+
+  assert.ok(runner.validateNativeTierEvidence(extra).some((error) => error.includes("additionalProperties")));
+  assert.ok(runner.validateNativeTierEvidence(missingHealthy).some((error) => error.includes("required")));
+  assert.equal(runner.nativeTierEvidenceSchemaId(), "https://github.com/zhaogewudi666/codex-agent-team/schemas/native-canary-evidence.schema.json");
+});
+
+test("adapter shutdown requires exact closed true", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  let inventoryIndex = 0;
+  const report = await runNativeTierCanaries({
+    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5", "--allow-subset"],
+    env: {},
+    loadBuildIdentity: async () => build,
+    captureRepositoryInventory: async () => inventories[inventoryIndex++],
+    createProvider: async ({provider}) => ({
+      health: async ({model}) => successfulHealth(provider, model),
+      close: async () => provider === "claude" ? {closed: false} : {closed: true}
+    })
+  });
+
+  assert.equal(report.cases[0].healthy, false);
+  assert.deepEqual(report.cases[0].failure, {code: "adapter_close_unproved", stage: "close", category: "transport"});
+});
+
+test("post-inventory failure preserves all case receipts and reports unproven repository scope", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  let calls = 0;
+  const report = await runNativeTierCanaries({
+    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5", "--allow-subset"],
+    env: {},
+    loadBuildIdentity: async () => build,
+    captureRepositoryInventory: async () => {
+      calls += 1;
+      if (calls === 1) return inventories[0];
+      throw new Error("/private/repository path must not print");
+    },
+    createProvider: async ({provider}) => ({
+      health: async ({model}) => successfulHealth(provider, model),
+      close: async () => ({closed: true})
+    })
+  });
+
+  assert.equal(report.healthy, false);
+  assert.equal(report.cases.length, 2);
+  assert.ok(report.cases.every(({healthy}) => healthy));
+  assert.deepEqual(report.repository_scope, {
+    before: inventories[0],
+    after: null,
+    unchanged: false,
+    proven: false,
+    failure: "inventory_capture_failed",
+    drift: null
+  });
+  assert.ok(report.failure_codes.includes("post_inventory_failed"));
+  assert.doesNotMatch(JSON.stringify(report), /private|repository path/);
+});
+
+test("public health failures retain a bounded taxonomy and claim attestation source only when present", async () => {
+  const report = await runWithHealthOverride((provider, _model, health) => {
+    if (provider === "claude") {
+      return {
+        healthy: false,
+        provider: "claude-code",
+        error: {failure_reason: "authentication", message: "token=must-not-print"}
+      };
+    }
+    return health;
+  });
+
+  assert.deepEqual(report.cases[0].failure, {code: "provider_authentication", stage: "health", category: "authentication"});
+  assert.equal(report.cases[0].provider_attestation_source, "unavailable");
+  assert.doesNotMatch(JSON.stringify(report), /must-not-print|token=/);
+});
+
+test("catalog-complete coverage is fresh, digest-bound, exact, and one-to-one with candidate cases", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  let inventoryIndex = 0;
+  const catalog = freshCatalog();
+  const report = await runNativeTierCanaries({
+    argv: [
+      "--catalog-file", "catalog.json",
+      "--claude-model", "claude-opus-5",
+      "--grok-model", "grok-4.5"
+    ],
+    env: {},
+    clock: {now: () => Date.parse("2026-08-12T00:05:00.000Z")},
+    loadCatalogManifest: async () => catalog,
+    loadBuildIdentity: async () => build,
+    captureRepositoryInventory: async () => inventories[inventoryIndex++],
+    createProvider: async ({provider}) => ({
+      health: async ({model}) => successfulHealth(provider, model),
+      close: async () => ({closed: true})
+    })
+  });
+
+  assert.equal(report.healthy, true);
+  assert.deepEqual(report.coverage, {
+    mode: "catalog_complete",
+    task10_complete: true,
+    catalog_digest: catalog.digest,
+    catalog_age_ms: 300000
+  });
+  assert.deepEqual(report.cases.map(({catalog_tier, catalog_digest}) => ({catalog_tier, catalog_digest})), [
+    {catalog_tier: "frontier", catalog_digest: catalog.digest},
+    {catalog_tier: "frontier", catalog_digest: catalog.digest}
+  ]);
+});
+
+test("missing catalog requires explicit subset mode and subset mode cannot claim Task10 completion", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  const common = {
+    env: {},
+    loadBuildIdentity: async () => build,
+    captureRepositoryInventory: async () => inventories[0],
+    createProvider: async ({provider}) => ({
+      health: async ({model}) => successfulHealth(provider, model),
+      close: async () => ({closed: true})
+    })
+  };
+  await assert.rejects(runNativeTierCanaries({
+    ...common,
+    argv: ["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]
+  }), (error) => error?.code === "catalog_required");
+
+  const subset = await runNativeTierCanaries({
+    ...common,
+    argv: ["--allow-subset", "--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]
+  });
+  assert.equal(subset.healthy, false);
+  assert.deepEqual(subset.coverage, {
+    mode: "explicit_subset",
+    task10_complete: false,
+    catalog_digest: null,
+    catalog_age_ms: null
+  });
+  assert.ok(subset.failure_codes.includes("catalog_subset_only"));
 });

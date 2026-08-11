@@ -2,8 +2,8 @@
 
 import {execFile} from "node:child_process";
 import {createHash} from "node:crypto";
-import {readdir} from "node:fs/promises";
-import {resolve} from "node:path";
+import {lstat, open, readFile, readdir, readlink, stat} from "node:fs/promises";
+import {join, relative, resolve} from "node:path";
 import process from "node:process";
 import {promisify} from "node:util";
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -11,12 +11,19 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 import {loadBuildInfo} from "../src/shared/build-info.mjs";
 import {createClaudeProvider} from "../src/providers/claude/index.mjs";
 import {createGrokProvider} from "../src/providers/grok/index.mjs";
+import {routingDigest} from "../src/routing/model-catalog.mjs";
 
 const execFileAsync = promisify(execFile);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const DEFAULT_PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const EVIDENCE_SCHEMA = JSON.parse(await readFile(new URL("../schemas/native-canary-evidence.schema.json", import.meta.url), "utf8"));
+const MODEL_CATALOG_SCHEMA = JSON.parse(await readFile(new URL("../schemas/model-catalog.schema.json", import.meta.url), "utf8"));
 
 const MAX_OUTPUT_BYTES = 128 * 1024;
+const MAX_CATALOG_BYTES = 256 * 1024;
+const DEFAULT_INVENTORY_BYTES = 64 * 1024 * 1024;
+const MAX_INVENTORY_BYTES = 512 * 1024 * 1024;
+const CATALOG_FRESHNESS_MS = 15 * 60_000;
 
 const PROVIDERS = Object.freeze({
   claude: Object.freeze({
@@ -62,21 +69,93 @@ function gitEnvironment() {
   return environment;
 }
 
-export async function captureRepositoryInventory({projectRoot = DEFAULT_PROJECT_ROOT} = {}) {
+function consumeInventoryBytes(budget, amount) {
+  budget.bytes += amount;
+  if (budget.bytes > budget.maximum) invalidInput("inventory_budget_exceeded");
+}
+
+async function digestFile(path, budget) {
+  const handle = await open(path, "r");
+  const digest = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    while (true) {
+      const {bytesRead} = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      consumeInventoryBytes(budget, bytesRead);
+      digest.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+  return digest.digest("hex");
+}
+
+async function hashWorkspaceEntry(root, path, budget, digest) {
+  const metadata = await lstat(path);
+  const name = relative(root, path).replaceAll("\\", "/");
+  consumeInventoryBytes(budget, Buffer.byteLength(name) + 32);
+  const mode = metadata.mode & 0o7777;
+  if (metadata.isSymbolicLink()) {
+    const target = await readlink(path);
+    consumeInventoryBytes(budget, Buffer.byteLength(target));
+    digest.update(JSON.stringify({name, type: "symlink", mode, target}));
+    budget.entries += 1;
+    return;
+  }
+  if (metadata.isDirectory()) {
+    digest.update(JSON.stringify({name, type: "directory", mode}));
+    budget.entries += 1;
+    for (const child of (await readdir(path)).sort()) {
+      await hashWorkspaceEntry(root, join(path, child), budget, digest);
+    }
+    return;
+  }
+  if (metadata.isFile()) {
+    if (metadata.size > budget.maximum - budget.bytes) invalidInput("inventory_budget_exceeded");
+    const contentDigest = await digestFile(path, budget);
+    digest.update(JSON.stringify({name, type: "file", mode, size: metadata.size, content_digest: contentDigest}));
+    budget.entries += 1;
+    return;
+  }
+  digest.update(JSON.stringify({name, type: "other", mode, size: metadata.size}));
+  budget.entries += 1;
+}
+
+async function captureWorkspaceBytes(root, maximumBytes) {
+  const budget = {bytes: 0, entries: 0, maximum: maximumBytes};
+  const digest = createHash("sha256");
+  for (const child of (await readdir(root)).sort()) {
+    if (child === ".git") continue;
+    await hashWorkspaceEntry(root, join(root, child), budget, digest);
+  }
+  return {digest: digest.digest("hex"), bytes: budget.bytes, entries: budget.entries};
+}
+
+export async function captureRepositoryInventory({
+  projectRoot = DEFAULT_PROJECT_ROOT,
+  maximumBytes = DEFAULT_INVENTORY_BYTES
+} = {}) {
   const root = resolve(projectRoot);
+  const boundedMaximum = Number(maximumBytes);
+  if (!Number.isInteger(boundedMaximum) || boundedMaximum < 1 || boundedMaximum > MAX_INVENTORY_BYTES) {
+    invalidInput("inventory_budget_invalid");
+  }
   const commandOptions = {
     encoding: "buffer",
     maxBuffer: 1024 * 1024,
     timeout: 15_000,
     env: gitEnvironment()
   };
-  const [worktrees, repositoryState] = await Promise.all([
+  const [worktrees, repositoryState, indexFlags, workspace] = await Promise.all([
     execFileAsync("git", ["-C", root, "worktree", "list", "--porcelain", "-z"], commandOptions),
     execFileAsync(
       "git",
       ["-C", root, "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
       commandOptions
-    )
+    ),
+    execFileAsync("git", ["-C", root, "ls-files", "-v", "-z"], commandOptions),
+    captureWorkspaceBytes(root, boundedMaximum)
   ]);
   const topLevelDirectories = (await readdir(root, {withFileTypes: true}))
     .filter((entry) => entry.name !== ".git" && (entry.isDirectory() || entry.isSymbolicLink()))
@@ -84,7 +163,14 @@ export async function captureRepositoryInventory({projectRoot = DEFAULT_PROJECT_
     .sort();
   return {
     worktree_list_digest: sha256(worktrees.stdout),
-    repository_state_digest: sha256(repositoryState.stdout),
+    repository_state_digest: sha256(JSON.stringify({
+      workspace_digest: workspace.digest,
+      status_digest: sha256(repositoryState.stdout),
+      index_flags_digest: sha256(indexFlags.stdout)
+    })),
+    repository_bound_bytes: workspace.bytes,
+    repository_entry_count: workspace.entries,
+    index_flags_digest: sha256(indexFlags.stdout),
     top_level_generated_root_inventory_digest: sha256(JSON.stringify(topLevelDirectories)),
     top_level_directory_count: topLevelDirectories.length
   };
@@ -104,6 +190,16 @@ function normalizeCandidate(value) {
     || /[\u0000-\u001f\u007f-\u009f]/u.test(candidate)) {
     invalidInput("candidate_model_invalid");
   }
+  const sensitive = /(?:^|[^a-z0-9])(?:authorization|bearer|token|password|passwd|secret|api[_ -]?key|private[_ -]?key)(?:$|[^a-z0-9])/i.test(candidate)
+    || /^(?:sk|xai)-[A-Za-z0-9._-]{12,}$/i.test(candidate)
+    || /^(?:ghp|github_pat)_[A-Za-z0-9_]{12,}$/i.test(candidate)
+    || candidate.startsWith("/")
+    || candidate.startsWith("~/")
+    || /^[A-Za-z]:[\\/]/.test(candidate)
+    || /^(?:\\\\|\/\/)[^/\\]/.test(candidate)
+    || /^[A-Za-z][A-Za-z0-9+.-]*:(?:\/\/|\/)/.test(candidate)
+    || /^[^\s/:]+:[^\s@]+@[^\s]+$/.test(candidate);
+  if (sensitive) invalidInput("candidate_model_sensitive");
   return candidate;
 }
 
@@ -121,10 +217,103 @@ function validateBuildIdentity(identity) {
   return identity;
 }
 
-function parseCandidates(argv, env) {
+export async function loadCatalogManifest({file, maximumBytes = MAX_CATALOG_BYTES} = {}) {
+  try {
+    const metadata = await stat(file);
+    if (!metadata.isFile() || metadata.size > maximumBytes) invalidInput("catalog_too_large");
+    const bytes = await readFile(file);
+    if (bytes.length > maximumBytes) invalidInput("catalog_too_large");
+    return JSON.parse(bytes.toString("utf8"));
+  } catch (error) {
+    if (error instanceof NativeTierRunnerError) throw error;
+    invalidInput("catalog_invalid");
+  }
+}
+
+const isoMilliseconds = (value) => typeof value === "string" ? Date.parse(value) : Number.NaN;
+
+function validateCatalogCoverage(catalog, candidates, now) {
+  if (catalog === null || typeof catalog !== "object" || Array.isArray(catalog)
+    || catalog.catalog_version !== 1
+    || !Array.isArray(catalog.entries)
+    || catalog.entries.length > 256
+    || !/^[0-9a-f]{64}$/.test(catalog.digest ?? "")) invalidInput("catalog_invalid");
+  if (collectSchemaErrors(MODEL_CATALOG_SCHEMA, catalog, "$", MODEL_CATALOG_SCHEMA).length > 0) {
+    invalidInput("catalog_invalid");
+  }
+  const body = {...catalog};
+  delete body.digest;
+  if (routingDigest("model-catalog", body) !== catalog.digest) invalidInput("catalog_digest_mismatch");
+  const generatedAt = isoMilliseconds(catalog.generated_at);
+  const catalogAge = now - generatedAt;
+  if (!Number.isFinite(generatedAt) || catalogAge < 0 || catalogAge > CATALOG_FRESHNESS_MS) {
+    invalidInput("catalog_stale");
+  }
+  const selectable = new Map();
+  for (const entry of catalog.entries) {
+    if (entry?.provider !== "claude-code" && entry?.provider !== "grok-build") continue;
+    if (entry.selectable !== true) continue;
+    const observedAt = isoMilliseconds(entry.observed_at);
+    const age = now - observedAt;
+    const exactModel = typeof entry.exact_model === "string" ? entry.exact_model : null;
+    const providerVersion = typeof entry.provider_version === "string" ? entry.provider_version : null;
+    if (entry.status !== "verified"
+      || entry.entitled !== true
+      || entry.healthy !== true
+      || entry.native_proof !== true
+      || exactModel === null
+      || providerVersion === null
+      || providerVersion.length === 0
+      || providerVersion.length > 128
+      || !["frontier", "balanced", "fast"].includes(entry.tier)
+      || !Number.isFinite(observedAt)
+      || age < 0
+      || age > CATALOG_FRESHNESS_MS) invalidInput("catalog_entry_invalid");
+    const key = `${entry.provider}\0${exactModel}`;
+    if (selectable.has(key)) invalidInput("catalog_entry_invalid");
+    selectable.set(key, {
+      provider: entry.provider,
+      exact_model: exactModel,
+      provider_version: providerVersion,
+      tier: entry.tier
+    });
+  }
+  const expectedKeys = [
+    ...candidates.claude.map((model) => `claude-code\0${model}`),
+    ...candidates.grok.map((model) => `grok-build\0${model}`)
+  ].sort();
+  if (JSON.stringify([...selectable.keys()].sort()) !== JSON.stringify(expectedKeys)) {
+    invalidInput("catalog_coverage_mismatch");
+  }
+  return {
+    coverage: {
+      mode: "catalog_complete",
+      task10_complete: true,
+      catalog_digest: catalog.digest,
+      catalog_age_ms: catalogAge
+    },
+    selectable
+  };
+}
+
+function parseInvocation(argv, env) {
   const candidates = {claude: [], grok: []};
+  let catalogFile = null;
+  let allowSubset = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
+    if (argument === "--allow-subset") {
+      allowSubset = true;
+      continue;
+    }
+    if (argument === "--catalog-file" || argument?.startsWith?.("--catalog-file=")) {
+      const value = argument === "--catalog-file" ? argv[++index] : argument.slice("--catalog-file=".length);
+      if (catalogFile !== null || typeof value !== "string" || value.trim().length === 0 || Buffer.byteLength(value) > 4096) {
+        invalidInput("catalog_argument_invalid");
+      }
+      catalogFile = value;
+      continue;
+    }
     let provider = null;
     let value = null;
     for (const name of Object.keys(PROVIDERS)) {
@@ -154,7 +343,9 @@ function parseCandidates(argv, env) {
     if (candidates[provider].length === 0) invalidInput("candidate_provider_missing");
     if (candidates[provider].length > 8) invalidInput("candidate_limit_exceeded");
   }
-  return candidates;
+  if (catalogFile === null && !allowSubset) invalidInput("catalog_required");
+  if (catalogFile !== null && allowSubset) invalidInput("catalog_argument_invalid");
+  return {candidates, catalogFile, allowSubset};
 }
 
 function attestationMatches(attestation, {detail, model, buildIdentity, providerVersion, protocol}) {
@@ -172,10 +363,49 @@ function attestationMatches(attestation, {detail, model, buildIdentity, provider
     && attestation.injected_mcp_servers[0] === "repo";
 }
 
-function buildReceipt(provider, model, health, buildIdentity) {
+function classifyPublicFailure(value) {
+  const publicFields = [
+    value?.failure_reason,
+    value?.kind,
+    value?.class,
+    value?.code,
+    value?.error?.failure_reason,
+    value?.error?.kind,
+    value?.error?.class,
+    value?.error?.code
+  ].filter((entry) => typeof entry === "string").map((entry) => entry.slice(0, 128).toLowerCase());
+  const matches = (pattern) => publicFields.some((entry) => pattern.test(entry));
+  if (matches(/auth|credential|permission/)) return "authentication";
+  if (matches(/quota|balance|budget|limit|timeout|rate/)) return "budget";
+  if (matches(/protocol|schema|attest|identity/)) return "protocol";
+  if (matches(/transport|spawn|process|stdin|stdout|close|quiesc/)) return "transport";
+  return "provider";
+}
+
+const healthFailureCode = (category) => ({
+  authentication: "provider_authentication",
+  budget: "provider_budget",
+  protocol: "provider_protocol",
+  transport: "provider_transport",
+  provider: "provider_health_failed"
+})[category];
+
+const failureRecord = (code, stage, category) => ({code, stage, category});
+
+function buildReceipt(provider, model, health, buildIdentity, catalogEntry, catalogDigest) {
   const detail = PROVIDERS[provider];
-  const first = health.native_canary;
-  const final = health.continuation_canary;
+  const first = health?.native_canary;
+  const final = health?.continuation_canary;
+  if (health?.healthy !== true) {
+    const category = classifyPublicFailure(health);
+    return failedReceipt(provider, model, healthFailureCode(category), "health", category, {
+      providerAttestationSource: first?.attestation && typeof first.attestation === "object"
+        ? "health.native_canary.attestation"
+        : "unavailable",
+      catalogEntry,
+      catalogDigest
+    });
+  }
   const providerVersion = typeof health.provider_version === "string"
     && health.provider_version.length > 0
     && Buffer.byteLength(health.provider_version) <= 500
@@ -183,6 +413,9 @@ function buildReceipt(provider, model, health, buildIdentity) {
     ? health.provider_version
     : null;
   const protocol = health.protocol === detail.protocol ? detail.protocol : null;
+  const sameCwd = typeof first?.attestation?.cwd === "string"
+    && first.attestation.cwd.length > 0
+    && first.attestation.cwd === final?.attestation?.cwd;
   const exactIdentity = health.provider === detail.name
     && providerVersion !== null
     && health.protocol === first?.attestation?.protocol
@@ -200,6 +433,11 @@ function buildReceipt(provider, model, health, buildIdentity) {
       providerVersion,
       protocol
     });
+  const nativeBoundary = sameCwd
+    && first?.attestation?.worktree === null
+    && final?.attestation?.worktree === null
+    && first?.continuable === true
+    && first?.error === null;
   const nativePassed = health.healthy === true
     && health.health_evidence?.native_canary === "passed"
     && first?.status === "running"
@@ -237,13 +475,17 @@ function buildReceipt(provider, model, health, buildIdentity) {
     exact_model: model,
     protocol,
     provider_attested: exactIdentity,
-    provider_attestation_source: "health.native_canary.attestation",
+    provider_attestation_source: first?.attestation && typeof first.attestation === "object"
+      ? "health.native_canary.attestation"
+      : "unavailable",
     healthy: false,
     inherited_mcp_count: health.inherited_mcp_count === 0 ? 0 : null,
     deliberate_mcp_servers: mcpExact ? ["repo"] : [],
     continuations: ["poll", "restart-with-handoff", "send"]
       .filter((continuation) => health.capabilities?.continuations?.includes?.(continuation)),
     turn_count: first?.turn?.index === 1 && final?.turn?.index === 2 ? 2 : null,
+    catalog_tier: catalogEntry?.tier ?? null,
+    catalog_digest: catalogDigest,
     native_canary: {
       status: health.health_evidence?.native_canary === "passed" ? "passed" : "failed",
       marker: first?.response === detail.firstMarker ? detail.firstMarker : null,
@@ -267,43 +509,58 @@ function buildReceipt(provider, model, health, buildIdentity) {
         && health.health_evidence?.continuation_canary === "passed",
       provider_attested: health.health_evidence?.native_canary === "passed"
         && health.health_evidence?.continuation_canary === "passed",
-      evidence_source: "provider_internal_digest_gate"
+      evidence_source: "provider_internal_digest_gate",
+      same_cwd: sameCwd
     },
     failure: null
   };
   if (!exactIdentity) {
-    receipt.failure = {code: "exact_identity_mismatch", stage: "native_attestation"};
+    receipt.failure = failureRecord("exact_identity_mismatch", "native_attestation", "protocol");
+    return receipt;
+  }
+  if (!nativeBoundary) {
+    receipt.failure = failureRecord("native_attestation_boundary_failed", "native_attestation", "protocol");
+    return receipt;
+  }
+  if (catalogEntry !== null && catalogEntry !== undefined && providerVersion !== catalogEntry.provider_version) {
+    receipt.failure = failureRecord("catalog_provider_version_mismatch", "native_attestation", "protocol");
     return receipt;
   }
   if (!mcpExact) {
-    receipt.failure = {code: "mcp_isolation_failed", stage: "native_attestation"};
+    receipt.failure = failureRecord("mcp_isolation_failed", "native_attestation", "protocol");
     return receipt;
   }
   if (!nativePassed) {
-    receipt.failure = {code: "native_canary_failed", stage: "native_canary"};
+    receipt.failure = failureRecord("native_canary_failed", "native_canary", "provider");
     return receipt;
   }
   if (!continuationPassed) {
-    receipt.failure = {code: "continuation_canary_failed", stage: "continuation_canary"};
+    receipt.failure = failureRecord("continuation_canary_failed", "continuation_canary", "protocol");
     return receipt;
   }
   receipt.healthy = true;
   return receipt;
 }
 
-function failedReceipt(provider, model, code, stage) {
+function failedReceipt(provider, model, code, stage, category = "provider", {
+  providerAttestationSource = "unavailable",
+  catalogEntry = null,
+  catalogDigest = null
+} = {}) {
   return {
     provider: PROVIDERS[provider].name,
     provider_version: null,
     exact_model: model,
     protocol: null,
     provider_attested: false,
-    provider_attestation_source: "unavailable",
+    provider_attestation_source: providerAttestationSource,
     healthy: false,
     inherited_mcp_count: null,
     deliberate_mcp_servers: [],
     continuations: [],
     turn_count: null,
+    catalog_tier: catalogEntry?.tier ?? null,
+    catalog_digest: catalogDigest,
     native_canary: {status: "failed", marker: null, turn_index: null},
     continuation_canary: {
       status: "failed",
@@ -321,40 +578,86 @@ function failedReceipt(provider, model, code, stage) {
     canary_cwd: {
       digest_unchanged: false,
       provider_attested: false,
-      evidence_source: "unavailable"
+      evidence_source: "unavailable",
+      same_cwd: false
     },
-    failure: {code, stage}
+    failure: failureRecord(code, stage, category)
   };
 }
 
 export async function runNativeTierCanaries({
   argv = [],
   env = {},
+  clock = {now: Date.now},
   loadBuildIdentity = loadIntegratedBuildIdentity,
+  loadCatalogManifest: loadCatalog = loadCatalogManifest,
   captureRepositoryInventory: captureInventory = captureRepositoryInventory,
   createProvider = createNativeCanaryProvider
 } = {}) {
-  const candidates = parseCandidates(argv, env);
+  const {candidates, catalogFile, allowSubset} = parseInvocation(argv, env);
   const buildIdentity = validateBuildIdentity(await loadBuildIdentity());
+  let catalogState;
+  if (catalogFile !== null) {
+    catalogState = validateCatalogCoverage(await loadCatalog({file: catalogFile}), candidates, clock.now());
+  } else {
+    catalogState = {
+      coverage: {
+        mode: "explicit_subset",
+        task10_complete: false,
+        catalog_digest: null,
+        catalog_age_ms: null
+      },
+      selectable: new Map()
+    };
+  }
   const before = await captureInventory();
   const cases = [];
   for (const provider of ["claude", "grok"]) {
     for (const model of candidates[provider]) {
       let adapter = null;
       let receipt;
+      const providerName = PROVIDERS[provider].name;
+      const catalogEntry = catalogState.selectable.get(`${providerName}\0${model}`) ?? null;
       try {
         adapter = await createProvider({provider, model, buildInfo: buildIdentity});
-        receipt = buildReceipt(provider, model, await adapter.health({native: true, model}), buildIdentity);
-      } catch {
-        receipt = failedReceipt(provider, model, "provider_health_failed", "health");
+        receipt = buildReceipt(
+          provider,
+          model,
+          await adapter.health({native: true, model}),
+          buildIdentity,
+          catalogEntry,
+          catalogState.coverage.catalog_digest
+        );
+      } catch (error) {
+        const category = classifyPublicFailure(error);
+        receipt = failedReceipt(provider, model, healthFailureCode(category), "health", category, {
+          catalogEntry,
+          catalogDigest: catalogState.coverage.catalog_digest
+        });
       } finally {
         if (adapter !== null) {
           try {
-            await adapter.close();
+            const closed = await adapter.close();
+            if (closed === null
+              || typeof closed !== "object"
+              || Array.isArray(closed)
+              || Object.keys(closed).length !== 1
+              || closed.closed !== true) {
+              receipt ??= failedReceipt(provider, model, "adapter_close_unproved", "close", "transport", {
+                catalogEntry,
+                catalogDigest: catalogState.coverage.catalog_digest
+              });
+              receipt.healthy = false;
+              receipt.failure = failureRecord("adapter_close_unproved", "close", "transport");
+              receipt.graceful_close.no_error = false;
+            }
           } catch {
-            receipt ??= failedReceipt(provider, model, "adapter_close_failed", "close");
+            receipt ??= failedReceipt(provider, model, "adapter_close_failed", "close", "transport", {
+              catalogEntry,
+              catalogDigest: catalogState.coverage.catalog_digest
+            });
             receipt.healthy = false;
-            receipt.failure = {code: "adapter_close_failed", stage: "close"};
+            receipt.failure = failureRecord("adapter_close_failed", "close", "transport");
             receipt.graceful_close.no_error = false;
           }
         }
@@ -362,7 +665,38 @@ export async function runNativeTierCanaries({
       cases.push(receipt);
     }
   }
-  const after = await captureInventory();
+  let after = null;
+  try {
+    after = await captureInventory();
+  } catch {
+    const failureCodes = [
+      ...(allowSubset ? ["catalog_subset_only"] : []),
+      "post_inventory_failed"
+    ];
+    return {
+      schema_version: 1,
+      healthy: false,
+      build: {
+        plugin_version: buildIdentity.version,
+        source_commit: buildIdentity.commit,
+        source_tree: buildIdentity.tree,
+        facade_digest: buildIdentity.digest,
+        identity_source: "loadBuildInfo"
+      },
+      coverage: catalogState.coverage,
+      candidates,
+      cases,
+      repository_scope: {
+        before,
+        after: null,
+        unchanged: false,
+        proven: false,
+        failure: "inventory_capture_failed",
+        drift: null
+      },
+      failure_codes: failureCodes
+    };
+  }
   const drift = {
     worktree_list_changed: before.worktree_list_digest !== after.worktree_list_digest,
     repository_state_changed: before.repository_state_digest !== after.repository_state_digest,
@@ -373,9 +707,15 @@ export async function runNativeTierCanaries({
   const unchanged = !drift.worktree_list_changed
     && !drift.repository_state_changed
     && !drift.top_level_generated_roots_changed;
+  const failureCodes = [
+    ...(!unchanged ? ["repository_inventory_drift"] : []),
+    ...(allowSubset ? ["catalog_subset_only"] : [])
+  ];
   return {
     schema_version: 1,
-    healthy: cases.every((receipt) => receipt.healthy) && unchanged,
+    healthy: cases.every((receipt) => receipt.healthy)
+      && unchanged
+      && catalogState.coverage.task10_complete === true,
     build: {
       plugin_version: buildIdentity.version,
       source_commit: buildIdentity.commit,
@@ -383,10 +723,11 @@ export async function runNativeTierCanaries({
       facade_digest: buildIdentity.digest,
       identity_source: "loadBuildInfo"
     },
+    coverage: catalogState.coverage,
     candidates,
     cases,
-    repository_scope: {before, after, unchanged, drift},
-    failure_codes: unchanged ? [] : ["repository_inventory_drift"]
+    repository_scope: {before, after, unchanged, proven: true, failure: null, drift},
+    failure_codes: failureCodes
   };
 }
 
@@ -395,6 +736,7 @@ function preflightFailure(code) {
     schema_version: 1,
     healthy: false,
     build: null,
+    coverage: null,
     candidates: {claude: [], grok: []},
     cases: [],
     repository_scope: null,
@@ -402,105 +744,85 @@ function preflightFailure(code) {
   };
 }
 
-function successEvidenceValid(receipt) {
-  const expected = receipt?.provider === "claude-code"
-    ? {
-        protocol: "stream-json",
-        first: "CODEX_AGENT_TEAM_CLAUDE_OK",
-        second: "CODEX_AGENT_TEAM_CLAUDE_CONTINUATION_OK"
-      }
-    : receipt?.provider === "grok-build"
-      ? {
-          protocol: "acp",
-          first: "CODEX_AGENT_TEAM_GROK_OK",
-          second: "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"
-        }
-      : null;
-  return expected !== null
-    && typeof receipt.provider_version === "string"
-    && receipt.provider_version.length > 0
-    && receipt.protocol === expected.protocol
-    && receipt.provider_attested === true
-    && receipt.provider_attestation_source === "health.native_canary.attestation"
-    && receipt.inherited_mcp_count === 0
-    && JSON.stringify(receipt.deliberate_mcp_servers) === JSON.stringify(["repo"])
-    && Array.isArray(receipt.continuations)
-    && receipt.continuations.includes("send")
-    && receipt.turn_count === 2
-    && receipt.native_canary?.status === "passed"
-    && receipt.native_canary?.marker === expected.first
-    && receipt.native_canary?.turn_index === 1
-    && receipt.continuation_canary?.status === "passed"
-    && receipt.continuation_canary?.marker === expected.second
-    && receipt.continuation_canary?.turn_index === 2
-    && receipt.continuation_canary?.same_native_session === true
-    && receipt.graceful_close?.status === "completed"
-    && receipt.graceful_close?.provider_status === "completed"
-    && receipt.graceful_close?.terminal === true
-    && receipt.graceful_close?.continuable === false
-    && receipt.graceful_close?.no_error === true
-    && receipt.canary_cwd?.digest_unchanged === true
-    && receipt.canary_cwd?.provider_attested === true
-    && receipt.canary_cwd?.evidence_source === "provider_internal_digest_gate"
-    && receipt.failure === null;
+const schemaTypeMatches = (type, value) => ({
+  object: typeof value === "object" && value !== null && !Array.isArray(value),
+  array: Array.isArray(value),
+  string: typeof value === "string",
+  boolean: typeof value === "boolean",
+  integer: Number.isInteger(value),
+  number: typeof value === "number" && Number.isFinite(value),
+  null: value === null
+})[type] ?? true;
+
+const schemaEqual = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+function resolveSchemaRef(root, reference) {
+  if (typeof reference !== "string" || !reference.startsWith("#/")) return null;
+  return reference.slice(2).split("/").reduce((value, token) =>
+    value?.[token.replaceAll("~1", "/").replaceAll("~0", "~")], root);
+}
+
+function collectSchemaErrors(schema, value, path = "$", root = EVIDENCE_SCHEMA) {
+  if (schema === null || typeof schema !== "object") return [];
+  if (schema.$ref) {
+    const resolved = resolveSchemaRef(root, schema.$ref);
+    return resolved === null ? [`${path}:ref`] : collectSchemaErrors(resolved, value, path, root);
+  }
+  const errors = [];
+  if (Array.isArray(schema.oneOf)) {
+    const matches = schema.oneOf.filter((entry) => collectSchemaErrors(entry, value, path, root).length === 0).length;
+    if (matches !== 1) return [`${path}:oneOf`];
+  }
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.some((type) => schemaTypeMatches(type, value))) return [`${path}:type`];
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const entry of schema.allOf) errors.push(...collectSchemaErrors(entry, value, path, root));
+  }
+  if (schema.if && typeof schema.if === "object") {
+    const branch = collectSchemaErrors(schema.if, value, path, root).length === 0 ? schema.then : schema.else;
+    if (branch) errors.push(...collectSchemaErrors(branch, value, path, root));
+  }
+  if (Object.hasOwn(schema, "const") && !schemaEqual(value, schema.const)) errors.push(`${path}:const`);
+  if (Array.isArray(schema.enum) && !schema.enum.some((entry) => schemaEqual(value, entry))) errors.push(`${path}:enum`);
+  if (typeof value === "string") {
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) errors.push(`${path}:pattern`);
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) errors.push(`${path}:minLength`);
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) errors.push(`${path}:maxLength`);
+    if (schema.format === "date-time" && !Number.isFinite(Date.parse(value))) errors.push(`${path}:format`);
+  }
+  if (typeof value === "number") {
+    if (typeof schema.minimum === "number" && value < schema.minimum) errors.push(`${path}:minimum`);
+    if (typeof schema.maximum === "number" && value > schema.maximum) errors.push(`${path}:maximum`);
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) errors.push(`${path}:minItems`);
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) errors.push(`${path}:maxItems`);
+    if (schema.uniqueItems === true && new Set(value.map((entry) => JSON.stringify(entry))).size !== value.length) {
+      errors.push(`${path}:uniqueItems`);
+    }
+    if (schema.items) value.forEach((entry, index) => errors.push(...collectSchemaErrors(schema.items, entry, `${path}[${index}]`, root)));
+    if (schema.contains && !value.some((entry, index) => collectSchemaErrors(schema.contains, entry, `${path}[${index}]`, root).length === 0)) {
+      errors.push(`${path}:contains`);
+    }
+  }
+  if (schemaTypeMatches("object", value)) {
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) errors.push(`${path}.${key}:required`);
+    const properties = schema.properties ?? {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (Object.hasOwn(properties, key)) errors.push(...collectSchemaErrors(properties[key], entry, `${path}.${key}`, root));
+      else if (schema.additionalProperties === false) errors.push(`${path}.${key}:additionalProperties`);
+    }
+  }
+  return errors;
 }
 
 export function validateNativeTierEvidence(report) {
-  if (report === null || typeof report !== "object" || Array.isArray(report)) return ["evidence_shape_invalid"];
-  const errors = [];
-  const build = report.build;
-  if (report.schema_version !== 1 || typeof report.healthy !== "boolean") errors.push("evidence_shape_invalid");
-  if (build !== null && (
-    typeof build !== "object"
-    || typeof build.plugin_version !== "string"
-    || !/^[0-9a-f]{40,64}$/.test(build.source_commit ?? "")
-    || !/^[0-9a-f]{40,64}$/.test(build.source_tree ?? "")
-    || !/^[0-9a-f]{64}$/.test(build.facade_digest ?? "")
-    || build.identity_source !== "loadBuildInfo"
-  )) errors.push("build_evidence_invalid");
-  const candidatesValid = [report.candidates?.claude, report.candidates?.grok].every((models) =>
-    Array.isArray(models)
-    && models.length <= 8
-    && new Set(models).size === models.length
-    && models.every((model) => typeof model === "string" && model.length > 0 && Buffer.byteLength(model) <= 256)
-  );
-  if (!candidatesValid) errors.push("candidate_evidence_invalid");
-  if (!Array.isArray(report.cases) || report.cases.length > 16) errors.push("case_evidence_invalid");
-  else {
-    for (const receipt of report.cases) {
-      if (receipt?.healthy === true && !successEvidenceValid(receipt)) {
-        errors.push("case_success_evidence_invalid");
-        break;
-      }
-      if (receipt?.healthy === false && (receipt.failure === null || typeof receipt.failure?.code !== "string")) {
-        errors.push("case_failure_evidence_invalid");
-        break;
-      }
-    }
-  }
-  if (!Array.isArray(report.failure_codes) || report.failure_codes.length > 8) errors.push("failure_codes_invalid");
-  if (report.repository_scope !== null) {
-    const scope = report.repository_scope;
-    const inventoryValid = [scope.before, scope.after].every((inventory) =>
-      /^[0-9a-f]{64}$/.test(inventory?.worktree_list_digest ?? "")
-      && /^[0-9a-f]{64}$/.test(inventory?.repository_state_digest ?? "")
-      && /^[0-9a-f]{64}$/.test(inventory?.top_level_generated_root_inventory_digest ?? "")
-      && Number.isInteger(inventory?.top_level_directory_count)
-      && inventory.top_level_directory_count >= 0
-    );
-    if (!inventoryValid || typeof scope.unchanged !== "boolean") errors.push("repository_scope_invalid");
-  }
-  if (report.healthy === true && (
-    build === null
-    || report.candidates?.claude?.length < 1
-    || report.candidates?.grok?.length < 1
-    || report.cases?.length !== report.candidates.claude.length + report.candidates.grok.length
-    || !report.cases.every((receipt) => receipt.healthy === true)
-    || report.repository_scope?.unchanged !== true
-    || report.failure_codes.length !== 0
-  )) errors.push("healthy_report_invalid");
-  return [...new Set(errors)];
+  return [...new Set(collectSchemaErrors(EVIDENCE_SCHEMA, report))];
 }
+
+export const nativeTierEvidenceSchemaId = () => EVIDENCE_SCHEMA.$id;
 
 export async function runNativeTierCanariesCli({
   argv = process.argv.slice(2),

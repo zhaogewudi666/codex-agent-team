@@ -4,7 +4,7 @@
   "title": "Codex Agent Team native tier canary evidence",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "healthy", "build", "candidates", "cases", "repository_scope", "failure_codes"],
+  "required": ["schema_version", "healthy", "build", "coverage", "candidates", "cases", "repository_scope", "failure_codes"],
   "properties": {
     "schema_version": {"const": 1},
     "healthy": {"type": "boolean"},
@@ -21,6 +21,22 @@
             "source_tree": {"$ref": "#/$defs/gitIdentity"},
             "facade_digest": {"$ref": "#/$defs/digest"},
             "identity_source": {"const": "loadBuildInfo"}
+          }
+        }
+      ]
+    },
+    "coverage": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "task10_complete", "catalog_digest", "catalog_age_ms"],
+          "properties": {
+            "mode": {"enum": ["catalog_complete", "explicit_subset"]},
+            "task10_complete": {"type": "boolean"},
+            "catalog_digest": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+            "catalog_age_ms": {"type": ["integer", "null"], "minimum": 0, "maximum": 900000}
           }
         }
       ]
@@ -45,21 +61,14 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["before", "after", "unchanged", "drift"],
+          "required": ["before", "after", "unchanged", "proven", "failure", "drift"],
           "properties": {
             "before": {"$ref": "#/$defs/inventory"},
-            "after": {"$ref": "#/$defs/inventory"},
+            "after": {"oneOf": [{"$ref": "#/$defs/inventory"}, {"type": "null"}]},
             "unchanged": {"type": "boolean"},
-            "drift": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["worktree_list_changed", "repository_state_changed", "top_level_generated_roots_changed"],
-              "properties": {
-                "worktree_list_changed": {"type": "boolean"},
-                "repository_state_changed": {"type": "boolean"},
-                "top_level_generated_roots_changed": {"type": "boolean"}
-              }
-            }
+            "proven": {"type": "boolean"},
+            "failure": {"enum": ["inventory_capture_failed", null]},
+            "drift": {"oneOf": [{"$ref": "#/$defs/drift"}, {"type": "null"}]}
           }
         }
       ]
@@ -79,6 +88,19 @@
           "native_tier_preflight_failed",
           "evidence_output_limit_exceeded",
           "evidence_schema_invalid"
+          ,"post_inventory_failed"
+          ,"catalog_subset_only"
+          ,"catalog_required"
+          ,"catalog_argument_invalid"
+          ,"catalog_invalid"
+          ,"catalog_too_large"
+          ,"catalog_digest_mismatch"
+          ,"catalog_stale"
+          ,"catalog_entry_invalid"
+          ,"catalog_coverage_mismatch"
+          ,"candidate_model_sensitive"
+          ,"inventory_budget_exceeded"
+          ,"inventory_budget_invalid"
         ]
       }
     }
@@ -95,12 +117,25 @@
     "inventory": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["worktree_list_digest", "repository_state_digest", "top_level_generated_root_inventory_digest", "top_level_directory_count"],
+      "required": ["worktree_list_digest", "repository_state_digest", "repository_bound_bytes", "repository_entry_count", "index_flags_digest", "top_level_generated_root_inventory_digest", "top_level_directory_count"],
       "properties": {
         "worktree_list_digest": {"$ref": "#/$defs/digest"},
         "repository_state_digest": {"$ref": "#/$defs/digest"},
+        "repository_bound_bytes": {"type": "integer", "minimum": 0, "maximum": 536870912},
+        "repository_entry_count": {"type": "integer", "minimum": 0},
+        "index_flags_digest": {"$ref": "#/$defs/digest"},
         "top_level_generated_root_inventory_digest": {"$ref": "#/$defs/digest"},
         "top_level_directory_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "drift": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worktree_list_changed", "repository_state_changed", "top_level_generated_roots_changed"],
+      "properties": {
+        "worktree_list_changed": {"type": "boolean"},
+        "repository_state_changed": {"type": "boolean"},
+        "top_level_generated_roots_changed": {"type": "boolean"}
       }
     },
     "failure": {
@@ -109,7 +144,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["code", "stage"],
+          "required": ["code", "stage", "category"],
           "properties": {
             "code": {
               "enum": [
@@ -118,10 +153,18 @@
                 "native_canary_failed",
                 "continuation_canary_failed",
                 "provider_health_failed",
-                "adapter_close_failed"
+                "provider_authentication",
+                "provider_budget",
+                "provider_protocol",
+                "provider_transport",
+                "native_attestation_boundary_failed",
+                "catalog_provider_version_mismatch",
+                "adapter_close_failed",
+                "adapter_close_unproved"
               ]
             },
-            "stage": {"enum": ["health", "native_attestation", "native_canary", "continuation_canary", "close"]}
+            "stage": {"enum": ["health", "native_attestation", "native_canary", "continuation_canary", "close"]},
+            "category": {"enum": ["authentication", "budget", "protocol", "transport", "provider"]}
           }
         }
       ]
@@ -132,7 +175,7 @@
       "required": [
         "provider", "provider_version", "exact_model", "protocol", "provider_attested",
         "provider_attestation_source", "healthy", "inherited_mcp_count", "deliberate_mcp_servers",
-        "continuations", "turn_count", "native_canary", "continuation_canary", "graceful_close", "canary_cwd", "failure"
+        "continuations", "turn_count", "catalog_tier", "catalog_digest", "native_canary", "continuation_canary", "graceful_close", "canary_cwd", "failure"
       ],
       "properties": {
         "provider": {"enum": ["claude-code", "grok-build"]},
@@ -156,6 +199,8 @@
           "items": {"enum": ["poll", "restart-with-handoff", "send"]}
         },
         "turn_count": {"enum": [2, null]},
+        "catalog_tier": {"enum": ["frontier", "balanced", "fast", null]},
+        "catalog_digest": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
         "native_canary": {
           "type": "object",
           "additionalProperties": false,
@@ -200,18 +245,19 @@
         "canary_cwd": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["digest_unchanged", "provider_attested", "evidence_source"],
+          "required": ["digest_unchanged", "provider_attested", "evidence_source", "same_cwd"],
           "properties": {
             "digest_unchanged": {"type": "boolean"},
             "provider_attested": {"type": "boolean"},
-            "evidence_source": {"enum": ["provider_internal_digest_gate", "unavailable"]}
+            "evidence_source": {"enum": ["provider_internal_digest_gate", "unavailable"]},
+            "same_cwd": {"type": "boolean"}
           }
         },
         "failure": {"$ref": "#/$defs/failure"}
       },
       "allOf": [
         {
-          "if": {"properties": {"healthy": {"const": true}}},
+          "if": {"required": ["healthy"], "properties": {"healthy": {"const": true}}},
           "then": {
             "properties": {
               "provider_version": {"type": "string"},
@@ -245,9 +291,30 @@
                   "digest_unchanged": {"const": true},
                   "provider_attested": {"const": true},
                   "evidence_source": {"const": "provider_internal_digest_gate"}
+                  ,"same_cwd": {"const": true}
                 }
               },
               "failure": {"type": "null"}
+            }
+          }
+        },
+        {
+          "if": {"required": ["provider"], "properties": {"provider": {"const": "claude-code"}}},
+          "then": {
+            "properties": {
+              "protocol": {"enum": ["stream-json", null]},
+              "native_canary": {"properties": {"marker": {"enum": ["CODEX_AGENT_TEAM_CLAUDE_OK", null]}}},
+              "continuation_canary": {"properties": {"marker": {"enum": ["CODEX_AGENT_TEAM_CLAUDE_CONTINUATION_OK", null]}}}
+            }
+          }
+        },
+        {
+          "if": {"required": ["provider"], "properties": {"provider": {"const": "grok-build"}}},
+          "then": {
+            "properties": {
+              "protocol": {"enum": ["acp", null]},
+              "native_canary": {"properties": {"marker": {"enum": ["CODEX_AGENT_TEAM_GROK_OK", null]}}},
+              "continuation_canary": {"properties": {"marker": {"enum": ["CODEX_AGENT_TEAM_GROK_CONTINUATION_OK", null]}}}
             }
           }
         }
@@ -256,15 +323,25 @@
   },
   "allOf": [
     {
-      "if": {"properties": {"healthy": {"const": true}}},
+      "if": {"required": ["healthy"], "properties": {"healthy": {"const": true}}},
       "then": {
         "properties": {
           "build": {"type": "object"},
-          "cases": {"minItems": 2},
-          "repository_scope": {"properties": {"unchanged": {"const": true}}},
+          "coverage": {"type": "object", "properties": {"mode": {"const": "catalog_complete"}, "task10_complete": {"const": true}}},
+          "candidates": {"properties": {"claude": {"minItems": 1}, "grok": {"minItems": 1}}},
+          "cases": {"minItems": 2, "items": {"required": ["healthy"], "properties": {"healthy": {"const": true}}}},
+          "repository_scope": {"type": "object", "properties": {"unchanged": {"const": true}, "proven": {"const": true}, "failure": {"type": "null"}, "after": {"type": "object"}}},
           "failure_codes": {"maxItems": 0}
         }
       }
+    },
+    {
+      "if": {"properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"const": "catalog_complete"}}}}},
+      "then": {"properties": {"coverage": {"properties": {"task10_complete": {"const": true}, "catalog_digest": {"$ref": "#/$defs/digest"}, "catalog_age_ms": {"type": "integer"}}}}}
+    },
+    {
+      "if": {"properties": {"coverage": {"type": "object", "required": ["mode"], "properties": {"mode": {"const": "explicit_subset"}}}}},
+      "then": {"properties": {"healthy": {"const": false}, "coverage": {"properties": {"task10_complete": {"const": false}, "catalog_digest": {"type": "null"}, "catalog_age_ms": {"type": "null"}}}}}
     }
   ]
 }
