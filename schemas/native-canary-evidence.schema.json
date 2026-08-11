@@ -140,6 +140,19 @@
         "top_level_generated_roots_changed": {"type": "boolean"}
       }
     },
+    "failureReasonRetryability": {
+      "oneOf": [
+        {"properties": {"failure_reason": {"const": "authentication"}, "retryability": {"const": "after_external_resolution"}}},
+        {"properties": {"failure_reason": {"const": "balance_exhausted"}, "retryability": {"const": "after_external_resolution"}}},
+        {"properties": {"failure_reason": {"const": "quota_exhausted"}, "retryability": {"const": "after_external_resolution"}}},
+        {"properties": {"failure_reason": {"const": "rate_limited"}, "retryability": {"const": "backoff"}}},
+        {"properties": {"failure_reason": {"const": "budget_timeout"}, "retryability": {"const": "fresh_session"}}},
+        {"properties": {"failure_reason": {"const": "transport"}, "retryability": {"const": "backoff"}}},
+        {"properties": {"failure_reason": {"const": "protocol"}, "retryability": {"const": "not_retryable"}}},
+        {"properties": {"failure_reason": {"const": "permission"}, "retryability": {"const": "fresh_session"}}},
+        {"properties": {"failure_reason": {"const": "provider_unknown"}, "retryability": {"const": "unknown"}}}
+      ]
+    },
     "failure": {
       "oneOf": [
         {"type": "null"},
@@ -180,7 +193,10 @@
           "allOf": [
             {
               "if": {"required": ["stage"], "properties": {"stage": {"const": "health"}}},
-              "then": {"required": ["failure_reason", "retryability"]}
+              "then": {
+                "required": ["failure_reason", "retryability"],
+                "allOf": [{"$ref": "#/$defs/failureReasonRetryability"}]
+              }
             }
           ]
         }

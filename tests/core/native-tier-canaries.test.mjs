@@ -935,7 +935,9 @@ test("catalog date-time fields require semantically valid RFC3339 timestamps", a
     freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, observed_at: "2026-08-12"} : entry)}),
     freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-08-12"} : entry)}),
     freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-02-30T00:00:00Z"} : entry)}),
-    freshCatalog({generated_at: "2026-08-12T00:00:00+24:00"})
+    freshCatalog({generated_at: "2026-08-12T00:00:00+24:00"}),
+    freshCatalog({generated_at: "2026-08-12T00:00:60Z"}),
+    freshCatalog({generated_at: "2016-12-31T23:58:60Z"})
   ];
   for (const catalogWithoutDigest of malformedCatalogs) {
     const body = {...catalogWithoutDigest};
@@ -1036,7 +1038,8 @@ test("typed code fields map through the provider contract at every public nestin
     {payload: {provider_error_code: "invalid_api_key"}},
     {payload: {error: {provider_error_code: "invalid_api_key"}}},
     {error: {code: "invalid_api_key"}},
-    {error: {payload: {provider_error_code: "invalid_api_key"}}}
+    {error: {payload: {provider_error_code: "invalid_api_key"}}},
+    {error: {payload: {error: {provider_error_code: "invalid_api_key"}}}}
   ];
   for (const typed of fixtures) {
     const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
@@ -1061,12 +1064,41 @@ test("typed code fields map through the provider contract at every public nestin
       }
     : health);
   assert.deepEqual(separateClass.cases[0].failure, {
-    code: "provider_configuration",
+    code: "provider_authentication",
     stage: "health",
-    category: "configuration",
+    category: "authentication",
     failure_reason: "authentication",
     retryability: "after_external_resolution"
   });
+
+  const globalConflict = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {
+        healthy: false,
+        provider: "claude-code",
+        class: "provider",
+        failure_reason: "provider_unknown",
+        retryability: "unknown",
+        error: {
+          code: "invalid_api_key",
+          failure_reason: "provider_unknown",
+          retryability: "not_retryable",
+          message: "token=must-not-print"
+        }
+      }
+    : health);
+  assert.deepEqual(globalConflict.cases[0].failure, {
+    code: "provider_authentication",
+    stage: "health",
+    category: "authentication",
+    failure_reason: "authentication",
+    retryability: "after_external_resolution"
+  });
+  assert.deepEqual(runner.validateNativeTierEvidence(globalConflict), []);
+  assert.doesNotMatch(JSON.stringify(globalConflict), /must-not-print|token=/);
+
+  const forgedRetryability = structuredClone(globalConflict);
+  forgedRetryability.cases[0].failure.retryability = "unknown";
+  assert.ok(runner.validateNativeTierEvidence(forgedRetryability).length > 0);
 });
 
 test("every public provider class remains exact instead of collapsing into another category", async () => {
@@ -1174,6 +1206,17 @@ test("catalog date-time accepts lowercase RFC3339 and leap seconds", async () =>
           ...entry,
           released_at: "2016-12-01T00:00:00Z",
           observed_at: "2016-12-31T23:59:60Z"
+        }))
+      }),
+      now: Date.parse("2017-01-01T00:04:59Z")
+    },
+    {
+      catalog: freshCatalog({
+        generated_at: "2017-01-01T00:59:60+01:00",
+        entries: freshCatalog().entries.map((entry) => ({
+          ...entry,
+          released_at: "2016-12-01T00:00:00Z",
+          observed_at: "2016-12-31T18:59:60-05:00"
         }))
       }),
       now: Date.parse("2017-01-01T00:04:59Z")
