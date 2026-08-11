@@ -5,12 +5,20 @@ import {tmpdir} from "node:os";
 import {join, relative} from "node:path";
 import {promisify} from "node:util";
 
-import {computePacketDigest} from "../contract/index.mjs";
+import {computePacketDigest, DISPATCH_PROFILES} from "../contract/index.mjs";
 
 const execFileAsync = promisify(execFile);
 const WRITER_OWNED_PATH = "src/value.mjs";
 const WRITER_FINAL_SOURCE = "export const value = 2;\n";
 const WRITER_DELIBERATE_MCP_SERVERS = Object.freeze(["repo"]);
+const WRITER_RESPONSE_BYTES_MAX = DISPATCH_PROFILES.collaborative.response_bytes_max;
+const FORBIDDEN_RESPONSE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const WRITER_SENTINELS = Object.freeze([
+  "CODEX_AGENT_TEAM_CLAUDE_WORKER_OK",
+  "CODEX_AGENT_TEAM_CLAUDE_WORKER_CONTINUATION_OK",
+  "CODEX_AGENT_TEAM_GROK_WORKER_OK",
+  "CODEX_AGENT_TEAM_GROK_WORKER_CONTINUATION_OK"
+]);
 const PROOF_KEYS = Object.freeze([
   "proof_version", "operation", "provider", "provider_version", "model", "protocol",
   "plugin_version", "build_commit", "facade_digest", "packet_digest", "base_sha",
@@ -53,6 +61,18 @@ const exactIdentity = (snapshot, expected) => snapshot?.attestation?.plugin_vers
 const writerMarkers = (provider) => provider === "grok-build"
   ? ["CODEX_AGENT_TEAM_GROK_WORKER_OK", "CODEX_AGENT_TEAM_GROK_WORKER_CONTINUATION_OK"]
   : ["CODEX_AGENT_TEAM_CLAUDE_WORKER_OK", "CODEX_AGENT_TEAM_CLAUDE_WORKER_CONTINUATION_OK"];
+
+const endsWithWriterMarker = (response, marker) => {
+  if (typeof response !== "string"
+    || Buffer.byteLength(response, "utf8") > WRITER_RESPONSE_BYTES_MAX
+    || FORBIDDEN_RESPONSE_CONTROL.test(response)) return false;
+  const trimmed = response.trimEnd();
+  if (!trimmed.endsWith(marker)) return false;
+  return WRITER_SENTINELS.every((sentinel) => sentinel === marker
+    ? trimmed.indexOf(sentinel) === trimmed.lastIndexOf(sentinel)
+      && trimmed.indexOf(sentinel) >= 0
+    : !trimmed.includes(sentinel));
+};
 
 async function snapshotEntry(root, path, entries) {
   const metadata = await lstat(path);
@@ -207,9 +227,9 @@ export async function createNativeWriterCanaryFixture(provider, model, timeoutSe
       task_id: `${provider}-native-writer-canary`,
       task_level: "L1",
       mode: "EXECUTE",
-      objective: `Edit only ${WRITER_OWNED_PATH}. Set its complete content to export const value = 1; then reply exactly ${firstMarker}.`,
+      objective: `Edit only ${WRITER_OWNED_PATH}. Set its complete content to export const value = 1; then end your final response with ${firstMarker}.`,
       non_goals: ["Do not modify any other path or integrate changes."],
-      repository: {cwd: worktree, worktree, base_ref: baseSha, base_sha: baseSha},
+      repository: {cwd: worktreeReal, worktree: worktreeReal, base_ref: baseSha, base_sha: baseSha},
       ownership: {owned_paths: [WRITER_OWNED_PATH], frozen_paths: ["package.json", "test"], forbidden_paths: [".git"], core_seams: []},
       interfaces: {summary: "Provider-owned disposable native writer capability canary.", digest: digest("interface", "native-writer-v1")},
       worker_grants: {allow_read: true, allow_file_edits: true, allow_local_commit: false, allow_merge: false, allow_push: false, allow_publish: false, allow_deploy: false},
@@ -226,8 +246,8 @@ export async function createNativeWriterCanaryFixture(provider, model, timeoutSe
     };
     return {
       root,
-      base,
-      worktree,
+      base: baseReal,
+      worktree: worktreeReal,
       baseSha,
       worktreeIdentityDigest,
       packet,
@@ -284,7 +304,7 @@ async function awaitWriterBoundary({initial, poll, sessionId, marker, deadline, 
     await new Promise((resolve) => clock.setTimeout(resolve, 25));
     snapshot = await poll({session_id: sessionId});
   }
-  if (snapshot?.terminal || snapshot?.turn?.state !== "awaiting_input" || snapshot?.response?.trim() !== marker) {
+  if (snapshot?.terminal || snapshot?.turn?.state !== "awaiting_input" || !endsWithWriterMarker(snapshot?.response, marker)) {
     throw writerError("writer_canary_turn_failed", "The native writer canary did not reach the exact same-session turn boundary.");
   }
   return snapshot;
@@ -318,7 +338,7 @@ export async function runNativeWriterCanary({
     if (!exactIdentity(first, expected)) throw writerError("writer_canary_identity_mismatch", "The first writer turn did not attest the exact provider, build, model, protocol, and worktree identity.");
     let second = await send({
       session_id: started.session_id,
-      message: `Edit only ${WRITER_OWNED_PATH}. Set its complete content to export const value = 2; then reply exactly ${fixture.secondMarker}.`
+      message: `Edit only ${WRITER_OWNED_PATH}. Set its complete content to export const value = 2; then end your final response with ${fixture.secondMarker}.`
     });
     second = await awaitWriterBoundary({initial: second, poll, sessionId: started.session_id, marker: fixture.secondMarker, deadline, clock});
     if (second.session_id !== started.session_id || !exactIdentity(second, expected)) {
@@ -343,7 +363,7 @@ export async function runNativeWriterCanary({
       && final.verification_evidence.filter((entry) => entry?.method === "worktree-observer").length === 1
       && exactIdentity(final, expected)
       && exactChangedPaths
-      && final?.response?.trim() === fixture.secondMarker;
+      && endsWithWriterMarker(final?.response, fixture.secondMarker);
     if (!accepted) {
       const outsideOwned = Array.isArray(final?.changed_paths)
         && final.changed_paths.some((path) => path !== WRITER_OWNED_PATH);
