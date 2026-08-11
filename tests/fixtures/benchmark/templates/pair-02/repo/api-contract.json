@@ -1,0 +1,6 @@
+{
+  "operation": "create_note",
+  "request": {"title": "string", "body": "string", "labels": ["string"]},
+  "response": {"id": "string", "title": "string", "body": "string", "labels": ["string"], "created_at": "ISO-8601"},
+  "errors": [{"status": 400, "code": "invalid_request"}, {"status": 409, "code": "duplicate_title"}]
+}

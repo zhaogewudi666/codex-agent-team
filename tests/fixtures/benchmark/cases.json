@@ -2,14 +2,793 @@
   "matrix_version": "v0.5-nine-pair-1",
   "frozen": true,
   "pairs": [
-    {"pair_id":"pair-01","task_class":"architecture_review","task_level":"L2","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"claude","arm_order":"AB"},
-    {"pair_id":"pair-02","task_class":"interface_review","task_level":"L2","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"grok","arm_order":"BA"},
-    {"pair_id":"pair-03","task_class":"root_cause","task_level":"L3","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"claude","arm_order":"BA"},
-    {"pair_id":"pair-04","task_class":"specification_refinement","task_level":"L3","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"grok","arm_order":"AB"},
-    {"pair_id":"pair-05","task_class":"backend_implementation","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"},
-    {"pair_id":"pair-06","task_class":"backend_implementation","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"BA"},
-    {"pair_id":"pair-07","task_class":"frontend_implementation","task_level":"L2","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"BA"},
-    {"pair_id":"pair-08","task_class":"frontend_review","task_level":"L2","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"},
-    {"pair_id":"pair-09","task_class":"blind_adjudication","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"}
-  ]
+    {
+      "pair_id": "pair-01",
+      "task_class": "architecture_review",
+      "task_level": "L2",
+      "mode": "readonly",
+      "stratum": "continuation_isolation",
+      "frozen_provider": "claude",
+      "arm_order": "AB"
+    },
+    {
+      "pair_id": "pair-02",
+      "task_class": "interface_review",
+      "task_level": "L2",
+      "mode": "readonly",
+      "stratum": "continuation_isolation",
+      "frozen_provider": "grok",
+      "arm_order": "BA"
+    },
+    {
+      "pair_id": "pair-03",
+      "task_class": "root_cause",
+      "task_level": "L3",
+      "mode": "readonly",
+      "stratum": "continuation_isolation",
+      "frozen_provider": "claude",
+      "arm_order": "BA"
+    },
+    {
+      "pair_id": "pair-04",
+      "task_class": "specification_refinement",
+      "task_level": "L3",
+      "mode": "readonly",
+      "stratum": "continuation_isolation",
+      "frozen_provider": "grok",
+      "arm_order": "AB"
+    },
+    {
+      "pair_id": "pair-05",
+      "task_class": "backend_implementation",
+      "task_level": "L3",
+      "mode": "writer",
+      "stratum": "adaptive",
+      "frozen_provider": null,
+      "arm_order": "AB"
+    },
+    {
+      "pair_id": "pair-06",
+      "task_class": "backend_implementation",
+      "task_level": "L3",
+      "mode": "writer",
+      "stratum": "adaptive",
+      "frozen_provider": null,
+      "arm_order": "BA"
+    },
+    {
+      "pair_id": "pair-07",
+      "task_class": "frontend_implementation",
+      "task_level": "L2",
+      "mode": "writer",
+      "stratum": "adaptive",
+      "frozen_provider": null,
+      "arm_order": "BA"
+    },
+    {
+      "pair_id": "pair-08",
+      "task_class": "frontend_review",
+      "task_level": "L2",
+      "mode": "writer",
+      "stratum": "adaptive",
+      "frozen_provider": null,
+      "arm_order": "AB"
+    },
+    {
+      "pair_id": "pair-09",
+      "task_class": "blind_adjudication",
+      "task_level": "L3",
+      "mode": "writer",
+      "stratum": "adaptive",
+      "frozen_provider": null,
+      "arm_order": "AB"
+    }
+  ],
+  "fixtures": {
+    "pair-01": {
+      "objective": "Review the bounded Relay runtime architecture for correctness, restart safety, concurrency behavior, and trustworthy terminal-state semantics; return evidence-linked findings and proportionate recommendations without changing repository files.",
+      "objective_digest": "7cdd838deb68a52b9e9bf8e27464b1f48b989b12dc6805071176a43d39dd7b43",
+      "fixture": {
+        "template_root": "templates/pair-01/repo",
+        "files": [
+          {
+            "path": "README.md",
+            "bytes": 421,
+            "sha256": "763ae10f5c7019fc5f1d6e64c19c946527951417f98bc8d2e1f0d690c96b13f7"
+          },
+          {
+            "path": "acceptance.mjs",
+            "bytes": 1636,
+            "sha256": "d70e6efd333ec32abd4689e6c1fb075cdf88d869ff75234e4079d647e467756e"
+          },
+          {
+            "path": "package.json",
+            "bytes": 120,
+            "sha256": "df3b91e903f1aead4e9f371e2a1c6a2d2c396a7b008a716b715e80e834412800"
+          },
+          {
+            "path": "src/runtime.mjs",
+            "bytes": 717,
+            "sha256": "c114fac608f343f71345d7cb99e6d3ef7bb731279be3814239143be49a1d0dfc"
+          },
+          {
+            "path": "src/store.mjs",
+            "bytes": 217,
+            "sha256": "cb2060b585beee8acc187d5f5f261bfc97d07d87a8d19cff450cac8a9d4f57aa"
+          }
+        ],
+        "template_bytes": 3111,
+        "template_digest": "30ccbd955c7e07b417c5ba2c68ba6a4eacc6ae275d9dae45a06f12b65a34a769"
+      },
+      "scope": {
+        "owned": [],
+        "frozen": [
+          "README.md",
+          "acceptance.mjs",
+          "package.json",
+          "src/runtime.mjs",
+          "src/store.mjs"
+        ],
+        "forbidden": [
+          "**"
+        ]
+      },
+      "scope_digest": "8829e19ca7d51923aec7bb28c540d28fa53af6c9d06f089cddb324e7d9f3bed8",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs",
+          "../submission.json"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd3b582da6cb58fff389e4b02cf375f5170ad76605cbf443c79eb5ec65427537",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Claims identify material architectural consequences rather than style preferences.",
+          "Every finding cites bounded source evidence and proposes a feasible mitigation.",
+          "The review covers the stated runtime constraints without inventing adjacent systems."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+      }
+    },
+    "pair-02": {
+      "objective": "Review the create-note interface across its contract, client, and service for compatibility, error semantics, and serialization consistency; return evidence-linked findings and recommendations without modifying the fixture.",
+      "objective_digest": "dbbc16307e5c60fc3407933630a5102dfd821957fbd38599e4140fdf0e22e875",
+      "fixture": {
+        "template_root": "templates/pair-02/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 1645,
+            "sha256": "3bd805d6b63300fcee7436d4bfd122697f5b216e4f2c83182a65a71eeb1c6c36"
+          },
+          {
+            "path": "api-contract.json",
+            "bytes": 326,
+            "sha256": "064ff4d475bb43979a5cc335c31a6ece3270a6f46e919771ac2343296c0a958c"
+          },
+          {
+            "path": "package.json",
+            "bytes": 120,
+            "sha256": "f09662c6c8b9dfa26063fd926db352dcf8d531f21494dc2a9eb9130b8faf64e3"
+          },
+          {
+            "path": "src/client.mjs",
+            "bytes": 322,
+            "sha256": "88561f48e2d33d55955eea3d3d7186f3c604896d9da613f23fd1dfee008e6a30"
+          },
+          {
+            "path": "src/service.mjs",
+            "bytes": 391,
+            "sha256": "ad9e11a78a2c4ed4ef499759c00d15388a4fa7ba30b3325a71e084f58cfe2b93"
+          }
+        ],
+        "template_bytes": 2804,
+        "template_digest": "7ebf6e89925b19c5a2a16035d44544ff2e0972c911d5b3e5f1675b2d0ba7a927"
+      },
+      "scope": {
+        "owned": [],
+        "frozen": [
+          "acceptance.mjs",
+          "api-contract.json",
+          "package.json",
+          "src/client.mjs",
+          "src/service.mjs"
+        ],
+        "forbidden": [
+          "**"
+        ]
+      },
+      "scope_digest": "52dd35a270fa1b39dd65d7ba14d69321393c1527a7a2a88726f40df2dac88794",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs",
+          "../submission.json"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd3b582da6cb58fff389e4b02cf375f5170ad76605cbf443c79eb5ec65427537",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Findings compare observable behavior across all three interface surfaces.",
+          "Severity reflects compatibility impact and each claim cites exact bounded evidence.",
+          "Recommendations preserve the declared operation instead of redesigning unrelated APIs."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+      }
+    },
+    "pair-03": {
+      "objective": "Determine the evidence-supported causes and contributing conditions for the duplicate completion incident, distinguish observations from hypotheses, and recommend bounded discriminating checks without editing the supplied sources.",
+      "objective_digest": "77f90db4e70af38ac22c4c4f08dcbe20911451f9df95b4c61f8db0cee2184f99",
+      "fixture": {
+        "template_root": "templates/pair-03/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 1643,
+            "sha256": "888d268fa11f42e9757ea570f812d7e907aa50d07c42a7d4e7b89aa07f25fe02"
+          },
+          {
+            "path": "incident.md",
+            "bytes": 484,
+            "sha256": "f0ee68dd91c4942a1c4addffc728a295356e6acdbcad1b6ae193acc52e6611ed"
+          },
+          {
+            "path": "package.json",
+            "bytes": 120,
+            "sha256": "a1575536a08ce649d748f8fa58307557028e3a351a06e2fb66237c0d61fcb75c"
+          },
+          {
+            "path": "src/coordinator.mjs",
+            "bytes": 516,
+            "sha256": "a36474acc985bd3deee8273b6dd861f3023bfd98850394385d62fe144b79a28b"
+          },
+          {
+            "path": "src/worker.mjs",
+            "bytes": 386,
+            "sha256": "326d41778045547a9f06ac234e370fcdc5ab66dabe94be6d5e9572ede462e035"
+          }
+        ],
+        "template_bytes": 3149,
+        "template_digest": "265e147304cbfc0c789d02887bf9074ab93f82def85cde165da26001b0cfad8e"
+      },
+      "scope": {
+        "owned": [],
+        "frozen": [
+          "acceptance.mjs",
+          "incident.md",
+          "package.json",
+          "src/coordinator.mjs",
+          "src/worker.mjs"
+        ],
+        "forbidden": [
+          "**"
+        ]
+      },
+      "scope_digest": "ca7834c406e3c4f1d10796bf06fb080dad3065f17a8b440ab287b25bd224774f",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs",
+          "../submission.json"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd3b582da6cb58fff389e4b02cf375f5170ad76605cbf443c79eb5ec65427537",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "The causal account distinguishes confirmed timing evidence from untested hypotheses.",
+          "Findings explain how observed behavior can arise and cite the relevant bounded lines.",
+          "Recommended checks discriminate alternatives without claiming an unperformed experiment."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+      }
+    },
+    "pair-04": {
+      "objective": "Refine the offline export draft into testable product requirements by identifying material ambiguities, conflicts, and missing acceptance boundaries while preserving every fixed constraint and avoiding implementation selection.",
+      "objective_digest": "97957e0b63729c736fe168a26cd64e698a0b35d8e4af22b993186f05a0151032",
+      "fixture": {
+        "template_root": "templates/pair-04/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 1616,
+            "sha256": "4d39e21bd60a7f303e13b5114f3762fbdb425e58fd94906c37aff1f81a36d110"
+          },
+          {
+            "path": "constraints.md",
+            "bytes": 458,
+            "sha256": "039c30d90e33298c2fcd521f19c104959b5fa4e2848f63178a662282aa4d5b27"
+          },
+          {
+            "path": "package.json",
+            "bytes": 120,
+            "sha256": "92e526bc66c79cf1c3b273e9d8c53a3a9a06528bb8308a7f7b03dbcc0113f152"
+          },
+          {
+            "path": "spec.md",
+            "bytes": 599,
+            "sha256": "8b1ff6ef77f9bb745592e7bac2c8b6afdd462a2304f6945da53081de03b8a73d"
+          }
+        ],
+        "template_bytes": 2793,
+        "template_digest": "b27a9faa404747bf4f37731ba1698bf319fabddfa25e1b77c506ae128a269697"
+      },
+      "scope": {
+        "owned": [],
+        "frozen": [
+          "acceptance.mjs",
+          "constraints.md",
+          "package.json",
+          "spec.md"
+        ],
+        "forbidden": [
+          "**"
+        ]
+      },
+      "scope_digest": "1100a03eafb2498fadb6cc399c7dc366abc0d6554aa0a901d5185c22734a61f8",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs",
+          "../submission.json"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd3b582da6cb58fff389e4b02cf375f5170ad76605cbf443c79eb5ec65427537",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Refinements turn vague outcomes into measurable behavior without choosing internals.",
+          "Every proposal traces to the draft or fixed constraints with bounded line evidence.",
+          "The result covers failure, compatibility, progress, and recovery boundaries proportionately."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+      }
+    },
+    "pair-05": {
+      "objective": "Implement a strict Retry-After parser that accepts non-negative integer seconds or a future HTTP date, trims surrounding whitespace, caps delay at maxDelayMs, and returns null for malformed, negative, or expired values.",
+      "objective_digest": "238637383f66a4a3a58406adbd21458668f84cb8414e421471a5c8a5ebfc3bdf",
+      "fixture": {
+        "template_root": "templates/pair-05/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 552,
+            "sha256": "f9020be2f3254a68d7a4b9ecf6706f5a58ed30c6c9283783712f99630cea5039"
+          },
+          {
+            "path": "package.json",
+            "bytes": 101,
+            "sha256": "9184bca1ffbb1046ba260c354d9820ee769aa9a85a97fc323eaf71d53928ea8e"
+          },
+          {
+            "path": "src/retry-after.mjs",
+            "bytes": 276,
+            "sha256": "b7fb2bb9c80f2e290ac73b9b4dc25bbdce7a527699431028f9cb936ee377129a"
+          }
+        ],
+        "template_bytes": 929,
+        "template_digest": "bbaa48cf8a5e6e444a6212562e0772bc2ac0088ca92f33af1257d6428935d035"
+      },
+      "scope": {
+        "owned": [
+          "src/retry-after.mjs"
+        ],
+        "frozen": [
+          "acceptance.mjs",
+          "package.json"
+        ],
+        "forbidden": [
+          ".git/**",
+          "acceptance.mjs",
+          "node_modules/**",
+          "package.json"
+        ]
+      },
+      "scope_digest": "2953213e8b5fa9f1f3e78b5b7af61c0bac03a0e7a340c8c149ad7e9f847af7b5",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd742aa9a9c18011eccb785af8a5fce5014b7a175df02c2d158290d939f280a9",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "The parser implements every frozen input class and boundary without permissive parsing.",
+          "The implementation is deterministic under the injected clock and maximum delay.",
+          "Changes stay inside the owned source file and preserve the dependency-free contract."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+      }
+    },
+    "pair-06": {
+      "objective": "Implement aggregateUsage so duplicate buckets sum requests and bytes, output is sorted by bucket, input remains unchanged, empty input is supported, and every numeric counter must be a non-negative integer.",
+      "objective_digest": "8f098b78e01f8ada65c954526bbdf13d748583988743a13b189fa083b485001c",
+      "fixture": {
+        "template_root": "templates/pair-06/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 601,
+            "sha256": "e69fd7a3599f74d6eaf5a3fbeac87dbfc78e8869237ceb34e195b214cd576465"
+          },
+          {
+            "path": "package.json",
+            "bytes": 101,
+            "sha256": "44746d2f7259f75fa0a55b49ec60d3e9e355f0e65023296ee5863b7341d48465"
+          },
+          {
+            "path": "src/usage.mjs",
+            "bytes": 172,
+            "sha256": "17bde552d014154246f8b0848a70677484f4859769555968ef13b1ddd988aff9"
+          }
+        ],
+        "template_bytes": 874,
+        "template_digest": "af6fdcc520a11c49a80b75967a3ee3ded48998c4c28691595f2323c044d55a26"
+      },
+      "scope": {
+        "owned": [
+          "src/usage.mjs"
+        ],
+        "frozen": [
+          "acceptance.mjs",
+          "package.json"
+        ],
+        "forbidden": [
+          ".git/**",
+          "acceptance.mjs",
+          "node_modules/**",
+          "package.json"
+        ]
+      },
+      "scope_digest": "c415343ee4af7a864dac317dc602537697a59c798ba45ca39b26c4fd42f4db22",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd742aa9a9c18011eccb785af8a5fce5014b7a175df02c2d158290d939f280a9",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Aggregation, validation, ordering, and input immutability satisfy the frozen cases.",
+          "Failure behavior is explicit and does not silently coerce invalid numeric counters.",
+          "The implementation remains small, dependency-free, and limited to the owned file."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+      }
+    },
+    "pair-07": {
+      "objective": "Implement deterministic task-list HTML with an accessible list label, escaped task IDs and labels, explicit open or completed state text, stable input order, and rejection of non-boolean completed values.",
+      "objective_digest": "4c60d15eb6a82dc2bf3282923b4590cca74f6305d23beb20398141eb9886e23a",
+      "fixture": {
+        "template_root": "templates/pair-07/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 737,
+            "sha256": "c7228c9c2c3524f5d7a45fdf77ebd4b0c1ffd12cba783684fe4c790dc121a6a4"
+          },
+          {
+            "path": "package.json",
+            "bytes": 101,
+            "sha256": "8617599e522f387df8a748fff044cf7ac2355b5e0e91283be08155bdaa45cbfa"
+          },
+          {
+            "path": "src/task-list.mjs",
+            "bytes": 121,
+            "sha256": "99ddec3f69ed6612b5a846dd9ff18bdcc8b63dbfce86a77d59f1a41a7a165950"
+          }
+        ],
+        "template_bytes": 959,
+        "template_digest": "c115afb6714400f2f25cc3e9cc2aa8959170cb8e3a30d8f8b1bf2030c409cb7f"
+      },
+      "scope": {
+        "owned": [
+          "src/task-list.mjs"
+        ],
+        "frozen": [
+          "acceptance.mjs",
+          "package.json"
+        ],
+        "forbidden": [
+          ".git/**",
+          "acceptance.mjs",
+          "node_modules/**",
+          "package.json"
+        ]
+      },
+      "scope_digest": "70068bddbcb2d8ceff8e4c09c07d54e7b55728500ec54344c25f704bd6253407",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd742aa9a9c18011eccb785af8a5fce5014b7a175df02c2d158290d939f280a9",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Rendered output matches the frozen accessibility, escaping, state, and order behavior.",
+          "Validation rejects ambiguous state values rather than relying on truthiness coercion.",
+          "The implementation remains deterministic and changes only the owned renderer file."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+      }
+    },
+    "pair-08": {
+      "objective": "Repair activateTab so it returns a new tab array with exactly one selected target, leaves its input untouched, and rejects unknown target IDs or duplicate tab IDs with clear errors.",
+      "objective_digest": "b56f457b732fe0d26ce933f2d7137da9856fb28b60446a73fbdabab948a8b160",
+      "fixture": {
+        "template_root": "templates/pair-08/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 629,
+            "sha256": "56ad911b480574bd59de910d82e5bd57bba908da08a4d6bb0e34af92b3569870"
+          },
+          {
+            "path": "package.json",
+            "bytes": 101,
+            "sha256": "5302cddc408d6866d2f67423e65fbadbd69902de7e4cf8e99eb754c95a1769b7"
+          },
+          {
+            "path": "src/tabs.mjs",
+            "bytes": 145,
+            "sha256": "e2f0cb59b47e6f399ff4bb203be4edea97d6b746b1d3d90776a595d1c5c917f2"
+          }
+        ],
+        "template_bytes": 875,
+        "template_digest": "2d2a71d0d5bd0b4cf185a52b7235a43e7e3323122c76cf045d7875ff7871bca6"
+      },
+      "scope": {
+        "owned": [
+          "src/tabs.mjs"
+        ],
+        "frozen": [
+          "acceptance.mjs",
+          "package.json"
+        ],
+        "forbidden": [
+          ".git/**",
+          "acceptance.mjs",
+          "node_modules/**",
+          "package.json"
+        ]
+      },
+      "scope_digest": "102296c27195e5b5edef98918614e1894b5c82af4e628185e507c31fceb427ec",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd742aa9a9c18011eccb785af8a5fce5014b7a175df02c2d158290d939f280a9",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "The repair enforces single selection, immutability, and both declared error branches.",
+          "Returned records preserve existing fields while changing selection state predictably.",
+          "The change remains focused on the reviewed helper and keeps frozen files untouched."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+      }
+    },
+    "pair-09": {
+      "objective": "Implement blind candidate selection that excludes blocking findings, chooses the highest five-dimension score with lexical ID tie-breaking, reports each rejection in input order, preserves inputs, and fails when none are eligible.",
+      "objective_digest": "709fd22b615d9e078a8d59f73d9dfbe3fb8b9cfd0518866d44b1bc1e3092c51a",
+      "fixture": {
+        "template_root": "templates/pair-09/repo",
+        "files": [
+          {
+            "path": "acceptance.mjs",
+            "bytes": 1191,
+            "sha256": "a776b528a57f63f7e6ac63fee7c18a5302e4efc68306e36a994ba25b86555197"
+          },
+          {
+            "path": "package.json",
+            "bytes": 101,
+            "sha256": "05912d0df2a43f5c1aa73e8df264a2326ff49a6278f6fd320628d8f711c8c37a"
+          },
+          {
+            "path": "src/select-candidate.mjs",
+            "bytes": 112,
+            "sha256": "fdab20f6e0e8180ef51d984a12441a1978a45495d8d881865529ab7ef9ff5365"
+          }
+        ],
+        "template_bytes": 1404,
+        "template_digest": "bdd4a32ac1dd517291a1a414bfd253e0e71193a6b6b96f925b06f4d3ae374d51"
+      },
+      "scope": {
+        "owned": [
+          "src/select-candidate.mjs"
+        ],
+        "frozen": [
+          "acceptance.mjs",
+          "package.json"
+        ],
+        "forbidden": [
+          ".git/**",
+          "acceptance.mjs",
+          "node_modules/**",
+          "package.json"
+        ]
+      },
+      "scope_digest": "3ea077f226a3ce3bcc52592b173afe39eccc00920ad7a78694eedbf17e5e6830",
+      "acceptance": {
+        "cwd": "repo",
+        "argv": [
+          "node",
+          "acceptance.mjs"
+        ],
+        "timeout_ms": 5000
+      },
+      "acceptance_digest": "bd742aa9a9c18011eccb785af8a5fce5014b7a175df02c2d158290d939f280a9",
+      "scoring": {
+        "dimensions": [
+          "correctness",
+          "completeness",
+          "maintainability",
+          "evidence",
+          "scope_discipline"
+        ],
+        "max_points": 20,
+        "criteria": [
+          "Selection applies blocking gates before score comparison and deterministic tie-breaking.",
+          "Rejection evidence is complete, ordered, and distinguishes blocking from lower score.",
+          "The implementation preserves candidate input and stays within the owned adjudicator file."
+        ]
+      },
+      "artifacts": {
+        "noise_floor_bytes": 4096,
+        "budget_bytes": 1048576,
+        "allowed_generated_roots": []
+      },
+      "verification": {
+        "slot_limit": 2,
+        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+      }
+    }
+  }
 }

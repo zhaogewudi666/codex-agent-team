@@ -1,0 +1,1 @@
+{"name":"benchmark-pair-05","private":true,"type":"module","scripts":{"test":"node acceptance.mjs"}}
