@@ -57,6 +57,19 @@
     },
     "terminal": {"type": "boolean"},
     "continuable": {"type": "boolean"},
+    "turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "state", "request_sha256", "response_sha256", "stop_reason", "turns_remaining"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 1},
+        "state": {"enum": ["open", "awaiting_input", "final"]},
+        "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "response_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "stop_reason": {"type": ["string", "null"]},
+        "turns_remaining": {"type": "integer", "minimum": 0}
+      }
+    },
     "attestation": {
       "type": "object",
       "additionalProperties": false,

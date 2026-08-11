@@ -33,6 +33,37 @@ test("worker result schema separates terminal state from continuation", async ()
   assert.equal(schema.properties.continuable.type, "boolean");
   assert.ok(schema.required.includes("attestation"));
   assert.ok(schema.required.includes("verification_evidence"));
+  assert.ok(schema.properties.turn);
+  assert.deepEqual(schema.properties.turn.required, [
+    "index",
+    "state",
+    "request_sha256",
+    "response_sha256",
+    "stop_reason",
+    "turns_remaining"
+  ]);
+  assert.deepEqual(schema.properties.turn.properties.state.enum, ["open", "awaiting_input", "final"]);
+  assert.equal(schema.required.includes("turn"), false);
+});
+
+test("task packet schema advertises collaborative send and optional route digests", async () => {
+  const schema = await readJson(new URL("../../schemas/task-packet.schema.json", import.meta.url));
+  assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff", "send"]);
+  assert.deepEqual(schema.properties.dispatch.properties.profile.enum, ["fast", "standard", "rigorous", "collaborative"]);
+  assert.equal(schema.properties.dispatch.properties.model_catalog_digest.pattern, "^[0-9a-f]{64}$");
+  assert.equal(schema.properties.dispatch.properties.quota_snapshot_digest.pattern, "^[0-9a-f]{64}$");
+  assert.equal(schema.properties.dispatch.properties.route_decision_digest.pattern, "^[0-9a-f]{64}$");
+  assert.ok(!schema.properties.dispatch.required.includes("model_catalog_digest"));
+  assert.ok(!schema.properties.dispatch.required.includes("quota_snapshot_digest"));
+  assert.ok(!schema.properties.dispatch.required.includes("route_decision_digest"));
+});
+
+test("frozen worker-result-v2 fixture remains a closed pre-turn schema", async () => {
+  const frozen = await readJson(new URL("../fixtures/contracts/worker-result-v2.schema.json", import.meta.url));
+  assert.equal(frozen.additionalProperties, false);
+  assert.equal(Object.hasOwn(frozen.properties, "turn"), false);
+  assert.ok(frozen.required.includes("continuable"));
+  assert.ok(frozen.required.includes("terminal"));
 });
 
 test("provider adapter contract names the exact shared exports", async () => {

@@ -6,6 +6,7 @@ import {
   CONTEXT_CAPSULE_LIMITS,
   CONTRACT_CAPABILITIES,
   DISPATCH_PROFILES,
+  FOLLOWUP_MESSAGE_BYTES_MAX,
   REQUIRED_FORBIDDEN_ACTIONS,
   RESULT_LIMITS,
   SUPPORTED_CONTINUATIONS
@@ -15,6 +16,7 @@ export {
   CONTEXT_CAPSULE_LIMITS,
   CONTRACT_CAPABILITIES,
   DISPATCH_PROFILES,
+  FOLLOWUP_MESSAGE_BYTES_MAX,
   REQUIRED_FORBIDDEN_ACTIONS,
   RESULT_LIMITS,
   SUPPORTED_CONTINUATIONS
@@ -251,8 +253,7 @@ export function inspectTaskPacket(input) {
 
   const budget = packet.budget && typeof packet.budget === "object" ? packet.budget : {};
   add(!Number.isInteger(budget.timeout_seconds) || budget.timeout_seconds < 30 || budget.timeout_seconds > 1800, "timeout_invalid", "/budget/timeout_seconds", "budget.timeout_seconds must be between 30 and 1800.");
-  add(budget.continuation === "send", "continuation_send_unsupported", "/budget/continuation", "In-session send is unsupported; use poll or restart-with-handoff.");
-  add(budget.continuation !== "send" && !SUPPORTED_CONTINUATIONS.includes(budget.continuation), "continuation_unsupported", "/budget/continuation", "Unsupported continuation mode.");
+  add(!SUPPORTED_CONTINUATIONS.includes(budget.continuation), "continuation_unsupported", "/budget/continuation", "Unsupported continuation mode.");
 
   const missingForbidden = !Array.isArray(packet.forbidden_actions)
     ? REQUIRED_FORBIDDEN_ACTIONS
@@ -261,10 +262,34 @@ export function inspectTaskPacket(input) {
 
   const profileName = packetVersion >= 2 ? packet.dispatch?.profile : null;
   const profile = DISPATCH_PROFILES[profileName];
-  add(packetVersion >= 2 && !profile, "dispatch_profile_invalid", "/dispatch/profile", "dispatch.profile must be fast, standard, or rigorous.");
+  add(packetVersion >= 2 && !profile, "dispatch_profile_invalid", "/dispatch/profile", "dispatch.profile must be fast, standard, rigorous, or collaborative.");
+  add(profileName === "collaborative" && packetVersion !== 3, "dispatch_profile_version_invalid", "/dispatch/profile", "collaborative requires packet_version 3.");
   add(packetVersion >= 2 && Boolean(profile && writing && !profile.allow_worker), "dispatch_profile_conflict", "/dispatch/profile", `${profileName} cannot run a worker operation.`);
   add(packetVersion >= 2 && Boolean(profile && Number.isInteger(budget.timeout_seconds) && budget.timeout_seconds > profile.timeout_seconds_max), "dispatch_profile_conflict", "/budget/timeout_seconds", `${profileName} timeout exceeds its maximum.`);
   add(packetVersion >= 2 && (!Number.isInteger(packet.dispatch?.max_wait_seconds) || packet.dispatch.max_wait_seconds < 0 || packet.dispatch.max_wait_seconds > 30), "dispatch_wait_invalid", "/dispatch/max_wait_seconds", "dispatch.max_wait_seconds must be between 0 and 30.");
+
+  const dispatch = packet.dispatch && typeof packet.dispatch === "object" && !Array.isArray(packet.dispatch)
+    ? packet.dispatch
+    : {};
+  for (const key of ["model_catalog_digest", "quota_snapshot_digest", "route_decision_digest"]) {
+    if (dispatch[key] != null) {
+      add(packetVersion !== 3, "dispatch_digest_version_invalid", `/dispatch/${key}`, `${key} requires packet_version 3.`);
+      add(packetVersion === 3 && !SHA256.test(dispatch[key]), "digest_malformed", `/dispatch/${key}`, `${key} must be SHA-256.`);
+    }
+  }
+
+  const sendRequested = budget.continuation === "send";
+  const sendEligible =
+    packetVersion === 3
+    && profileName === "collaborative"
+    && profile?.allow_same_session_send === true
+    && environment.operation !== "x-search";
+  add(
+    sendRequested && !sendEligible,
+    "continuation_send_unsupported",
+    "/budget/continuation",
+    "In-session send requires packet_version 3, collaborative profile, and a non-x-search operation."
+  );
 
   const handoff = packet.handoff_in;
   add(packetVersion < 2 && handoff != null, "handoff_version_invalid", "/handoff_in", "handoff_in requires packet_version 2 or newer.");
@@ -337,6 +362,28 @@ export function resolvePacketRuntimeLimits(packet) {
       profile?.max_wait_seconds ?? 30
     )),
     response_bytes_max: profile?.response_bytes_max ?? RESULT_LIMITS.response_bytes
+  };
+}
+
+export function resolveTurnPolicy(packet) {
+  const continuation = typeof packet?.budget?.continuation === "string"
+    ? packet.budget.continuation
+    : "poll";
+  const requestedSend = continuation === "send";
+  const profileName = packet?.dispatch?.profile;
+  const profile = profileName ? DISPATCH_PROFILES[profileName] : null;
+  const eligibleSameSessionSend =
+    packet?.packet_version === 3
+    && profileName === "collaborative"
+    && profile?.allow_same_session_send === true
+    && packet?.environment?.operation !== "x-search";
+  const allowSameSessionSend = requestedSend && eligibleSameSessionSend;
+  return {
+    continuation,
+    allow_same_session_send: allowSameSessionSend,
+    turns_max: allowSameSessionSend ? (profile?.turns_max ?? 1) : 1,
+    claude_subagent_max_turns: profile?.claude_subagent_max_turns ?? 8,
+    followup_message_bytes_max: FOLLOWUP_MESSAGE_BYTES_MAX
   };
 }
 
@@ -622,6 +669,54 @@ export function assertPathWithin(root, target, label = "path") {
   throw new ContractError(`${label} escapes root`, {root: canonicalRoot});
 }
 
+function validateTurnSnapshot(packet, result) {
+  const policy = resolveTurnPolicy(packet);
+  if (result.turn == null) {
+    if (result.continuable === true) {
+      throw new ContractError("continuable result requires a turn snapshot");
+    }
+    return;
+  }
+
+  const turn = requireObject(result.turn, "result.turn");
+  if (!Number.isInteger(turn.index) || turn.index < 1 || turn.index > policy.turns_max) {
+    throw new ContractError("turn index is out of policy bounds");
+  }
+  if (!["open", "awaiting_input", "final"].includes(turn.state)) {
+    throw new ContractError("turn state is invalid");
+  }
+  if (!SHA256.test(turn.request_sha256 || "")) {
+    throw new ContractError("turn request_sha256 must be SHA-256");
+  }
+  if (turn.response_sha256 !== null && !SHA256.test(turn.response_sha256 || "")) {
+    throw new ContractError("turn response_sha256 must be SHA-256 or null");
+  }
+  if (turn.state === "open" && turn.response_sha256 !== null) {
+    throw new ContractError("open turn response_sha256 must be null");
+  }
+  if (turn.stop_reason !== null && (typeof turn.stop_reason !== "string" || !turn.stop_reason)) {
+    throw new ContractError("turn stop_reason must be a string or null");
+  }
+  if (!Number.isInteger(turn.turns_remaining) || turn.turns_remaining < 0) {
+    throw new ContractError("turn turns_remaining cannot be negative");
+  }
+
+  if (result.continuable === true) {
+    if (result.status !== "running" || result.provider_status !== "running") {
+      throw new ContractError("continuable result requires running session and provider status");
+    }
+    if (turn.state !== "awaiting_input") {
+      throw new ContractError("continuable result requires turn state awaiting_input");
+    }
+    if (turn.turns_remaining < 1) {
+      throw new ContractError("continuable result requires remaining turns");
+    }
+    if (!policy.allow_same_session_send) {
+      throw new ContractError("continuable result requires same-session send eligibility");
+    }
+  }
+}
+
 export function validateWorkerResult(packet, result) {
   validateTaskPacket(packet);
   requireObject(result, "result");
@@ -713,5 +808,6 @@ export function validateWorkerResult(packet, result) {
     if (!FAILURE_REASONS.has(error.failure_reason)) throw new ContractError("failure_reason is invalid");
     if (!RETRYABILITIES.has(error.retryability)) throw new ContractError("retryability is invalid");
   }
+  validateTurnSnapshot(packet, result);
   return result;
 }

@@ -122,7 +122,7 @@
       "additionalProperties": false,
       "required": ["profile", "max_wait_seconds", "review_of"],
       "properties": {
-        "profile": {"enum": ["fast", "standard", "rigorous"]},
+        "profile": {"enum": ["fast", "standard", "rigorous", "collaborative"]},
         "max_wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
         "review_of": {
           "type": ["object", "null"],
@@ -132,7 +132,10 @@
             "packet_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
             "session_id": {"type": "string", "minLength": 1}
           }
-        }
+        },
+        "model_catalog_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "quota_snapshot_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "route_decision_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "handoff_in": {
@@ -154,7 +157,7 @@
       "required": ["timeout_seconds", "continuation"],
       "properties": {
         "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 1800},
-        "continuation": {"enum": ["poll", "restart-with-handoff"]}
+        "continuation": {"enum": ["poll", "restart-with-handoff", "send"]}
       }
     },
     "acceptance": {
@@ -196,6 +199,39 @@
     {
       "if": {"required": ["context_capsule"]},
       "then": {"properties": {"packet_version": {"const": 3}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "dispatch": {
+            "properties": {"profile": {"const": "collaborative"}},
+            "required": ["profile"]
+          }
+        },
+        "required": ["dispatch"]
+      },
+      "then": {"properties": {"packet_version": {"const": 3}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "budget": {
+            "properties": {"continuation": {"const": "send"}},
+            "required": ["continuation"]
+          }
+        },
+        "required": ["budget"]
+      },
+      "then": {
+        "properties": {
+          "packet_version": {"const": 3},
+          "dispatch": {
+            "properties": {"profile": {"const": "collaborative"}},
+            "required": ["profile"]
+          }
+        },
+        "required": ["dispatch"]
+      }
     }
   ]
 }

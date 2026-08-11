@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   CONTRACT_CAPABILITIES,
   DISPATCH_PROFILES,
+  FOLLOWUP_MESSAGE_BYTES_MAX,
   REQUIRED_FORBIDDEN_ACTIONS,
   acquireLease,
   inspectPlan,
@@ -13,6 +14,7 @@ import {
   quarantineLease,
   releaseLease,
   resolveTerminalIntake,
+  resolveTurnPolicy,
   transferLease,
   validateWorkerResult,
   renderContextCapsule
@@ -146,16 +148,19 @@ test("v1 remains readable while v2 dispatch profiles only tighten behavior", () 
   assert.equal(inspectTaskPacket(longWorker).valid, true);
 
   assert.equal(inspectTaskPacket(basePacket(2)).normalized.profile, "fast");
-  assert.deepEqual(Object.keys(DISPATCH_PROFILES), ["fast", "standard", "rigorous"]);
+  assert.deepEqual(Object.keys(DISPATCH_PROFILES), ["fast", "standard", "rigorous", "collaborative"]);
   assert.deepEqual(
     Object.fromEntries(Object.entries(DISPATCH_PROFILES).map(([name, profile]) => [name, {
       max_external_lanes: profile.max_external_lanes,
-      max_replacements: profile.max_replacements
+      max_replacements: profile.max_replacements,
+      turns_max: profile.turns_max,
+      allow_same_session_send: profile.allow_same_session_send
     }])),
     {
-      fast: {max_external_lanes: 1, max_replacements: 0},
-      standard: {max_external_lanes: 1, max_replacements: 1},
-      rigorous: {max_external_lanes: 2, max_replacements: 2}
+      fast: {max_external_lanes: 1, max_replacements: 0, turns_max: 1, allow_same_session_send: false},
+      standard: {max_external_lanes: 1, max_replacements: 1, turns_max: 1, allow_same_session_send: false},
+      rigorous: {max_external_lanes: 2, max_replacements: 2, turns_max: 1, allow_same_session_send: false},
+      collaborative: {max_external_lanes: 2, max_replacements: 2, turns_max: 12, allow_same_session_send: true}
     }
   );
   assert.deepEqual(CONTRACT_CAPABILITIES.routing, {
@@ -282,9 +287,14 @@ test("task packet schema requires the same forbidden actions as runtime", async 
   const schema = JSON.parse(await readFile(new URL("../../schemas/task-packet.schema.json", import.meta.url), "utf8"));
   const required = schema.properties.forbidden_actions.allOf.map((rule) => rule.contains.const);
   assert.deepEqual(required, REQUIRED_FORBIDDEN_ACTIONS);
-  assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff"]);
+  assert.deepEqual(schema.properties.budget.properties.continuation.enum, ["poll", "restart-with-handoff", "send"]);
+  assert.deepEqual(schema.properties.dispatch.properties.profile.enum, ["fast", "standard", "rigorous", "collaborative"]);
   assert.deepEqual(schema.properties.packet_version.enum, [1, 2, 3]);
   assert.equal(schema.properties.context_capsule.properties.capsule_version.const, 1);
+  assert.equal(schema.properties.dispatch.properties.model_catalog_digest.pattern, "^[0-9a-f]{64}$");
+  assert.equal(schema.properties.dispatch.properties.quota_snapshot_digest.pattern, "^[0-9a-f]{64}$");
+  assert.equal(schema.properties.dispatch.properties.route_decision_digest.pattern, "^[0-9a-f]{64}$");
+  assert.equal(Object.hasOwn(schema.properties.dispatch, "required") && schema.properties.dispatch.required.includes("model_catalog_digest"), false);
 });
 
 test("worker result schema requires bounded worktree and normalized failure evidence", async () => {
@@ -311,6 +321,10 @@ test("worker result schema requires bounded worktree and normalized failure evid
     "not_retryable",
     "unknown"
   ]);
+  assert.ok(schema.properties.turn);
+  assert.deepEqual(schema.properties.turn.properties.state.enum, ["open", "awaiting_input", "final"]);
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(schema.required.includes("turn"), false);
 });
 
 test("plan inspection exposes every overlapping writer before dispatch", () => {
@@ -688,4 +702,243 @@ test("incoming handoff identity mismatches fail packet inspection", () => {
   const inspected = inspectTaskPacket(packet);
   assert.equal(inspected.valid, false);
   assert.deepEqual(inspected.errors.filter(({code}) => code === "handoff_mismatch").map(({path}) => path), ["/handoff_in/provider"]);
+});
+
+test("resolveTurnPolicy is pure and returns one-shot limits for legacy packets", () => {
+  assert.equal(FOLLOWUP_MESSAGE_BYTES_MAX, 16_384);
+  assert.equal(CONTRACT_CAPABILITIES.result_version, 3);
+  assert.deepEqual(CONTRACT_CAPABILITIES.continuations, ["poll", "restart-with-handoff", "send"]);
+
+  assert.deepEqual(resolveTurnPolicy(basePacket(1)), {
+    continuation: "poll",
+    turns_max: 1,
+    claude_subagent_max_turns: 8,
+    allow_same_session_send: false,
+    followup_message_bytes_max: 16_384
+  });
+
+  for (const profile of ["fast", "standard", "rigorous"]) {
+    const packet = basePacket(2);
+    packet.dispatch.profile = profile;
+    assert.deepEqual(resolveTurnPolicy(packet), {
+      continuation: "poll",
+      turns_max: 1,
+      claude_subagent_max_turns: 8,
+      allow_same_session_send: false,
+      followup_message_bytes_max: 16_384
+    });
+  }
+
+  const collaborativePoll = basePacket(3);
+  collaborativePoll.dispatch.profile = "collaborative";
+  assert.deepEqual(resolveTurnPolicy(collaborativePoll), {
+    continuation: "poll",
+    turns_max: 1,
+    claude_subagent_max_turns: 24,
+    allow_same_session_send: false,
+    followup_message_bytes_max: 16_384
+  });
+
+  const collaborativeSend = structuredClone(collaborativePoll);
+  collaborativeSend.budget.continuation = "send";
+  assert.deepEqual(resolveTurnPolicy(collaborativeSend), {
+    continuation: "send",
+    turns_max: 12,
+    claude_subagent_max_turns: 24,
+    allow_same_session_send: true,
+    followup_message_bytes_max: 16_384
+  });
+});
+
+test("collaborative and send are packet-v3-only; legacy one-shot profiles keep no-send meaning", () => {
+  const collaborativeV3 = basePacket(3);
+  collaborativeV3.dispatch.profile = "collaborative";
+  collaborativeV3.budget.continuation = "send";
+  assert.equal(inspectTaskPacket(collaborativeV3).valid, true);
+
+  const collaborativePoll = structuredClone(collaborativeV3);
+  collaborativePoll.budget.continuation = "poll";
+  assert.equal(inspectTaskPacket(collaborativePoll).valid, true);
+
+  const collaborativeRestart = structuredClone(collaborativeV3);
+  collaborativeRestart.budget.continuation = "restart-with-handoff";
+  assert.equal(inspectTaskPacket(collaborativeRestart).valid, true);
+
+  const collaborativeV2 = basePacket(2);
+  collaborativeV2.dispatch.profile = "collaborative";
+  assert.ok(inspectTaskPacket(collaborativeV2).errors.some(({code, path}) =>
+    code === "dispatch_profile_version_invalid" && path === "/dispatch/profile"));
+
+  const collaborativeV2Poll = structuredClone(collaborativeV2);
+  collaborativeV2Poll.budget.continuation = "poll";
+  assert.ok(inspectTaskPacket(collaborativeV2Poll).errors.some(({code}) => code === "dispatch_profile_version_invalid"));
+
+  for (const profile of ["fast", "standard", "rigorous"]) {
+    const illegalSend = basePacket(3);
+    illegalSend.dispatch.profile = profile;
+    illegalSend.budget.continuation = "send";
+    assert.ok(inspectTaskPacket(illegalSend).errors.some(({code, path}) =>
+      code === "continuation_send_unsupported" && path === "/budget/continuation"));
+  }
+
+  const v1Send = basePacket(1);
+  v1Send.budget.continuation = "send";
+  assert.ok(inspectTaskPacket(v1Send).errors.some(({code}) => code === "continuation_send_unsupported"));
+  assert.equal(resolveTurnPolicy(v1Send).allow_same_session_send, false);
+  assert.equal(resolveTurnPolicy(v1Send).turns_max, 1);
+
+  const xSearchSend = basePacket(3);
+  xSearchSend.dispatch.profile = "collaborative";
+  xSearchSend.budget.continuation = "send";
+  xSearchSend.environment.operation = "x-search";
+  assert.ok(inspectTaskPacket(xSearchSend).errors.some(({code}) => code === "continuation_send_unsupported"));
+  assert.equal(resolveTurnPolicy(xSearchSend).allow_same_session_send, false);
+});
+
+test("packet-v3 route model and quota digests are optional format-validated and packet-digest bound", () => {
+  const digest = "e".repeat(64);
+  const packet = basePacket(3);
+  packet.dispatch.profile = "collaborative";
+  packet.dispatch.model_catalog_digest = digest;
+  packet.dispatch.quota_snapshot_digest = digest;
+  packet.dispatch.route_decision_digest = digest;
+
+  const accepted = inspectTaskPacket(packet);
+  assert.equal(accepted.valid, true);
+  const baselineDigest = accepted.packet_digest;
+
+  const malformed = structuredClone(packet);
+  malformed.dispatch.model_catalog_digest = "not-a-digest";
+  assert.ok(inspectTaskPacket(malformed).errors.some(({code, path}) =>
+    code === "digest_malformed" && path === "/dispatch/model_catalog_digest"));
+
+  const tampered = structuredClone(packet);
+  tampered.dispatch.route_decision_digest = "f".repeat(64);
+  const tamperedDigest = inspectTaskPacket(tampered).packet_digest;
+  assert.notEqual(tamperedDigest, baselineDigest);
+
+  const legacyV2 = basePacket(2);
+  legacyV2.dispatch.model_catalog_digest = digest;
+  assert.ok(inspectTaskPacket(legacyV2).errors.some(({code, path}) =>
+    code === "dispatch_digest_version_invalid" && path === "/dispatch/model_catalog_digest"));
+
+  const legacyV1 = basePacket(1);
+  legacyV1.dispatch = {profile: "fast", max_wait_seconds: 30, review_of: null, route_decision_digest: digest};
+  assert.ok(inspectTaskPacket(legacyV1).errors.some(({code}) => code === "dispatch_digest_version_invalid"));
+});
+
+test("result v3 accepts legacy and turn snapshots while frozen result v2 rejects turn", async () => {
+  const live = JSON.parse(await readFile(new URL("../../schemas/worker-result.schema.json", import.meta.url), "utf8"));
+  const frozenV2 = JSON.parse(await readFile(new URL("../fixtures/contracts/worker-result-v2.schema.json", import.meta.url), "utf8"));
+
+  assert.equal(Object.hasOwn(frozenV2.properties, "turn"), false);
+  assert.equal(frozenV2.additionalProperties, false);
+  assert.ok(Object.hasOwn(live.properties, "turn"));
+  assert.equal(live.additionalProperties, false);
+
+  const packet = basePacket(3);
+  packet.dispatch.profile = "collaborative";
+  packet.budget.continuation = "send";
+
+  const legacyResult = {
+    session_id: "session-legacy",
+    status: "completed",
+    provider_status: "completed",
+    intake_status: "not_applicable",
+    accepted: true,
+    violations: [],
+    terminal: true,
+    continuable: false,
+    attestation: {
+      provider: "claude-code",
+      model: "exact-model",
+      operation: "readonly",
+      cwd: "/tmp/project",
+      worktree: null,
+      inherited_mcp_count: 0,
+      injected_mcp_servers: ["repo"]
+    },
+    changed_paths: [],
+    worktree_state: {
+      observation: "not_applicable",
+      disposition: "not_applicable",
+      quarantined: false,
+      recovery_required: false,
+      baseline_digest: null,
+      final_digest: null
+    },
+    verification_evidence: [{kind: "provider_result"}],
+    remaining_risks: []
+  };
+  assert.equal(validateWorkerResult(packet, legacyResult), legacyResult);
+
+  const awaiting = structuredClone(legacyResult);
+  Object.assign(awaiting, {
+    status: "running",
+    provider_status: "running",
+    accepted: false,
+    terminal: false,
+    continuable: true,
+    turn: {
+      index: 1,
+      state: "awaiting_input",
+      request_sha256: "1".repeat(64),
+      response_sha256: "2".repeat(64),
+      stop_reason: "end_turn",
+      turns_remaining: 11
+    }
+  });
+  assert.equal(validateWorkerResult(packet, awaiting), awaiting);
+
+  const finalTurn = structuredClone(legacyResult);
+  finalTurn.turn = {
+    index: 2,
+    state: "final",
+    request_sha256: "3".repeat(64),
+    response_sha256: "4".repeat(64),
+    stop_reason: "end_turn",
+    turns_remaining: 0
+  };
+  assert.equal(validateWorkerResult(packet, finalTurn), finalTurn);
+
+  const openTurn = structuredClone(awaiting);
+  openTurn.continuable = false;
+  openTurn.turn = {
+    index: 1,
+    state: "open",
+    request_sha256: "5".repeat(64),
+    response_sha256: null,
+    stop_reason: null,
+    turns_remaining: 11
+  };
+  assert.equal(validateWorkerResult(packet, openTurn), openTurn);
+
+  const badIndex = structuredClone(finalTurn);
+  badIndex.turn.index = 0;
+  assert.throws(() => validateWorkerResult(packet, badIndex), /turn/i);
+
+  const negativeRemaining = structuredClone(finalTurn);
+  negativeRemaining.turn.turns_remaining = -1;
+  assert.throws(() => validateWorkerResult(packet, negativeRemaining), /turn/i);
+
+  const openWithResponse = structuredClone(openTurn);
+  openWithResponse.turn.response_sha256 = "6".repeat(64);
+  assert.throws(() => validateWorkerResult(packet, openWithResponse), /turn/i);
+
+  const continuableWithoutTurn = structuredClone(awaiting);
+  delete continuableWithoutTurn.turn;
+  assert.throws(() => validateWorkerResult(packet, continuableWithoutTurn), /continuable/i);
+
+  const continuableWrongState = structuredClone(awaiting);
+  continuableWrongState.turn.state = "final";
+  assert.throws(() => validateWorkerResult(packet, continuableWrongState), /continuable/i);
+
+  const oneShotContinuable = structuredClone(awaiting);
+  oneShotContinuable.turn.turns_remaining = 0;
+  assert.throws(() => validateWorkerResult(packet, oneShotContinuable), /continuable/i);
+
+  const standardPacket = basePacket(3);
+  standardPacket.dispatch.profile = "standard";
+  const standardContinuable = structuredClone(awaiting);
+  assert.throws(() => validateWorkerResult(standardPacket, standardContinuable), /continuable|send/i);
 });

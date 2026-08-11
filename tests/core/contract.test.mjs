@@ -6,11 +6,13 @@ import test from "node:test";
 
 import {
   ContractError,
+  FOLLOWUP_MESSAGE_BYTES_MAX,
   acquireLease,
   assertPathWithin,
   buildWorkerPacket,
   computeInterfaceDigest,
   releaseLease,
+  resolveTurnPolicy,
   validatePlan,
   validateWorkerResult
 } from "../../src/contract/index.mjs";
@@ -186,4 +188,20 @@ test("path boundaries reject lexical traversal and symlink escapes", () => {
   } finally {
     rmSync(root, {recursive: true, force: true});
   }
+});
+
+test("packet v1 resolveTurnPolicy never throws and stays one-shot", () => {
+  const packet = basePacket();
+  assert.equal(FOLLOWUP_MESSAGE_BYTES_MAX, 16_384);
+  assert.deepEqual(resolveTurnPolicy(packet), {
+    continuation: "poll",
+    turns_max: 1,
+    claude_subagent_max_turns: 8,
+    allow_same_session_send: false,
+    followup_message_bytes_max: 16_384
+  });
+  packet.budget.continuation = "send";
+  assert.doesNotThrow(() => resolveTurnPolicy(packet));
+  assert.equal(resolveTurnPolicy(packet).allow_same_session_send, false);
+  assert.equal(resolveTurnPolicy(packet).turns_max, 1);
 });

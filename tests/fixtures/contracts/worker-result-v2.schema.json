@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/worker-result.schema.json",
+  "title": "Codex Agent Team worker result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "status",
+    "revision",
+    "provider_status",
+    "intake_status",
+    "accepted",
+    "violations",
+    "terminal",
+    "continuable",
+    "attestation",
+    "changed_paths",
+    "worktree_state",
+    "verification_evidence",
+    "remaining_risks"
+  ],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]},
+    "revision": {"type": "integer", "minimum": 0},
+    "poll_outcome": {"enum": ["immediate", "changed", "not_modified"]},
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "kind", "payload"],
+        "properties": {
+          "revision": {"type": "integer", "minimum": 1},
+          "kind": {"type": "string", "minLength": 1},
+          "payload": {}
+        }
+      }
+    },
+    "reset_required": {"type": "boolean"},
+    "provider_status": {"enum": ["starting", "running", "waiting_permission", "completed", "failed", "cancelled", "closed"]},
+    "intake_status": {"enum": ["not_applicable", "pending", "accepted", "rejected"]},
+    "accepted": {"type": "boolean"},
+    "violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message"],
+        "properties": {
+          "code": {"type": "string"},
+          "path": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      }
+    },
+    "terminal": {"type": "boolean"},
+    "continuable": {"type": "boolean"},
+    "attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plugin_version", "build_commit", "facade_digest", "provider", "provider_version", "model", "operation", "cwd", "worktree", "protocol", "inherited_mcp_count", "injected_mcp_servers"],
+      "properties": {
+        "plugin_version": {"type": "string"},
+        "build_commit": {"type": "string"},
+        "facade_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "provider": {"enum": ["claude-code", "grok-build"]},
+        "provider_version": {"type": "string"},
+        "model": {"type": "string"},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+        "cwd": {"type": "string"},
+        "worktree": {"type": ["string", "null"]},
+        "protocol": {"enum": ["stream-json", "acp"]},
+        "inherited_mcp_count": {"const": 0},
+        "injected_mcp_servers": {"type": "array", "items": {"const": "repo"}, "minItems": 1, "maxItems": 1, "uniqueItems": true}
+      }
+    },
+    "response": {"type": "string"},
+    "response_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_bytes", "returned_bytes", "truncated", "sha256"],
+      "properties": {
+        "total_bytes": {"type": "integer", "minimum": 0},
+        "returned_bytes": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "changed_paths": {"type": "array", "items": {"type": "string"}},
+    "worktree_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation", "disposition", "quarantined", "recovery_required", "baseline_digest", "final_digest"],
+      "properties": {
+        "observation": {"enum": ["not_applicable", "pending", "stable", "unstable", "failed"]},
+        "disposition": {"enum": ["not_applicable", "unchanged", "owned_changes", "outside_owned_changes", "unknown"]},
+        "quarantined": {"type": "boolean"},
+        "recovery_required": {"type": "boolean"},
+        "baseline_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "final_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "changed_paths_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observed_count", "returned_count", "truncated", "sha256"],
+      "properties": {
+        "observed_count": {"type": "integer", "minimum": 0},
+        "returned_count": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "verification_evidence": {"type": "array", "items": {"type": "object"}},
+    "remaining_risks": {"type": "array", "items": {"type": "string"}},
+    "timings": {"type": "object"},
+    "overhead": {"type": "object"},
+    "handoff": {"type": ["object", "null"]},
+    "error": {
+      "type": ["object", "null"],
+      "required": ["failure_reason", "retryability"],
+      "properties": {
+        "failure_reason": {"enum": ["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown"]},
+        "retryability": {"enum": ["after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"]}
+      }
+    }
+  }
+}
