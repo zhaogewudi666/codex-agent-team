@@ -7,6 +7,7 @@
   "required": ["benchmark_version", "protocol_version", "protocol_digest", "cases_digest", "protocol_frozen_at", "build", "pairs", "stop_state", "defect_observation", "activation_gate"],
   "properties": {
     "benchmark_version": {"const": "benchmark-result-v0.5"},
+    "evidence_version": {"enum": [1, 2]},
     "protocol_version": {"const": "v0.5-nine-pair-1"},
     "protocol_digest": {"$ref": "#/$defs/digest"},
     "cases_digest": {"$ref": "#/$defs/digest"},
@@ -19,6 +20,7 @@
   },
   "$defs": {
     "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "git_object_id": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
     "bounded_text": {"type": "string", "minLength": 1, "maxLength": 256},
     "nullable_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
     "build": {
@@ -28,7 +30,7 @@
       "properties": {
         "plugin_version": {"$ref": "#/$defs/bounded_text"},
         "build_identity": {"$ref": "#/$defs/bounded_text"},
-        "git_sha": {"$ref": "#/$defs/digest"}
+        "git_sha": {"$ref": "#/$defs/git_object_id"}
       }
     },
     "pair": {
@@ -60,10 +62,14 @@
       "required": ["objective_digest", "base_sha", "ownership_digest", "acceptance_digest", "entitlement_digest", "quality_floor", "cache_temperature", "noise_floor_bytes", "artifact_budget_bytes", "verification_slot_limit", "verification_slot_digest"],
       "properties": {
         "objective_digest": {"$ref": "#/$defs/digest"},
-        "base_sha": {"$ref": "#/$defs/digest"},
+        "base_sha": {"$ref": "#/$defs/git_object_id"},
         "ownership_digest": {"$ref": "#/$defs/digest"},
         "acceptance_digest": {"$ref": "#/$defs/digest"},
         "entitlement_digest": {"$ref": "#/$defs/digest"},
+        "catalog_digest": {"$ref": "#/$defs/digest"},
+        "quota_digest": {"$ref": "#/$defs/digest"},
+        "update_digest": {"$ref": "#/$defs/digest"},
+        "continuation_model": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/bounded_text"}]},
         "quality_floor": {"enum": ["fast", "balanced", "frontier"]},
         "cache_temperature": {"enum": ["cold", "warm"]},
         "noise_floor_bytes": {"type": "integer", "minimum": 0, "maximum": 1048576},
@@ -100,7 +106,135 @@
         "fresh_sessions": {"type": "integer", "minimum": 0, "maximum": 64},
         "human_reprompts": {"type": "integer", "minimum": 0, "maximum": 64},
         "cost": {"$ref": "#/$defs/cost"},
-        "artifacts": {"$ref": "#/$defs/artifacts"}
+        "artifacts": {"$ref": "#/$defs/artifacts"},
+        "nodes": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/node"}},
+        "sessions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/session"}},
+        "evidence": {"$ref": "#/$defs/arm_evidence"},
+        "usage": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/usage_entry"}},
+        "events": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/event"}}
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "role", "operation", "primary", "provider", "provider_version", "model", "attested_model", "build_identity", "route_digest", "catalog_digest", "quota_digest", "update_digest", "task_artifact_digest", "result_artifact_digest", "worktree_digest", "writer_capability_digest", "session_ref", "terminal_state", "accepted_contribution", "turns", "blind_round", "peer_output_visible", "dispatch_ready_ms", "terminal_ms"],
+      "properties": {
+        "node_id": {"type": "string", "pattern": "^node-[a-z0-9-]{1,48}$"},
+        "role": {"enum": ["implementer", "reviewer", "challenger", "adjudicator", "model_explorer"]},
+        "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge"]},
+        "primary": {"type": "boolean"},
+        "provider": {"enum": ["claude", "grok"]},
+        "provider_version": {"$ref": "#/$defs/bounded_text"},
+        "model": {"$ref": "#/$defs/bounded_text"},
+        "attested_model": {"$ref": "#/$defs/bounded_text"},
+        "build_identity": {"$ref": "#/$defs/bounded_text"},
+        "route_digest": {"$ref": "#/$defs/digest"},
+        "catalog_digest": {"$ref": "#/$defs/digest"},
+        "quota_digest": {"$ref": "#/$defs/digest"},
+        "update_digest": {"$ref": "#/$defs/digest"},
+        "task_artifact_digest": {"$ref": "#/$defs/digest"},
+        "result_artifact_digest": {"$ref": "#/$defs/digest"},
+        "worktree_digest": {"$ref": "#/$defs/nullable_digest"},
+        "writer_capability_digest": {"$ref": "#/$defs/nullable_digest"},
+        "session_ref": {"type": "string", "pattern": "^session-[a-z0-9-]{1,48}$"},
+        "terminal_state": {"enum": ["accepted", "rejected", "failed", "cancelled", "timed_out", "protocol_failed"]},
+        "accepted_contribution": {"type": "boolean"},
+        "turns": {"type": "integer", "minimum": 0, "maximum": 64},
+        "blind_round": {"type": "integer", "minimum": 0, "maximum": 4},
+        "peer_output_visible": {"type": "boolean"},
+        "dispatch_ready_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "terminal_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000}
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_ref", "session_digest", "node_refs", "provider", "provider_version", "model", "protocol", "turn_count", "fresh", "same_session", "terminal", "continuable", "close_state", "started_ms", "terminal_ms", "started_at", "terminal_at", "overhead"],
+      "properties": {
+        "session_ref": {"type": "string", "pattern": "^session-[a-z0-9-]{1,48}$"},
+        "session_digest": {"$ref": "#/$defs/digest"},
+        "node_refs": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "pattern": "^node-[a-z0-9-]{1,48}$"}},
+        "provider": {"enum": ["claude", "grok"]},
+        "provider_version": {"$ref": "#/$defs/bounded_text"},
+        "model": {"$ref": "#/$defs/bounded_text"},
+        "protocol": {"$ref": "#/$defs/bounded_text"},
+        "turn_count": {"type": "integer", "minimum": 0, "maximum": 64},
+        "fresh": {"type": "boolean"},
+        "same_session": {"type": "boolean"},
+        "terminal": {"type": "boolean"},
+        "continuable": {"type": "boolean"},
+        "close_state": {"enum": ["completed", "failed", "cancelled", "closed"]},
+        "started_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "terminal_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "started_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T", "maxLength": 32},
+        "terminal_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T", "maxLength": 32},
+        "overhead": {"$ref": "#/$defs/session_overhead"}
+      }
+    },
+    "session_overhead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["polls", "not_modified_polls", "bytes_returned"],
+      "properties": {
+        "polls": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "not_modified_polls": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "bytes_returned": {"type": "integer", "minimum": 0, "maximum": 1000000000}
+      }
+    },
+    "arm_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["catalog_digest", "quota_digest", "update_digest", "task_artifact_digest", "result_artifact_digest", "route_digests", "adjudication_digest"],
+      "properties": {
+        "catalog_digest": {"$ref": "#/$defs/digest"},
+        "quota_digest": {"$ref": "#/$defs/digest"},
+        "update_digest": {"$ref": "#/$defs/digest"},
+        "task_artifact_digest": {"$ref": "#/$defs/digest"},
+        "result_artifact_digest": {"$ref": "#/$defs/digest"},
+        "route_digests": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/digest"}},
+        "adjudication_digest": {"$ref": "#/$defs/nullable_digest"}
+      }
+    },
+    "usage_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_ref", "provider", "model", "class", "metric_name", "unit", "attribution", "before", "after", "value", "window_started_at", "window_ended_at", "exclusive", "concurrent_use", "result_bytes", "context_bytes", "evidence_digest"],
+      "properties": {
+        "node_ref": {"type": "string", "pattern": "^node-[a-z0-9-]{1,48}$"},
+        "provider": {"enum": ["claude", "grok"]},
+        "model": {"$ref": "#/$defs/bounded_text"},
+        "class": {"enum": ["measured", "proxy_only", "unavailable"]},
+        "metric_name": {"type": ["string", "null"], "minLength": 1, "maxLength": 64},
+        "unit": {"type": ["string", "null"], "minLength": 1, "maxLength": 64},
+        "attribution": {"enum": ["native_session", "exclusive_window", "proxy", "unavailable"]},
+        "before": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "after": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "value": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "window_started_at": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T", "maxLength": 32},
+        "window_ended_at": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T", "maxLength": 32},
+        "exclusive": {"type": "boolean"},
+        "concurrent_use": {"enum": ["none", "declared", "unknown"]},
+        "result_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000000},
+        "context_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000000},
+        "evidence_digest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "kind", "node_ref", "actual", "model_turns", "session_leases", "before_digest", "after_digest", "lifecycle_digest", "occurred_ms", "evidence_digest"],
+      "properties": {
+        "event_id": {"type": "string", "pattern": "^event-[a-z0-9_-]{1,64}$"},
+        "kind": {"enum": ["catalog_refresh", "new_model_explored", "quota_low_excluded", "quota_reserve_overridden", "quota_exhausted_removed", "quota_reset_reentered", "quota_stale_corrected", "quota_unknown_preserved", "compatible_update_activated", "incompatible_update_rolled_back", "update_simulation", "host_restart_reported", "stop_gate_triggered"]},
+        "node_ref": {"type": ["string", "null"], "pattern": "^node-[a-z0-9-]{1,48}$"},
+        "actual": {"type": "boolean"},
+        "model_turns": {"type": "integer", "minimum": 0, "maximum": 64},
+        "session_leases": {"type": "integer", "minimum": 0, "maximum": 64},
+        "before_digest": {"$ref": "#/$defs/nullable_digest"},
+        "after_digest": {"$ref": "#/$defs/nullable_digest"},
+        "lifecycle_digest": {"$ref": "#/$defs/digest"},
+        "occurred_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "evidence_digest": {"$ref": "#/$defs/digest"}
       }
     },
     "acceptance": {
@@ -146,7 +280,7 @@
       "required": ["class", "unit", "value", "comparable"],
       "properties": {
         "class": {"enum": ["measured", "proxy_only", "unavailable"]},
-        "unit": {"type": ["string", "null"], "maxLength": 64},
+        "unit": {"type": ["string", "null"], "minLength": 1, "maxLength": 64},
         "value": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000000},
         "comparable": {"type": "boolean"}
       }
@@ -181,6 +315,10 @@
         "failed_arm": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}:[AB]$"},
         "failed_receipt": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/arm"}]},
         "failure_receipt_digest": {"$ref": "#/$defs/nullable_digest"},
+        "trigger_arm": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}:[AB]$"},
+        "trigger_receipt": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/arm"}]},
+        "trigger_receipt_digest": {"$ref": "#/$defs/nullable_digest"},
+        "trigger_event_digest": {"$ref": "#/$defs/nullable_digest"},
         "unrun_arms": {"type": "array", "maxItems": 24, "items": {"type": "string", "pattern": "^pair-[0-9]{2}:[AB]$"}}
       }
     },

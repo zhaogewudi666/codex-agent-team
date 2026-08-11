@@ -199,6 +199,212 @@ function bindStop(input, stoppedPair, failedArmName, unrunArms = []) {
   };
 }
 
+const exactModel = (provider) => provider === "claude" ? "claude-opus-5" : "grok-4.5";
+const exactProviderVersion = (provider) => provider === "claude" ? "2.1.227" : "1.0.0";
+
+function makeV2Node({pair, arm, index, provider, role, operation, primary = false, turns = 1, blindRound = 0, peerOutputVisible = false}) {
+  const nodeId = `node-${pair.pair_id.slice(5)}-${arm.arm.toLowerCase()}-${index}`;
+  return {
+    node_id: nodeId,
+    role,
+    operation,
+    primary,
+    provider,
+    provider_version: exactProviderVersion(provider),
+    model: exactModel(provider),
+    attested_model: exactModel(provider),
+    build_identity: arm.build_identity,
+    route_digest: digest(`${nodeId}:route`),
+    catalog_digest: pair.frozen_facts.catalog_digest,
+    quota_digest: pair.frozen_facts.quota_digest,
+    update_digest: pair.frozen_facts.update_digest,
+    task_artifact_digest: digest(`${nodeId}:task`),
+    result_artifact_digest: digest(`${nodeId}:result`),
+    worktree_digest: operation === "worker" ? digest(`${nodeId}:worktree`) : null,
+    writer_capability_digest: operation === "worker" ? digest(`${nodeId}:writer-capability`) : null,
+    session_ref: `session-${pair.pair_id.slice(5)}-${arm.arm.toLowerCase()}-${index}`,
+    terminal_state: "accepted",
+    accepted_contribution: true,
+    turns,
+    blind_round: blindRound,
+    peer_output_visible: peerOutputVisible,
+    dispatch_ready_ms: arm.dispatch_ready_ms,
+    terminal_ms: arm.terminal_ms
+  };
+}
+
+function makeV2Session(node, {sameSession = false} = {}) {
+  return {
+    session_ref: node.session_ref,
+    session_digest: digest(`${node.session_ref}:opaque`),
+    node_refs: [node.node_id],
+    provider: node.provider,
+    provider_version: node.provider_version,
+    model: node.model,
+    protocol: node.provider === "claude" ? "stream-json" : "acp",
+    turn_count: node.turns,
+    fresh: true,
+    same_session: sameSession,
+    terminal: true,
+    continuable: false,
+    close_state: "completed",
+    started_ms: node.dispatch_ready_ms,
+    terminal_ms: node.terminal_ms,
+    started_at: "2026-08-12T00:00:00.000Z",
+    terminal_at: "2026-08-12T00:00:01.000Z",
+    overhead: {polls: 1, not_modified_polls: 0, bytes_returned: 128}
+  };
+}
+
+function attachV2ArmEvidence(pair, armName) {
+  const arm = pair.arms[armName];
+  let nodes;
+  if (pair.stratum === "continuation_isolation") {
+    if (armName === "A") {
+      arm.workflow = "legacy_fresh_handoff";
+      nodes = [
+        makeV2Node({pair, arm, index: 1, provider: pair.frozen_provider, role: "implementer", operation: "readonly", primary: true}),
+        makeV2Node({pair, arm, index: 2, provider: pair.frozen_provider, role: "challenger", operation: "readonly"})
+      ];
+    } else {
+      nodes = [makeV2Node({pair, arm, index: 1, provider: pair.frozen_provider, role: "implementer", operation: "readonly", primary: true, turns: 2})];
+    }
+  } else if (armName === "A") {
+    nodes = [makeV2Node({pair, arm, index: 1, provider: arm.provider, role: "implementer", operation: "worker", primary: true})];
+  } else {
+    const reviewer = arm.provider === "claude" ? "grok" : "claude";
+    nodes = [
+      makeV2Node({pair, arm, index: 1, provider: arm.provider, role: "implementer", operation: "worker", primary: true}),
+      makeV2Node({pair, arm, index: 2, provider: reviewer, role: "reviewer", operation: "review"})
+    ];
+    if (pair.pair_id === "pair-07") {
+      nodes.push(makeV2Node({pair, arm, index: 3, provider: "claude", role: "model_explorer", operation: "readonly"}));
+    }
+    if (pair.pair_id === "pair-09") {
+      nodes.push(
+        makeV2Node({pair, arm, index: 3, provider: "claude", role: "challenger", operation: "readonly", blindRound: 1}),
+        makeV2Node({pair, arm, index: 4, provider: "grok", role: "challenger", operation: "readonly", blindRound: 1}),
+        makeV2Node({pair, arm, index: 5, provider: "claude", role: "reviewer", operation: "review", blindRound: 2, peerOutputVisible: true}),
+        makeV2Node({pair, arm, index: 6, provider: "grok", role: "reviewer", operation: "review", blindRound: 2, peerOutputVisible: true})
+      );
+      for (const node of nodes.filter(({blind_round: round}) => round === 1)) {
+        node.dispatch_ready_ms = arm.dispatch_ready_ms + 100;
+        node.terminal_ms = arm.dispatch_ready_ms + 200;
+      }
+      for (const node of nodes.filter(({blind_round: round}) => round === 2)) {
+        node.dispatch_ready_ms = arm.dispatch_ready_ms + 300;
+        node.terminal_ms = arm.dispatch_ready_ms + 400;
+      }
+    }
+  }
+  const primary = nodes.find((node) => node.primary);
+  arm.provider = primary.provider;
+  arm.provider_version = primary.provider_version;
+  arm.model = primary.model;
+  arm.attested_model = primary.attested_model;
+  arm.route_digest = primary.route_digest;
+  arm.turns = nodes.reduce((sum, node) => sum + node.turns, 0);
+  arm.sessions = nodes.map((node) => makeV2Session(node, {
+    sameSession: arm.workflow === "v05_same_session_team"
+  }));
+  arm.fresh_sessions = arm.sessions.filter((session) => session.fresh).length;
+  arm.nodes = nodes;
+  const aggregateCost = armName === "A" ? 100 : 90;
+  arm.usage = nodes.map((node, index) => ({
+    node_ref: node.node_id,
+    provider: node.provider,
+    model: node.model,
+    class: "measured",
+    metric_name: "official_credits",
+    unit: "credits",
+    attribution: "native_session",
+    before: null,
+    after: null,
+    value: index === 0 ? aggregateCost - (nodes.length - 1) : 1,
+    window_started_at: "2026-08-12T00:00:00.000Z",
+    window_ended_at: "2026-08-12T00:00:01.000Z",
+    exclusive: false,
+    concurrent_use: "none",
+    result_bytes: 128,
+    context_bytes: 256,
+    evidence_digest: digest(`${node.node_id}:usage`)
+  }));
+  arm.cost = {class: "measured", unit: "credits", value: aggregateCost, comparable: true};
+  arm.evidence = {
+    catalog_digest: pair.frozen_facts.catalog_digest,
+    quota_digest: pair.frozen_facts.quota_digest,
+    update_digest: pair.frozen_facts.update_digest,
+    task_artifact_digest: digest(stableJson(nodes.map((node) => node.task_artifact_digest))),
+    result_artifact_digest: digest(stableJson(nodes.map((node) => node.result_artifact_digest))),
+    route_digests: nodes.map((node) => node.route_digest),
+    adjudication_digest: pair.pair_id === "pair-09" ? digest(`${pair.pair_id}:adjudication`) : null
+  };
+  arm.events = [];
+}
+
+function benchmarkEvent(kind, pair, armName, {nodeRef = null, actual = true, offsetMs = 0} = {}) {
+  return {
+    event_id: `event-${kind}`,
+    kind,
+    node_ref: nodeRef,
+    actual,
+    model_turns: 0,
+    session_leases: 0,
+    before_digest: digest(`${pair.pair_id}:${armName}:${kind}:before`),
+    after_digest: digest(`${pair.pair_id}:${armName}:${kind}:after`),
+    lifecycle_digest: digest(`${pair.pair_id}:${armName}:${kind.startsWith("quota_") ? "quota-lifecycle" : kind}`),
+    occurred_ms: pair.arms[armName].dispatch_ready_ms + offsetMs,
+    evidence_digest: digest(`${pair.pair_id}:${armName}:${kind}`)
+  };
+}
+
+async function makeV2Input() {
+  const input = await makeInput();
+  input.evidence_version = 2;
+  input.build.git_sha = "f".repeat(40);
+  for (const [index, pair] of input.pairs.entries()) {
+    pair.frozen_facts.base_sha = ((index + 1) % 10).toString().repeat(40);
+    pair.frozen_facts.catalog_digest = sha("3");
+    pair.frozen_facts.quota_digest = sha("4");
+    pair.frozen_facts.update_digest = sha("5");
+    pair.frozen_facts.continuation_model = pair.stratum === "continuation_isolation" ? exactModel(pair.frozen_provider) : null;
+    pair.frozen_facts.verification_slot_limit = 1;
+    pair.frozen_facts.verification_slot_digest = sha("6");
+    pair.frozen_facts_digest = digest(stableJson(pair.frozen_facts));
+    for (const armName of ["A", "B"]) {
+      pair.arms[armName].frozen_facts_digest = pair.frozen_facts_digest;
+      attachV2ArmEvidence(pair, armName);
+    }
+  }
+  input.pairs[0].arms.B.events.push(benchmarkEvent("catalog_refresh", input.pairs[0], "B"));
+  input.pairs[4].arms.B.events.push(benchmarkEvent("compatible_update_activated", input.pairs[4], "B"));
+  input.pairs[5].arms.B.events.push(benchmarkEvent("incompatible_update_rolled_back", input.pairs[5], "B"));
+  const explorer = input.pairs[6].arms.B.nodes.find((node) => node.role === "model_explorer");
+  input.pairs[6].arms.B.events.push(benchmarkEvent("new_model_explored", input.pairs[6], "B", {nodeRef: explorer.node_id}));
+  for (const [offsetMs, kind] of [
+    "quota_low_excluded",
+    "quota_reserve_overridden",
+    "quota_exhausted_removed",
+    "quota_reset_reentered",
+    "quota_stale_corrected",
+    "quota_unknown_preserved",
+    "host_restart_reported"
+  ].entries()) input.pairs[7].arms.B.events.push(benchmarkEvent(kind, input.pairs[7], "B", {offsetMs}));
+  return input;
+}
+
+function completeReleaseEvidence(input) {
+  input.defect_observation = {
+    ...input.defect_observation,
+    status: "complete",
+    days_observed: 7,
+    window_started_at: "2026-08-12T00:00:00.000Z",
+    window_ended_at: "2026-08-19T00:00:00.000Z"
+  };
+  input.activation_gate = {status: "passed", receipt_digest: sha("9")};
+  return input;
+}
+
 test("the frozen minimum matrix is balanced and satisfies the nine-pair sample", async () => {
   const matrix = JSON.parse(await readFile(matrixUrl, "utf8"));
   assert.equal(matrix.pairs.length, 9);
@@ -211,7 +417,7 @@ test("the frozen minimum matrix is balanced and satisfies the nine-pair sample",
 });
 
 test("a qualifying Day-0 sample is provisional because observation and activation are not run", async () => {
-  const result = summarizeBenchmark(await makeInput());
+  const result = summarizeBenchmark(await makeV2Input());
   assert.equal(result.quality_go, true);
   assert.equal(result.day0_provisional, true);
   assert.equal(result.release_go, false);
@@ -222,13 +428,13 @@ test("a qualifying Day-0 sample is provisional because observation and activatio
   assert.equal(result.quality.accepted_rate.B, 1);
   assert.equal(result.quality.median_delta, 5);
   assert.equal(result.quality.wins, 9);
-  assert.deepEqual(result.quality.accepted_provider_contributions, {claude: 4, grok: 5});
+  assert.deepEqual(result.quality.accepted_provider_contributions, {claude: 10, grok: 9});
   assert.equal(result.gates.defect_window, false);
   assert.equal(result.gates.actual_activation, false);
 });
 
 test("release go requires a complete seven-day window and passed actual activation", async () => {
-  const input = await makeInput();
+  const input = await makeV2Input();
   input.defect_observation.status = "complete";
   input.defect_observation.days_observed = 7;
   input.defect_observation.window_started_at = "2026-08-12T00:00:00.000Z";
@@ -304,12 +510,13 @@ test("the executable schema rejects unknown and sensitive fields and bounds rece
 });
 
 test("non-sensitive KEY=value metadata remains valid and can still reach quality go", async () => {
-  const input = await makeInput();
+  const input = await makeV2Input();
   const safeBuild = "QUALITY_FLOOR=frontier";
   input.build.build_identity = safeBuild;
   for (const pair of input.pairs) {
     pair.arms.A.build_identity = safeBuild;
     pair.arms.B.build_identity = safeBuild;
+    for (const node of [...pair.arms.A.nodes, ...pair.arms.B.nodes]) node.build_identity = safeBuild;
   }
   assert.deepEqual(await validateBenchmarkInput(input), []);
   assert.equal(summarizeBenchmark(input).quality_go, true);
@@ -614,7 +821,7 @@ test("AB and BA cannot declare only the second failure when the retained first a
 });
 
 test("defect release gate binds exact seven-day dates and actual accepted denominators", async () => {
-  const input = await makeInput();
+  const input = await makeV2Input();
   input.defect_observation = {
     ...input.defect_observation,
     status: "complete",
@@ -650,7 +857,7 @@ test("artifact pollution, budget, and comparison evidence are release gates and 
 });
 
 test("quality thresholds include their exact passing and failing edges", async () => {
-  const atEdge = await makeInput();
+  const atEdge = await makeV2Input();
   for (const [index, pair] of atEdge.pairs.entries()) {
     for (const category of ["correctness", "completeness", "maintainability", "evidence", "scope_discipline"]) {
       pair.arms.A.quality_rubric[category] = 3;
@@ -666,6 +873,9 @@ test("quality thresholds include their exact passing and failing edges", async (
         arm.terminal_state = "failed";
         arm.acceptance.passed = false;
         arm.acceptance.commands_passed = 1;
+        const primary = arm.nodes.find((node) => node.primary);
+        primary.terminal_state = "failed";
+        primary.accepted_contribution = false;
       }
     }
   }
@@ -681,6 +891,9 @@ test("quality thresholds include their exact passing and failing edges", async (
     arm.terminal_state = "failed";
     arm.acceptance.passed = false;
     arm.acceptance.commands_passed = 1;
+    const primary = arm.nodes.find((node) => node.primary);
+    primary.terminal_state = "failed";
+    primary.accepted_contribution = false;
   }
   assert.equal(summarizeBenchmark(belowAcceptance).quality_go, false);
 
@@ -694,7 +907,7 @@ test("CLI emits bounded JSON and exits one for a non-go result", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "agent-team-benchmark-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const inputPath = join(directory, "results.json");
-  await writeFile(inputPath, `${JSON.stringify(await makeInput())}\n`);
+  await writeFile(inputPath, `${JSON.stringify(await makeV2Input())}\n`);
   await assert.rejects(
     execFileAsync(process.execPath, [fileURLToPath(cliUrl), inputPath], {maxBuffer: 512 * 1024}),
     (error) => {
@@ -705,4 +918,398 @@ test("CLI emits bounded JSON and exits one for a non-go result", async (t) => {
       return true;
     }
   );
+});
+
+test("Git object identities accept exact SHA-1 or SHA-256 widths without weakening evidence digests", async () => {
+  const sha1 = await makeInput();
+  sha1.build.git_sha = "a".repeat(40);
+  sha1.pairs[0].frozen_facts.base_sha = "b".repeat(40);
+  sha1.pairs[0].frozen_facts_digest = digest(stableJson(sha1.pairs[0].frozen_facts));
+  for (const arm of Object.values(sha1.pairs[0].arms)) arm.frozen_facts_digest = sha1.pairs[0].frozen_facts_digest;
+  assert.deepEqual(await validateBenchmarkInput(sha1), []);
+
+  for (const width of [39, 41, 63, 65]) {
+    const invalid = structuredClone(sha1);
+    invalid.build.git_sha = "a".repeat(width);
+    assert.match((await validateBenchmarkInput(invalid)).join("\n"), /git_sha|pattern/i);
+  }
+
+  const weakEvidenceDigest = structuredClone(sha1);
+  weakEvidenceDigest.protocol_digest = "a".repeat(40);
+  assert.match((await validateBenchmarkInput(weakEvidenceDigest)).join("\n"), /protocol_digest|pattern/i);
+});
+
+test("legacy evidence remains diagnostic and can never produce quality or release go", async () => {
+  const input = completeReleaseEvidence(await makeInput());
+  const result = summarizeBenchmark(input);
+  assert.equal(result.evidence_version, 1);
+  assert.equal(result.diagnostic_quality_pass, true);
+  assert.equal(result.gates.evidence_v2, false);
+  assert.equal(result.quality_go, false);
+  assert.equal(result.release_go, false);
+  assert.equal(result.decision, "no_go");
+});
+
+test("v2 requires bounded nodes sessions evidence usage and events for every arm", async () => {
+  const input = await makeV2Input();
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+  assert.equal(summarizeBenchmark(input).quality_go, true);
+
+  for (const field of ["nodes", "sessions", "evidence", "usage", "events"]) {
+    const missing = structuredClone(input);
+    delete missing.pairs[0].arms.A[field];
+    assert.match((await validateBenchmarkInput(missing)).join("\n"), new RegExp(field, "i"));
+  }
+
+  const unknown = structuredClone(input);
+  unknown.pairs[0].arms.B.nodes[0].untrusted_extension = true;
+  assert.match((await validateBenchmarkInput(unknown)).join("\n"), /unexpected additional property/i);
+
+  const oversized = structuredClone(input);
+  oversized.pairs[0].arms.B.nodes = Array.from({length: 9}, (_, index) => ({
+    ...oversized.pairs[0].arms.B.nodes[0],
+    node_id: `node-overflow-${index}`,
+    session_ref: `session-overflow-${index}`
+  }));
+  assert.match((await validateBenchmarkInput(oversized)).join("\n"), /maxItems|nodes/i);
+});
+
+test("v2 adaptive treatment proves a distinct-provider implementer and reviewer", async () => {
+  const input = await makeV2Input();
+  const pair = input.pairs.find(({pair_id: pairId}) => pairId === "pair-05");
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+
+  const missingReviewer = structuredClone(input);
+  missingReviewer.pairs[4].arms.B.nodes = missingReviewer.pairs[4].arms.B.nodes.filter(({role}) => role !== "reviewer");
+  assert.match((await validateBenchmarkInput(missingReviewer)).join("\n"), /adaptive|reviewer/i);
+
+  const sameProvider = structuredClone(input);
+  const implementer = sameProvider.pairs[4].arms.B.nodes.find(({role}) => role === "implementer");
+  const reviewer = sameProvider.pairs[4].arms.B.nodes.find(({role}) => role === "reviewer");
+  reviewer.provider = implementer.provider;
+  reviewer.provider_version = implementer.provider_version;
+  reviewer.model = implementer.model;
+  reviewer.attested_model = implementer.attested_model;
+  const session = sameProvider.pairs[4].arms.B.sessions.find(({session_ref: reference}) => reference === reviewer.session_ref);
+  session.provider = reviewer.provider;
+  session.provider_version = reviewer.provider_version;
+  session.model = reviewer.model;
+  const usage = sameProvider.pairs[4].arms.B.usage.find(({node_ref: reference}) => reference === reviewer.node_id);
+  usage.provider = reviewer.provider;
+  usage.model = reviewer.model;
+  assert.match((await validateBenchmarkInput(sameProvider)).join("\n"), /distinct|provider|reviewer/i);
+  assert.equal(pair.mode, "writer");
+});
+
+test("continuation control proves fresh exact-provider sessions and treatment keeps the exact frozen identity", async () => {
+  const input = await makeV2Input();
+  const control = input.pairs[0].arms.A;
+
+  const nonFresh = structuredClone(input);
+  nonFresh.pairs[0].arms.A.sessions[0].fresh = false;
+  nonFresh.pairs[0].arms.A.fresh_sessions = 1;
+  assert.match((await validateBenchmarkInput(nonFresh)).join("\n"), /fresh.*handoff|handoff.*fresh|continuation/i);
+
+  const mixedIdentity = structuredClone(input);
+  const auxiliary = mixedIdentity.pairs[0].arms.A.nodes[1];
+  auxiliary.provider = "grok";
+  auxiliary.provider_version = exactProviderVersion("grok");
+  auxiliary.model = exactModel("grok");
+  auxiliary.attested_model = exactModel("grok");
+  const session = mixedIdentity.pairs[0].arms.A.sessions.find(({session_ref: reference}) => reference === auxiliary.session_ref);
+  session.provider = auxiliary.provider;
+  session.provider_version = auxiliary.provider_version;
+  session.model = auxiliary.model;
+  const usage = mixedIdentity.pairs[0].arms.A.usage.find(({node_ref: reference}) => reference === auxiliary.node_id);
+  usage.provider = auxiliary.provider;
+  usage.model = auxiliary.model;
+  assert.match((await validateBenchmarkInput(mixedIdentity)).join("\n"), /frozen.*provider|exact.*model|continuation.*identity/i);
+
+  const duplicatedNativeSession = structuredClone(input);
+  duplicatedNativeSession.pairs[0].arms.A.sessions[1].session_digest = duplicatedNativeSession.pairs[0].arms.A.sessions[0].session_digest;
+  assert.match((await validateBenchmarkInput(duplicatedNativeSession)).join("\n"), /duplicate.*session.*digest|distinct.*session/i);
+
+  const reusedAcrossArms = structuredClone(input);
+  reusedAcrossArms.pairs[0].arms.B.sessions[0].session_digest = reusedAcrossArms.pairs[0].arms.A.sessions[0].session_digest;
+  assert.match((await validateBenchmarkInput(reusedAcrossArms)).join("\n"), /reuse.*session|duplicate.*session.*digest|across.*arm/i);
+  assert.equal(control.sessions.every(({fresh}) => fresh), true);
+});
+
+test("pair-09 proves blind independent first round cross-review and adjudication", async () => {
+  const input = await makeV2Input();
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+
+  const leakedBlindRound = structuredClone(input);
+  leakedBlindRound.pairs[8].arms.B.nodes.find(({blind_round: round}) => round === 1).peer_output_visible = true;
+  assert.match((await validateBenchmarkInput(leakedBlindRound)).join("\n"), /blind|peer|round/i);
+
+  const noCrossReview = structuredClone(input);
+  noCrossReview.pairs[8].arms.B.nodes = noCrossReview.pairs[8].arms.B.nodes.filter(({blind_round: round}) => round !== 2);
+  assert.match((await validateBenchmarkInput(noCrossReview)).join("\n"), /cross|review|round/i);
+
+  const noAdjudication = structuredClone(input);
+  noAdjudication.pairs[8].arms.B.evidence.adjudication_digest = null;
+  assert.match((await validateBenchmarkInput(noAdjudication)).join("\n"), /adjudication/i);
+
+  const mismatchedAdjudication = structuredClone(input);
+  mismatchedAdjudication.pairs[8].arms.B.evidence.adjudication_digest = sha("0");
+  assert.match((await validateBenchmarkInput(mismatchedAdjudication)).join("\n"), /adjudication.*(same|match|bind)|arms.*adjudication/i);
+
+  const overlappingRounds = structuredClone(input);
+  const treatment = overlappingRounds.pairs[8].arms.B;
+  const roundOneTerminal = Math.max(...treatment.nodes.filter(({blind_round: round}) => round === 1).map(({terminal_ms: terminal}) => terminal));
+  const roundTwo = treatment.nodes.find(({blind_round: round}) => round === 2);
+  roundTwo.dispatch_ready_ms = roundOneTerminal;
+  treatment.sessions.find(({session_ref: reference}) => reference === roundTwo.session_ref).started_ms = roundOneTerminal;
+  assert.match((await validateBenchmarkInput(overlappingRounds)).join("\n"), /round.*(order|overlap|terminal|dispatch)|blind.*cross/i);
+});
+
+test("v2 derives arm aggregates and measured cost from node session and usage evidence", async () => {
+  const input = await makeV2Input();
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+  const mutations = [
+    (value) => { value.pairs[4].arms.B.turns += 1; },
+    (value) => { value.pairs[4].arms.B.fresh_sessions += 1; },
+    (value) => { value.pairs[4].arms.B.route_digest = sha("0"); },
+    (value) => { value.pairs[4].arms.B.provider = "claude"; },
+    (value) => { value.pairs[4].arms.B.cost.value += 1; },
+    (value) => { value.pairs[4].arms.B.usage[0].model = "drifted-model"; },
+    (value) => { for (const usage of value.pairs[4].arms.B.usage) { usage.metric_name = ""; usage.unit = ""; } value.pairs[4].arms.B.cost.unit = ""; },
+    (value) => { value.pairs[4].arms.B.usage[0].before = 100; value.pairs[4].arms.B.usage[0].after = 99; value.pairs[4].arms.B.usage[0].value = 0; value.pairs[4].arms.B.cost.value = value.pairs[4].arms.B.usage.reduce((sum, usage) => sum + usage.value, 0); },
+    (value) => { value.pairs[4].arms.B.sessions[0].started_ms = value.pairs[4].arms.B.nodes[0].dispatch_ready_ms + 1; },
+    (value) => { value.pairs[4].arms.B.sessions[0].continuable = true; }
+  ];
+  for (const mutate of mutations) {
+    const changed = structuredClone(input);
+    mutate(changed);
+    assert.match((await validateBenchmarkInput(changed)).join("\n"), /aggregate|primary|usage|session|terminal|continuable|route|cost|provider/i);
+  }
+});
+
+test("v2 contribution counts come from accepted node evidence rather than the arm facade", async () => {
+  const input = await makeV2Input();
+  const initial = summarizeBenchmark(input);
+  assert.ok(initial.quality.accepted_provider_contributions.claude >= 2);
+  assert.ok(initial.quality.accepted_provider_contributions.grok >= 2);
+
+  for (const pair of input.pairs) {
+    for (const node of pair.arms.B.nodes) {
+      if (node.provider === "grok") node.accepted_contribution = false;
+    }
+  }
+  const result = summarizeBenchmark(input);
+  assert.equal(result.quality.accepted_provider_contributions.grok, 0);
+  assert.equal(result.gates.provider_contributions, false);
+});
+
+test("an accepted terminal arm can bind an honest stop trigger without a fabricated failure", async () => {
+  const input = await makeV2Input();
+  const pair = input.pairs[2];
+  const receipt = structuredClone(pair.arms.B);
+  const triggerEvent = benchmarkEvent("stop_gate_triggered", pair, "B");
+  receipt.events.push(triggerEvent);
+  input.pairs = input.pairs.slice(0, 2);
+  input.stop_state = {
+    triggered: true,
+    reason: "cost_amplification",
+    stopped_at_pair: pair.pair_id,
+    stopped_case_digest: pair.case_digest,
+    stopped_frozen_facts: structuredClone(pair.frozen_facts),
+    stopped_frozen_facts_digest: pair.frozen_facts_digest,
+    failed_arm: null,
+    failed_receipt: null,
+    failure_receipt_digest: null,
+    trigger_arm: `${pair.pair_id}:B`,
+    trigger_receipt: receipt,
+    trigger_receipt_digest: digest(stableJson(receipt)),
+    trigger_event_digest: triggerEvent.evidence_digest,
+    unrun_arms: ["pair-03:A", "pair-04:A", "pair-04:B"]
+  };
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+  assert.equal(summarizeBenchmark(input).decision, "stopped");
+
+  const wrongWorkflow = structuredClone(input);
+  wrongWorkflow.stop_state.trigger_receipt.workflow = "v05_adaptive_team";
+  wrongWorkflow.stop_state.trigger_receipt_digest = digest(stableJson(wrongWorkflow.stop_state.trigger_receipt));
+  assert.match((await validateBenchmarkInput(wrongWorkflow)).join("\n"), /workflow.*frozen|frozen.*workflow|continuation.*workflow/i);
+
+  const wrongFrozenModel = structuredClone(input);
+  const wrongModel = "claude-different-model";
+  const wrongReceipt = wrongFrozenModel.stop_state.trigger_receipt;
+  wrongReceipt.model = wrongModel;
+  wrongReceipt.attested_model = wrongModel;
+  for (const node of wrongReceipt.nodes) { node.model = wrongModel; node.attested_model = wrongModel; }
+  for (const session of wrongReceipt.sessions) session.model = wrongModel;
+  for (const usage of wrongReceipt.usage) usage.model = wrongModel;
+  wrongFrozenModel.stop_state.trigger_receipt_digest = digest(stableJson(wrongReceipt));
+  assert.match((await validateBenchmarkInput(wrongFrozenModel)).join("\n"), /frozen.*model|model.*frozen|continuation.*identity/i);
+
+  const launderedForeignStop = structuredClone(input);
+  const foreignEvent = benchmarkEvent("stop_gate_triggered", launderedForeignStop.pairs[0], "B");
+  foreignEvent.evidence_digest = launderedForeignStop.stop_state.trigger_event_digest;
+  launderedForeignStop.pairs[0].arms.B.events.push(foreignEvent);
+  assert.match((await validateBenchmarkInput(launderedForeignStop)).join("\n"), /stop.*event.*(arm|receipt|trigger)|orphan|foreign/i);
+
+  input.stop_state.trigger_receipt_digest = sha("0");
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /trigger.*digest|bind/i);
+
+  input.stop_state.trigger_receipt_digest = digest(stableJson(receipt));
+  input.stop_state.trigger_event_digest = sha("0");
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /trigger.*event|event.*digest|bind/i);
+
+  input.stop_state.trigger_event_digest = triggerEvent.evidence_digest;
+  input.stop_state.unrun_arms = ["pair-04:A", "pair-04:B"];
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /first arm|second arm|unrun/i);
+});
+
+test("a v2 failed stop receipt cannot discard its bounded operation evidence", async () => {
+  const input = await makeV2Input();
+  const stoppedPair = structuredClone(input.pairs[0]);
+  const firstArm = stoppedPair.arm_order[0];
+  const secondArm = stoppedPair.arm_order[1];
+  const failed = failReceipt(stoppedPair.arms[firstArm]);
+  const primary = failed.nodes.find(({primary: isPrimary}) => isPrimary);
+  primary.terminal_state = "failed";
+  primary.accepted_contribution = false;
+  input.pairs = [];
+  bindStop(input, stoppedPair, firstArm, [`${stoppedPair.pair_id}:${secondArm}`]);
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+
+  const wrongFrozenIdentity = structuredClone(input);
+  const auxiliary = wrongFrozenIdentity.stop_state.failed_receipt.nodes[1];
+  auxiliary.provider = "grok";
+  auxiliary.provider_version = exactProviderVersion("grok");
+  auxiliary.model = exactModel("grok");
+  auxiliary.attested_model = exactModel("grok");
+  const session = wrongFrozenIdentity.stop_state.failed_receipt.sessions.find(({session_ref: reference}) => reference === auxiliary.session_ref);
+  session.provider = auxiliary.provider;
+  session.provider_version = auxiliary.provider_version;
+  session.model = auxiliary.model;
+  const usage = wrongFrozenIdentity.stop_state.failed_receipt.usage.find(({node_ref: reference}) => reference === auxiliary.node_id);
+  usage.provider = auxiliary.provider;
+  usage.model = auxiliary.model;
+  wrongFrozenIdentity.stop_state.failure_receipt_digest = digest(stableJson(wrongFrozenIdentity.stop_state.failed_receipt));
+  assert.match((await validateBenchmarkInput(wrongFrozenIdentity)).join("\n"), /frozen.*provider|exact.*model|continuation.*identity/i);
+
+  for (const field of ["nodes", "sessions", "evidence", "usage", "events"]) delete input.stop_state.failed_receipt[field];
+  input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /v2.*(nodes|sessions|evidence|usage|events)|missing.*(nodes|sessions|evidence|usage|events)/i);
+});
+
+test("a standalone adaptive stop receipt preserves the null continuation-model frozen fact", async () => {
+  const input = await makeV2Input();
+  const pair = input.pairs[5];
+  const receipt = structuredClone(pair.arms.B);
+  const triggerEvent = benchmarkEvent("stop_gate_triggered", pair, "B");
+  receipt.events.push(triggerEvent);
+  input.pairs = input.pairs.slice(0, 5);
+  input.stop_state = {
+    triggered: true,
+    reason: "quota_exhausted",
+    stopped_at_pair: pair.pair_id,
+    stopped_case_digest: pair.case_digest,
+    stopped_frozen_facts: structuredClone(pair.frozen_facts),
+    stopped_frozen_facts_digest: pair.frozen_facts_digest,
+    failed_arm: null,
+    failed_receipt: null,
+    failure_receipt_digest: null,
+    trigger_arm: `${pair.pair_id}:B`,
+    trigger_receipt: receipt,
+    trigger_receipt_digest: digest(stableJson(receipt)),
+    trigger_event_digest: triggerEvent.evidence_digest,
+    unrun_arms: [`${pair.pair_id}:A`]
+  };
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+
+  input.stop_state.stopped_frozen_facts.continuation_model = "grok-arbitrary-model";
+  input.stop_state.stopped_frozen_facts_digest = digest(stableJson(input.stop_state.stopped_frozen_facts));
+  input.stop_state.trigger_receipt.frozen_facts_digest = input.stop_state.stopped_frozen_facts_digest;
+  input.stop_state.trigger_receipt_digest = digest(stableJson(input.stop_state.trigger_receipt));
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /continuation_model|continuation model|adaptive.*null/i);
+});
+
+test("nested v2 evidence remains bounded sanitized and digest-bound", async () => {
+  const input = await makeV2Input();
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+  const sensitive = structuredClone(input);
+  sensitive.pairs[0].arms.B.sessions[0].protocol = "PASSWORD=prohibited-nested-value";
+  const errors = await validateBenchmarkInput(sensitive);
+  assert.match(errors.join("\n"), /sensitive value shape/i);
+  assert.doesNotMatch(errors.join("\n"), /prohibited-nested-value/);
+
+  const tampered = structuredClone(input);
+  tampered.pairs[0].arms.B.evidence.catalog_digest = sha("0");
+  assert.match((await validateBenchmarkInput(tampered)).join("\n"), /catalog.*frozen|evidence/i);
+
+  const tamperedResult = structuredClone(input);
+  tamperedResult.pairs[0].arms.B.evidence.result_artifact_digest = sha("0");
+  assert.match((await validateBenchmarkInput(tamperedResult)).join("\n"), /result.*aggregate|result.*node|artifact.*result/i);
+
+  const duplicate = structuredClone(input);
+  duplicate.pairs[0].arms.B.nodes.push(structuredClone(duplicate.pairs[0].arms.B.nodes[0]));
+  assert.match((await validateBenchmarkInput(duplicate)).join("\n"), /duplicate|node/i);
+});
+
+test("full release requires v2 TTVR measured cost quota update host artifact Day-7 activation contribution and identity gates", async () => {
+  const input = completeReleaseEvidence(await makeV2Input());
+  const passing = summarizeBenchmark(input);
+  assert.equal(passing.quality_go, true);
+  assert.equal(passing.release_go, true);
+  assert.equal(passing.decision, "release_go");
+
+  const mutations = [
+    ["canonical_ttvr", (value) => { for (const pair of value.pairs.filter(({arm_order: order}) => order === "AB")) { const duration = pair.arms.A.terminal_ms - pair.arms.A.dispatch_ready_ms; pair.arms.B.terminal_ms = pair.arms.B.dispatch_ready_ms + duration; for (const node of pair.arms.B.nodes.filter(({blind_round: round}) => round === 0)) { node.terminal_ms = pair.arms.B.terminal_ms; pair.arms.B.sessions.find(({session_ref: reference}) => reference === node.session_ref).terminal_ms = pair.arms.B.terminal_ms; } } }],
+    ["measured_cost", (value) => { const arm = value.pairs[0].arms.B; arm.cost = {class: "proxy_only", unit: "bounded_bytes", value: 384, comparable: true}; for (const usage of arm.usage) { usage.class = "proxy_only"; usage.metric_name = null; usage.unit = "bounded_bytes"; usage.attribution = "proxy"; usage.value = usage.result_bytes + usage.context_bytes; } arm.cost.value = arm.usage.reduce((sum, usage) => sum + usage.value, 0); }],
+    ["quota_lifecycle", (value) => { value.pairs[7].arms.B.events = value.pairs[7].arms.B.events.filter(({kind}) => kind !== "quota_reset_reentered"); }],
+    ["actual_updates", (value) => { value.pairs[4].arms.B.events = []; }],
+    ["host_restart", (value) => { value.pairs[7].arms.B.events = value.pairs[7].arms.B.events.filter(({kind}) => kind !== "host_restart_reported"); }],
+    ["artifact_amplification", (value) => { value.pairs[4].arms.B.artifacts.after_bytes = 3_000_000; }],
+    ["defect_window", (value) => { value.defect_observation.status = "pending"; }],
+    ["actual_activation", (value) => { value.activation_gate = {status: "not_run", receipt_digest: null}; }],
+    ["provider_contributions", (value) => { for (const pair of value.pairs) for (const node of pair.arms.B.nodes) if (node.provider === "grok") node.accepted_contribution = false; }]
+  ];
+  for (const [gate, mutate] of mutations) {
+    const changed = structuredClone(input);
+    mutate(changed);
+    const result = summarizeBenchmark(changed);
+    assert.equal(result.release_go, false, gate);
+    assert.equal(result.gates[gate], false, gate);
+  }
+
+  const reorderedQuota = structuredClone(input);
+  const quotaEvents = reorderedQuota.pairs[7].arms.B.events;
+  quotaEvents.find(({kind}) => kind === "quota_low_excluded").occurred_ms += 10;
+  assert.equal(summarizeBenchmark(reorderedQuota).gates.quota_lifecycle, false);
+
+  const splitQuota = structuredClone(input);
+  const treatmentEvents = splitQuota.pairs[7].arms.B.events;
+  const resetIndex = treatmentEvents.findIndex(({kind}) => kind === "quota_reset_reentered");
+  const [reset] = treatmentEvents.splice(resetIndex, 1);
+  reset.occurred_ms = splitQuota.pairs[7].arms.A.dispatch_ready_ms + 1;
+  splitQuota.pairs[7].arms.A.events.push(reset);
+  assert.equal(summarizeBenchmark(splitQuota).gates.quota_lifecycle, false);
+
+  const driftedLifecycle = structuredClone(input);
+  driftedLifecycle.pairs[7].arms.B.events.find(({kind}) => kind === "quota_reset_reentered").lifecycle_digest = sha("0");
+  assert.equal(summarizeBenchmark(driftedLifecycle).gates.quota_lifecycle, false);
+
+  const drifted = structuredClone(input);
+  drifted.pairs[0].arms.B.nodes[0].attested_model = "drifted-model";
+  assert.match((await validateBenchmarkInput(drifted)).join("\n"), /attestation drift|primary node/i);
+  assert.throws(() => summarizeBenchmark(drifted), /invalid benchmark input/i);
+});
+
+test("simulated updates remain diagnostic and never satisfy actual update or activation gates", async () => {
+  const input = completeReleaseEvidence(await makeV2Input());
+  input.pairs[4].arms.B.events = [benchmarkEvent("update_simulation", input.pairs[4], "B", {actual: false})];
+  const result = summarizeBenchmark(input);
+  assert.equal(result.gates.actual_updates, false);
+  assert.equal(result.release_go, false);
+  assert.equal(result.activation_gate.status, "passed", "top-level activation alone is insufficient");
+});
+
+test("an actual stop event cannot be orphaned from the top-level stop receipt", async () => {
+  const input = completeReleaseEvidence(await makeV2Input());
+  input.pairs[0].arms.B.events.push(benchmarkEvent("stop_gate_triggered", input.pairs[0], "B"));
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /stop.*event.*(receipt|state|trigger)|orphan/i);
 });
