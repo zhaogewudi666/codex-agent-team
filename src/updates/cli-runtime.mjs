@@ -172,13 +172,13 @@ export function createProductionUpdateComposition({
           users: 0,
           release,
           ready: coordinator.assertFreshIdentity(provider),
-          tail: null
+          tail: Promise.resolve()
         };
-        group.tail = group.ready;
         probeGroups.set(provider, group);
       }
       group.users += 1;
-      const operation = group.tail.then(() => callback());
+      const predecessor = group.tail;
+      const operation = group.ready.then(() => predecessor).then(() => callback());
       group.tail = operation.catch(() => {});
       try {
         return await operation;

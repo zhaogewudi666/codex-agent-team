@@ -211,3 +211,25 @@ test("one routed resolution shares the configured provider probe across model an
   assert.equal(decision.selected.provider, "claude-code");
   assert.equal(decision.selected.quota_state, "available");
 });
+
+test("shared provider probes all inherit one exact identity failure", async () => {
+  let callbacks = 0;
+  const composition = createProductionUpdateComposition({
+    providerDefinitions: {"claude-code": {executablePath: "/exact/claude"}},
+    registryFactory: () => ({inspect: async () => {
+      const error = new Error("Provider identity drifted.");
+      error.code = "identity_drift";
+      throw error;
+    }}),
+    store: createMemoryActivationStore()
+  });
+
+  const outcomes = await Promise.allSettled([
+    composition.withProviderProbe("claude-code", async () => { callbacks += 1; }),
+    composition.withProviderProbe("claude-code", async () => { callbacks += 1; })
+  ]);
+
+  assert.deepEqual(outcomes.map((outcome) => outcome.status), ["rejected", "rejected"]);
+  assert.deepEqual(outcomes.map((outcome) => outcome.reason.code), ["identity_drift", "identity_drift"]);
+  assert.equal(callbacks, 0);
+});
