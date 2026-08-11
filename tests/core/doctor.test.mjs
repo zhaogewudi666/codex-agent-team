@@ -60,3 +60,38 @@ test("standalone doctor reports source identity without fabricating active-proce
   assert.ok(report.checks.some((check) => check.id === "source-build" && check.ok));
   assert.ok(!report.checks.some((check) => check.id === "active-build"));
 });
+
+test("native doctor requires two-turn proof, dynamic send, and zero inherited MCP independently", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-doctor-"));
+  await mkdir(join(root, ".codex-plugin"), {recursive: true});
+  await writeFile(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({name: "codex-agent-team", version: "0.5.0"}));
+  await writeFile(join(root, ".mcp.json"), JSON.stringify({mcpServers: {team: {command: "node", args: ["./src/mcp/server.mjs"]}}}));
+  const build = {version: "0.5.0", commit: "same", digest: "a".repeat(64)};
+  const proven = {
+    healthy: true,
+    inherited_mcp_count: 0,
+    capabilities: {continuations: ["poll", "restart-with-handoff", "send"]},
+    health_evidence: {native_canary: "passed", continuation_canary: "passed"}
+  };
+  const oneShotOnly = {
+    healthy: true,
+    inherited_mcp_count: 0,
+    capabilities: {continuations: ["poll", "restart-with-handoff"]},
+    health_evidence: {native_canary: "passed", continuation_canary: "failed"}
+  };
+  const doctor = createDoctor({
+    root,
+    expectedBuild: build,
+    activeBuild: async () => build,
+    runCommand: async () => ({exitCode: 0, stdout: "ok", stderr: ""}),
+    providers: {
+      claude: {health: async () => proven},
+      grok: {health: async () => oneShotOnly}
+    }
+  });
+
+  const report = await doctor.run({native: true});
+  assert.equal(report.healthy, false);
+  assert.equal(report.checks.find((check) => check.id === "claude-provider").ok, true);
+  assert.equal(report.checks.find((check) => check.id === "grok-provider").ok, false);
+});

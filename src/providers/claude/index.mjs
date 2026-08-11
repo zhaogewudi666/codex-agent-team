@@ -28,7 +28,7 @@ import {
 } from "./invocation.mjs";
 import { planSpawn } from "./request.mjs";
 import { ClaudeSession } from "./session.mjs";
-import { createNativeCanaryFixture } from "../../shared/native-canary.mjs";
+import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture} from "../../shared/native-canary.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {computePacketDigest, resolvePacketRuntimeLimits, resolveTurnPolicy} from "../../contract/index.mjs";
 import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
@@ -36,6 +36,9 @@ import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/pro
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
 const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
+const NATIVE_CONTINUATION_MARKER = "CODEX_AGENT_TEAM_CLAUDE_CONTINUATION_OK";
+const ONE_SHOT_CONTINUATIONS = Object.freeze(["poll", "restart-with-handoff"]);
+const PROVEN_CONTINUATIONS = Object.freeze([...ONE_SHOT_CONTINUATIONS, "send"]);
 const ROUTE_CAPABILITIES = Object.freeze({
   operations: Object.freeze(["readonly", "worker", "ask", "review", "challenge"]),
   model_policy: "packet-exact",
@@ -45,6 +48,11 @@ const ROUTE_CAPABILITIES = Object.freeze({
     enabled: Object.freeze(["autocompact", "include-partial-messages", "forward-subagent-text", "prompt-suggestions=false"]),
     excluded: Object.freeze(["bare", "background", "json-schema", "ultrareview"])
   })
+});
+
+const routeCapabilities = (continuationProven = false) => Object.freeze({
+  ...ROUTE_CAPABILITIES,
+  continuations: continuationProven ? PROVEN_CONTINUATIONS : ONE_SHOT_CONTINUATIONS
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -178,10 +186,11 @@ export function createClaudeProvider(options = {}) {
       inherited_mcp_count: 0,
       injected_mcp_servers: [WORKER_REPO_MCP_NAME],
       candidate_kind: "external-provider",
-      capabilities: ROUTE_CAPABILITIES,
+      capabilities: routeCapabilities(),
       health_evidence: {
         cli_probe: "failed",
         native_canary: native ? "failed" : "not_requested",
+        continuation_canary: native ? "failed" : "not_requested",
         proven_operations: []
       },
       error: null
@@ -330,21 +339,40 @@ export function createClaudeProvider(options = {}) {
     try {
       fixture = configuredNativeCanaryCwd === null ? await createNativeCanaryFixture("codex-agent-team-claude-") : null;
       const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
+      const configuredCanaryDigest = fixture === null ? await captureDirectoryDigest(nativeCanaryCwd) : null;
+      const canaryUnchanged = async () => fixture
+        ? fixture.verifyUnchanged()
+        : (await captureDirectoryDigest(nativeCanaryCwd)) === configuredCanaryDigest;
       started = await spawn({
         operation: "readonly",
-        packet: buildNativeCanaryPacket({cwd: nativeCanaryCwd, model: canaryModel, timeoutSeconds: nativeTimeoutSeconds})
+        packet: buildNativeContinuationCanaryPacket({
+          provider: PROVIDER_NAME,
+          model: canaryModel,
+          cwd: nativeCanaryCwd,
+          timeoutSeconds: nativeTimeoutSeconds,
+          firstMarker: NATIVE_CANARY_MARKER,
+          secondMarker: NATIVE_CONTINUATION_MARKER
+        })
       });
       const deadline = clock.now() + nativeTimeoutSeconds * 1000;
       let snapshot = started;
-      while (!snapshot.terminal && clock.now() < deadline) {
+      while (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input" && clock.now() < deadline) {
         await new Promise((resolve) => clock.setTimeout(resolve, 25));
         snapshot = await poll({session_id: started.session_id});
       }
-      if (!snapshot.terminal) {
+      if (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input") {
         snapshot = await cancel({session_id: started.session_id});
       }
       result.native_canary = snapshot;
-      if (snapshot.status !== "completed" || snapshot.response?.trim() !== NATIVE_CANARY_MARKER) {
+      const exactAttestation = snapshot.attestation?.provider === PROVIDER_NAME
+        && snapshot.attestation?.provider_version === providerVersion
+        && snapshot.attestation?.model === canaryModel
+        && snapshot.attestation?.protocol === PROTOCOL
+        && snapshot.attestation?.inherited_mcp_count === 0;
+      if (snapshot.status !== "running"
+        || snapshot.turn?.state !== "awaiting_input"
+        || snapshot.response?.trim() !== NATIVE_CANARY_MARKER
+        || !exactAttestation) {
         result.error = snapshot.error ?? buildErrorPayload({
           errorClass: snapshot.status === "cancelled" ? "timeout" : "provider",
           operation: "readonly",
@@ -356,7 +384,7 @@ export function createClaudeProvider(options = {}) {
         });
         return result;
       }
-      if (fixture && !(await fixture.verifyUnchanged())) {
+      if (!(await canaryUnchanged())) {
         result.error = buildErrorPayload({
           errorClass: "path_boundary",
           operation: "readonly",
@@ -371,6 +399,59 @@ export function createClaudeProvider(options = {}) {
       result.health_evidence.native_canary = "passed";
       result.health_evidence.proven_operations = ["readonly"];
       result.healthy = true;
+
+      try {
+        snapshot = await send({
+          session_id: started.session_id,
+          message: `Read no files. Reply with exactly ${NATIVE_CONTINUATION_MARKER}.`
+        });
+        while (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input" && clock.now() < deadline) {
+          await new Promise((resolve) => clock.setTimeout(resolve, 25));
+          snapshot = await poll({session_id: started.session_id});
+        }
+        if (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input") {
+          snapshot = await cancel({session_id: started.session_id});
+        }
+        result.continuation_canary = snapshot;
+        const unchanged = await canaryUnchanged();
+        const sameSession = snapshot.session_id === result.native_canary.session_id;
+        if (snapshot.status !== "running"
+          || snapshot.turn?.state !== "awaiting_input"
+          || snapshot.response?.trim() !== NATIVE_CONTINUATION_MARKER
+          || !sameSession
+          || !unchanged) {
+          result.continuation_error = snapshot.error ?? buildErrorPayload({
+            errorClass: unchanged ? "provider" : "path_boundary",
+            operation: "readonly",
+            method: "health",
+            providerErrorCode: unchanged ? "native_continuation_canary_failed" : "native_canary_mutated_fixture",
+            safeParameterKeys: ["nativeModel", "nativeCanaryCwd"],
+            remediation: "Do not advertise send until the exact native model completes two read-only turns on one unchanged session.",
+            message: "The native Claude Code continuation canary did not prove same-session send."
+          });
+          return result;
+        }
+        await close({session_id: started.session_id});
+        result.health_evidence.continuation_canary = "passed";
+        result.capabilities = routeCapabilities(true);
+        result.continuation_proof = Object.freeze({
+          provider: PROVIDER_NAME,
+          provider_version: snapshot.attestation.provider_version,
+          model: snapshot.attestation.model,
+          protocol: snapshot.attestation.protocol,
+          same_session_send: true
+        });
+      } catch (error) {
+        result.continuation_error = error?.payload ?? buildErrorPayload({
+          errorClass: error?.class && typeof error.class === "string" ? error.class : "provider",
+          operation: "readonly",
+          method: "health",
+          providerErrorCode: "native_continuation_canary_failed",
+          safeParameterKeys: ["nativeModel", "nativeCanaryCwd"],
+          remediation: "Do not advertise send until the exact native model completes two read-only turns on one unchanged session.",
+          message: "The native Claude Code continuation canary failed."
+        });
+      }
       return result;
     } catch (error) {
       result.error = error?.payload ?? buildErrorPayload({
@@ -743,42 +824,4 @@ export function createClaudeProvider(options = {}) {
   }
 
   return Object.freeze({ cancel, close, health, list, poll, send, spawn });
-}
-
-function buildNativeCanaryPacket({cwd, model, timeoutSeconds}) {
-  return {
-    packet_version: 1,
-    task_id: "claude-native-health-canary",
-    task_level: "L1",
-    mode: "SOLVE",
-    objective: `Read no files. Reply with exactly ${NATIVE_CANARY_MARKER}.`,
-    non_goals: ["Do not inspect or modify repository files."],
-    repository: {cwd, worktree: null, base_ref: "native-canary", base_sha: "0".repeat(40)},
-    ownership: {owned_paths: [], frozen_paths: [], forbidden_paths: ["**"], core_seams: []},
-    interfaces: {summary: "Native read-only provider health canary.", digest: "0".repeat(64)},
-    worker_grants: {
-      allow_read: true,
-      allow_file_edits: false,
-      allow_local_commit: false,
-      allow_merge: false,
-      allow_push: false,
-      allow_publish: false,
-      allow_deploy: false
-    },
-    environment: {
-      provider: PROVIDER_NAME,
-      model,
-      operation: "readonly",
-      bootstrap_commands: [],
-      network_required: true
-    },
-    budget: {timeout_seconds: timeoutSeconds, continuation: "poll"},
-    acceptance: {
-      commands: [],
-      expected_behavior: [`Return exactly ${NATIVE_CANARY_MARKER}.`],
-      diff_constraints: ["No files change."]
-    },
-    forbidden_actions: ["read files", "edit files", "commit", "merge", "push", "publish", "deploy", "credential changes"],
-    output: {required_statuses: ["DONE", "ABORTED"], require_verification_evidence: true}
-  };
 }

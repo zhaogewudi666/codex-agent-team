@@ -98,7 +98,14 @@ export function createDoctor({
       for (const [name, provider] of Object.entries(providers)) {
         try {
           const health = await provider.health({native});
-          const ok = health?.healthy === true && health?.inherited_mcp_count === 0;
+          const oneShotHealthy = health?.healthy === true && health?.inherited_mcp_count === 0;
+          const nativeContinuationProven = native !== true || (
+            health?.health_evidence?.native_canary === "passed"
+            && health?.health_evidence?.continuation_canary === "passed"
+            && Array.isArray(health?.capabilities?.continuations)
+            && health.capabilities.continuations.includes("send")
+          );
+          const ok = oneShotHealthy && nativeContinuationProven;
           checks.push(result(
             `${name}-provider`,
             ok,

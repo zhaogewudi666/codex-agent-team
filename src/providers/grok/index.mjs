@@ -8,7 +8,7 @@ import {promisify} from "node:util";
 import {computePacketDigest, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, resolveTurnPolicy, validateTaskPacket} from "../../contract/index.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
-import {createNativeCanaryFixture} from "../../shared/native-canary.mjs";
+import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture} from "../../shared/native-canary.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {acpRepoMcpServers, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
@@ -21,6 +21,16 @@ const ROUTE_CAPABILITIES = Object.freeze({
   model_policy: "packet-exact",
   version_policy: "detected-no-exact-pin",
   repo_tools: Object.freeze(["search", "test", "lint", "build", "diff", "typecheck"])
+});
+const ONE_SHOT_CONTINUATIONS = Object.freeze(["poll", "restart-with-handoff"]);
+const PROVEN_CONTINUATIONS = Object.freeze([...ONE_SHOT_CONTINUATIONS, "send"]);
+const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_GROK_OK";
+const NATIVE_CONTINUATION_MARKER = "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK";
+const NATIVE_CANARY_PERMIT = Symbol("grok-native-continuation-canary");
+
+const routeCapabilities = (continuationProven = false) => Object.freeze({
+  ...ROUTE_CAPABILITIES,
+  continuations: continuationProven ? PROVEN_CONTINUATIONS : ONE_SHOT_CONTINUATIONS
 });
 const SECRET_KEYS = "authorization|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|refresh[-_ ]?token|password|cookie|token";
 const SECRET_PATTERN = new RegExp(`(${SECRET_KEYS})(\\s*["']?\\s*[:=]\\s*["']?)[^\\s,"';}]+`, "gi");
@@ -1398,10 +1408,12 @@ export function createGrokProvider(options = {}) {
   const nativeContinuationProofFactory = typeof options.nativeContinuationProof === "function"
     ? options.nativeContinuationProof
     : null;
+  const privateNativeCanaryPermit = Object.freeze({provider: PROVIDER});
   const clock = options.clock || DEFAULT_CLOCK;
   const sessions = new Map();
   const released = new Set();
   let providerVersion = options.providerVersion || "unknown";
+  let provenNativeContinuation = null;
   let shutdownLatched = false;
   let shutdownPromise = null;
 
@@ -1417,14 +1429,31 @@ export function createGrokProvider(options = {}) {
     if (shutdownLatched) throw adapterShutdownError();
   }
 
-  async function resolveNativeContinuationProof(session) {
-    if (nativeContinuationProofFactory === null || !session.turnPolicy.allow_same_session_send) return null;
-    const candidate = await nativeContinuationProofFactory({
-      provider: PROVIDER,
-      provider_version: session.providerVersion,
-      model: session.model,
-      protocol: PROTOCOL
-    });
+  async function resolveNativeContinuationProof(session, request) {
+    if (!session.turnPolicy.allow_same_session_send) return null;
+    const cachedProofMatches = provenNativeContinuation?.provider === PROVIDER
+      && provenNativeContinuation?.provider_version === session.providerVersion
+      && provenNativeContinuation?.model === session.model
+      && provenNativeContinuation?.protocol === PROTOCOL
+      && provenNativeContinuation?.same_session_send === true;
+    const candidate = request?.[NATIVE_CANARY_PERMIT] === privateNativeCanaryPermit
+      ? {
+          provider: PROVIDER,
+          provider_version: session.providerVersion,
+          model: session.model,
+          protocol: PROTOCOL,
+          same_session_send: true
+        }
+      : cachedProofMatches
+        ? provenNativeContinuation
+        : nativeContinuationProofFactory === null
+          ? null
+        : await nativeContinuationProofFactory({
+            provider: PROVIDER,
+            provider_version: session.providerVersion,
+            model: session.model,
+            protocol: PROTOCOL
+          });
     if (!candidate || typeof candidate !== "object") return null;
     if (candidate.provider !== PROVIDER
       || candidate.provider_version !== session.providerVersion
@@ -1539,6 +1568,7 @@ export function createGrokProvider(options = {}) {
       const healthEvidence = {
         cli_probe: "failed",
         native_canary: native ? "failed" : "not_requested",
+        continuation_canary: native ? "failed" : "not_requested",
         proven_operations: []
       };
       try {
@@ -1554,38 +1584,97 @@ export function createGrokProvider(options = {}) {
           inherited_mcp_count: 0,
           injected_mcp_servers: [WORKER_REPO_MCP_NAME],
           candidate_kind: "external-provider",
-          capabilities: ROUTE_CAPABILITIES,
+          capabilities: routeCapabilities(),
           health_evidence: healthEvidence
         };
         if (native) {
+          // A fresh explicit native canary supersedes any older mutable proof.
+          provenNativeContinuation = null;
           fixture = configuredNativeCanaryCwd === null ? await createNativeCanaryFixture("codex-agent-team-grok-") : null;
           const nativeCanaryCwd = fixture?.cwd || configuredNativeCanaryCwd;
+          const configuredCanaryDigest = fixture === null ? await captureDirectoryDigest(nativeCanaryCwd) : null;
+          const canaryUnchanged = async () => fixture
+            ? fixture.verifyUnchanged()
+            : (await captureDirectoryDigest(nativeCanaryCwd)) === configuredCanaryDigest;
           started = await provider.spawn({
+            [NATIVE_CANARY_PERMIT]: privateNativeCanaryPermit,
             operation: "readonly",
-            task: "Read no files. Reply with exactly CODEX_AGENT_TEAM_GROK_OK.",
-            cwd: nativeCanaryCwd,
-            model: configuredModel,
-            timeout_seconds: nativeTimeoutSeconds
+            packet: buildNativeContinuationCanaryPacket({
+              provider: PROVIDER,
+              model: configuredModel,
+              cwd: nativeCanaryCwd,
+              timeoutSeconds: nativeTimeoutSeconds,
+              firstMarker: NATIVE_CANARY_MARKER,
+              secondMarker: NATIVE_CONTINUATION_MARKER
+            })
           });
-          const deadline = Date.now() + nativeTimeoutSeconds * 1000;
+          const deadline = clock.now() + nativeTimeoutSeconds * 1000;
           let snapshot = started;
-          while (!snapshot.terminal && Date.now() < deadline) {
-            await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+          while (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input" && clock.now() < deadline) {
+            await new Promise((resolvePromise) => clock.setTimeout(resolvePromise, 25));
             snapshot = await provider.poll({session_id: started.session_id});
           }
-          if (!snapshot.terminal) {
+          if (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input") {
             await provider.cancel({session_id: started.session_id});
             throw new GrokProviderError("Native Grok canary timed out.", {kind: "timeout", method: "session/prompt"});
           }
           report.native_canary = snapshot;
-          if (snapshot.status !== "completed" || snapshot.response.trim() !== "CODEX_AGENT_TEAM_GROK_OK") {
+          const exactAttestation = snapshot.attestation?.provider === PROVIDER
+            && snapshot.attestation?.model === configuredModel
+            && snapshot.attestation?.protocol === PROTOCOL
+            && snapshot.attestation?.inherited_mcp_count === 0
+            && typeof snapshot.attestation?.provider_version === "string"
+            && snapshot.attestation.provider_version.length > 0;
+          if (snapshot.status !== "running"
+            || snapshot.turn?.state !== "awaiting_input"
+            || snapshot.response.trim() !== NATIVE_CANARY_MARKER
+            || !exactAttestation) {
             throw new GrokProviderError("Native Grok canary did not complete successfully.", {kind: "provider", method: "session/prompt"});
           }
-          if (fixture && !(await fixture.verifyUnchanged())) {
+          if (!(await canaryUnchanged())) {
             throw new GrokProviderError("Native Grok canary modified its read-only fixture.", {kind: "path_boundary", method: "health"});
           }
           healthEvidence.native_canary = "passed";
           healthEvidence.proven_operations = ["readonly"];
+          try {
+            snapshot = await provider.send({
+              session_id: started.session_id,
+              message: `Read no files. Reply with exactly ${NATIVE_CONTINUATION_MARKER}.`
+            });
+            while (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input" && clock.now() < deadline) {
+              await new Promise((resolvePromise) => clock.setTimeout(resolvePromise, 25));
+              snapshot = await provider.poll({session_id: started.session_id});
+            }
+            if (!snapshot.terminal && snapshot.turn?.state !== "awaiting_input") {
+              snapshot = await provider.cancel({session_id: started.session_id});
+            }
+            report.continuation_canary = snapshot;
+            const unchanged = await canaryUnchanged();
+            const sameSession = snapshot.session_id === report.native_canary.session_id;
+            if (snapshot.status === "running"
+              && snapshot.turn?.state === "awaiting_input"
+              && snapshot.response.trim() === NATIVE_CONTINUATION_MARKER
+              && sameSession
+              && unchanged) {
+              await provider.close({session_id: started.session_id});
+              healthEvidence.continuation_canary = "passed";
+              report.capabilities = routeCapabilities(true);
+              provenNativeContinuation = Object.freeze({
+                provider: PROVIDER,
+                provider_version: snapshot.attestation.provider_version,
+                model: snapshot.attestation.model,
+                protocol: snapshot.attestation.protocol,
+                same_session_send: true
+              });
+              report.continuation_proof = provenNativeContinuation;
+            } else {
+              report.continuation_error = unchanged
+                ? "Native Grok continuation canary did not prove same-session send."
+                : "Native Grok continuation canary modified its read-only fixture.";
+            }
+          } catch (error) {
+            report.continuation_error = typedError(error, {kind: "provider", method: "session/prompt"}).message;
+          }
         }
         return report;
       } catch (error) {
@@ -1598,7 +1687,7 @@ export function createGrokProvider(options = {}) {
           inherited_mcp_count: 0,
           injected_mcp_servers: [WORKER_REPO_MCP_NAME],
           candidate_kind: "external-provider",
-          capabilities: ROUTE_CAPABILITIES,
+          capabilities: routeCapabilities(),
           health_evidence: healthEvidence,
           error: typedError(error, {kind: "configuration"}).message
         };
@@ -1782,7 +1871,7 @@ export function createGrokProvider(options = {}) {
         if (!nativeSession?.sessionId) throw new GrokProviderError("Grok ACP did not return a sessionId.", {kind: "protocol", method: "session/new"});
         session.nativeSessionId = nativeSession.sessionId;
         session.providerVersion = transport.providerVersion || providerVersion;
-        session.nativeContinuationProof = await resolveNativeContinuationProof(session);
+        session.nativeContinuationProof = await resolveNativeContinuationProof(session, request);
         assertAdapterOpen();
         if (remainingDeadlineMs(session) === 0) {
           expireSessionDeadline(session);

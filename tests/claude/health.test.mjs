@@ -8,6 +8,49 @@ import { FakeClaudeCli, flagValue, hasFlag, streamEvents, toolNames } from "./he
 import { assertSanitizedErrorPayload, createProviderUnderTest } from "./helpers/provider.mjs";
 import { CLAUDE_MODEL } from "./helpers/task-packet.mjs";
 
+const FIRST_MARKER = "CODEX_AGENT_TEAM_CLAUDE_OK";
+const SECOND_MARKER = "CODEX_AGENT_TEAM_CLAUDE_CONTINUATION_OK";
+
+async function waitForTurn(child, count) {
+  if (child.stdinLines.length < count) {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.stdin.off("data", onData);
+        reject(new Error(`timed out waiting for native turn ${count}`));
+      }, 1_000);
+      const onData = () => {
+        if (child.stdinLines.length < count) return;
+        clearTimeout(timer);
+        child.stdin.off("data", onData);
+        resolve();
+      };
+      child.stdin.on("data", onData);
+      onData();
+    });
+  }
+  assert.equal(child.stdinLines.length, count, `expected ${count} delivered native turns`);
+}
+
+function scriptTwoTurnCanary(cli, {secondFails = false} = {}) {
+  cli.onLaunch(async (child, launch) => {
+    const init = () => streamEvents.init({
+      model: flagValue(launch.args, "--model"),
+      cwd: launch.cwd,
+      tools: toolNames(launch.args, "--tools"),
+      mcpServers: [{name: "repo", status: "connected"}],
+      agents: ["bounded-reader"]
+    });
+    await child.emitEvent(init());
+    await child.emitEvent(streamEvents.resultSuccess({result: FIRST_MARKER}));
+    await waitForTurn(child, 2);
+    await child.emitEvent(init());
+    await child.emitEvent(secondFails
+      ? streamEvents.resultError({message: "continuation failed"})
+      : streamEvents.resultSuccess({result: SECOND_MARKER}));
+    child.stdin.on("finish", () => { void child.exit(0); });
+  });
+}
+
 test("health probes the official Claude Code CLI and reports zero inherited MCP servers", async () => {
   const cli = new FakeClaudeCli();
   cli.scriptVersion("1.2.3");
@@ -32,6 +75,7 @@ test("health probes the official Claude Code CLI and reports zero inherited MCP 
     operations: ["readonly", "worker", "ask", "review", "challenge"],
     model_policy: "packet-exact",
     version_policy: "detected-no-exact-pin",
+    continuations: ["poll", "restart-with-handoff"],
     repo_tools: ["search", "test", "lint", "build", "diff", "typecheck"],
     claude_flags: {
       enabled: ["autocompact", "include-partial-messages", "forward-subagent-text", "prompt-suggestions=false"],
@@ -41,6 +85,7 @@ test("health probes the official Claude Code CLI and reports zero inherited MCP 
   assert.deepEqual(health.health_evidence, {
     cli_probe: "passed",
     native_canary: "not_requested",
+    continuation_canary: "not_requested",
     proven_operations: []
   });
 });
@@ -91,17 +136,7 @@ test("health never negotiates MCP servers", async () => {
 test("native health runs a bounded authenticated canary with the exact model and packet-bound MCP", async () => {
   const cli = new FakeClaudeCli();
   cli.scriptVersion("2.1.220");
-  cli.onLaunch(async (child, launch) => {
-    await child.emitEvent(streamEvents.init({
-      model: flagValue(launch.args, "--model"),
-      cwd: launch.cwd,
-      tools: toolNames(launch.args, "--tools"),
-      mcpServers: [{name: "repo", status: "connected"}],
-      agents: ["bounded-reader"]
-    }));
-    await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
-    await child.exit(0);
-  });
+  scriptTwoTurnCanary(cli);
   const provider = await createProviderUnderTest({
     cli,
     nativeModel: CLAUDE_MODEL,
@@ -112,12 +147,23 @@ test("native health runs a bounded authenticated canary with the exact model and
   const health = await provider.health({native: true});
 
   assert.equal(health.healthy, true);
-  assert.equal(health.native_canary.status, "completed");
+  assert.equal(health.native_canary.status, "running");
   assert.equal(health.native_canary.attestation.model, CLAUDE_MODEL);
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
+  assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
+  assert.equal(health.continuation_canary.response, SECOND_MARKER);
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
+  assert.deepEqual(health.continuation_proof, {
+    provider: "claude-code",
+    provider_version: "2.1.220",
+    model: CLAUDE_MODEL,
+    protocol: "stream-json",
+    same_session_send: true
+  });
   assert.deepEqual(health.health_evidence, {
     cli_probe: "passed",
     native_canary: "passed",
+    continuation_canary: "passed",
     proven_operations: ["readonly"]
   });
   assert.equal(cli.launches.length, 2);
@@ -129,17 +175,7 @@ test("native health accepts a per-call model without mutating provider defaults"
   const cli = new FakeClaudeCli();
   const scriptNativeCanary = () => {
     cli.scriptVersion("2.1.220");
-    cli.onLaunch(async (child, launch) => {
-      await child.emitEvent(streamEvents.init({
-        model: flagValue(launch.args, "--model"),
-        cwd: launch.cwd,
-        tools: toolNames(launch.args, "--tools"),
-        mcpServers: [{name: "repo", status: "connected"}],
-        agents: ["bounded-reader"]
-      }));
-      await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
-      await child.exit(0);
-    });
+    scriptTwoTurnCanary(cli);
   };
   scriptNativeCanary();
   const provider = await createProviderUnderTest({
@@ -169,17 +205,7 @@ test("native health falls back to environment model when per-call model is absen
   try {
     const cli = new FakeClaudeCli();
     cli.scriptVersion("2.1.220");
-    cli.onLaunch(async (child, launch) => {
-      await child.emitEvent(streamEvents.init({
-        model: flagValue(launch.args, "--model"),
-        cwd: launch.cwd,
-        tools: toolNames(launch.args, "--tools"),
-        mcpServers: [{name: "repo", status: "connected"}],
-        agents: ["bounded-reader"]
-      }));
-      await child.emitEvent(streamEvents.resultSuccess({result: "CODEX_AGENT_TEAM_CLAUDE_OK"}));
-      await child.exit(0);
-    });
+    scriptTwoTurnCanary(cli);
     const provider = await createProviderUnderTest({
       cli,
       nativeCanaryCwd: process.cwd(),
@@ -195,6 +221,28 @@ test("native health falls back to environment model when per-call model is absen
     if (previous === undefined) delete process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL;
     else process.env.CODEX_AGENT_TEAM_CLAUDE_MODEL = previous;
   }
+});
+
+test("a failed second native Claude turn preserves one-shot health but withholds send", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.220");
+  scriptTwoTurnCanary(cli, {secondFails: true});
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeModel: CLAUDE_MODEL,
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true, "the successful first turn still proves readonly one-shot health");
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+  assert.equal(health.error, null, "one-shot health must not carry a contradictory top-level failure");
+  assert.ok(health.continuation_error, "the failed native continuation remains observable separately");
 });
 
 test("native health remains native_model_required when no exact model is available", async () => {

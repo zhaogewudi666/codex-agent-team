@@ -28,6 +28,7 @@ const workerProperties = {
 const sessionProperties = {session_id: {type: "string", minLength: 1}};
 const repoCwd = {cwd: {type: "string", minLength: 1, description: "Exact absolute canonical Git repository root."}};
 const boundedStrings = {type: "array", maxItems: 64, items: {type: "string", maxLength: 512}};
+const followupMessage = {type: "string", minLength: 1, maxLength: 16 * 1024};
 
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({
@@ -45,7 +46,7 @@ export const TOOL_DEFINITIONS = [
   {name: "claude_review", description: "Ask Claude to review a bounded artifact or plan.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_challenge", description: "Ask Claude to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_poll", description: "Poll a Claude Code session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
-  {name: "claude_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
+  {name: "claude_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage}, ["session_id", "message"])},
   {name: "claude_cancel", description: "Cancel a Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "claude_close", description: "Close a terminal Claude Code session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_spawn_readonly", description: "Start an isolated read-only Grok Build ACP task.", inputSchema: inputSchema(taskProperties, ["packet"])},
@@ -55,7 +56,7 @@ export const TOOL_DEFINITIONS = [
   {name: "grok_challenge", description: "Ask Grok to challenge a bounded claim.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "grok_search_x", description: "Use Grok native X search and verify public status timestamps.", inputSchema: inputSchema({...taskProperties, timezone: {type: "string"}, max_results: {type: "integer"}}, ["packet"])},
   {name: "grok_poll", description: "Poll a Grok Build ACP session. With after_revision, return compact incremental events since that revision; without after_revision, retrieve the retained full response snapshot. Optionally wait for a later revision.", inputSchema: inputSchema({...sessionProperties, after_revision: {type: "integer", minimum: 0, description: "Cursor for compact incremental events since this revision. Omit to retrieve the retained full response."}, wait_seconds: {type: "number", minimum: 0, maximum: 30}}, ["session_id"])},
-  {name: "grok_send", description: "Return an explicit capability failure; start a new packet with a handoff instead.", inputSchema: inputSchema({...sessionProperties, message: {type: "string"}}, ["session_id", "message"])},
+  {name: "grok_send", description: "Send one bounded follow-up turn at a proven same-session native turn boundary.", inputSchema: inputSchema({...sessionProperties, message: followupMessage}, ["session_id", "message"])},
   {name: "grok_cancel", description: "Cancel a Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "grok_close", description: "Close a terminal Grok Build ACP session.", inputSchema: inputSchema(sessionProperties, ["session_id"])},
   {name: "repo.search", description: "Search one exact repository root through bounded ripgrep argv without a shell.", inputSchema: inputSchema({...repoCwd, query: {type: "string", minLength: 1, maxLength: 4096}, globs: {...boundedStrings, maxItems: 32}, max_results: {type: "integer", minimum: 1, maximum: 2000}}, ["cwd", "query"])},
@@ -99,6 +100,33 @@ const textResult = (value, isError = false) => ({
   content: [{type: "text", text: JSON.stringify(summarizeMcpValue(value), null, 2)}],
   ...(isError ? {isError: true} : {})
 });
+
+const forbiddenFollowupControl = (value) => {
+  for (const character of value) {
+    const code = character.codePointAt(0);
+    if (code !== 0x09 && code !== 0x0a && code !== 0x0d
+      && (code <= 0x1f || (code >= 0x80 && code <= 0x9f))) return true;
+  }
+  return false;
+};
+
+function validateFollowupMessage(message) {
+  if (typeof message !== "string" || message.trim().length === 0 || forbiddenFollowupControl(message)) {
+    throw Object.assign(new Error("message must be non-empty and contain no forbidden control codes."), {
+      kind: "configuration",
+      code: "message_invalid",
+      parameterKeys: ["message"]
+    });
+  }
+  if (Buffer.byteLength(message, "utf8") > 16 * 1024) {
+    throw Object.assign(new Error("message exceeds the 16384-byte follow-up limit."), {
+      kind: "configuration",
+      code: "message_too_large",
+      parameterKeys: ["message"]
+    });
+  }
+  return message;
+}
 
 const route = (name) => {
   if (typeof name === "string" && name.startsWith("repo.")) return {provider: null, method: "repo", operation: name};
@@ -168,6 +196,7 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
       return repoCommands.run({operation: target.operation, ...args});
     }
     const provider = providers[target.provider];
+    if (target.method === "send") validateFollowupMessage(args.message);
     let request = args;
     if (target.operation) {
       const packet = buildWorkerPacket(args.packet);

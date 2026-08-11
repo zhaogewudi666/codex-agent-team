@@ -175,7 +175,7 @@ test("MCP health exposes the frozen runtime capabilities", async () => {
   const payload = JSON.parse(response.result.content[0].text);
 
   assert.deepEqual(payload.contract.packet_versions, [1, 2, 3]);
-  assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff"]);
+  assert.deepEqual(payload.contract.continuations, ["poll", "restart-with-handoff", "send"]);
   assert.equal(payload.contract.session_continuable, false);
   assert.deepEqual(payload.contract.routing, {
     decision_owner: "codex",
@@ -184,6 +184,90 @@ test("MCP health exposes the frozen runtime capabilities", async () => {
     native_codex_candidates: "policy-only"
   });
   assert.deepEqual(payload.contract.required_forbidden_actions, ["commit", "merge", "push", "publish", "deploy", "credential changes"]);
+});
+
+test("MCP send tools describe turn-boundary continuation and expose the exact public string bound", async () => {
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({jsonrpc: "2.0", id: 120, method: "tools/list", params: {}});
+
+  for (const name of ["claude_send", "grok_send"]) {
+    const tool = response.result.tools.find((entry) => entry.name === name);
+    assert.match(tool.description, /same|session|turn|boundary/i);
+    assert.deepEqual(tool.inputSchema.properties.message, {
+      type: "string",
+      minLength: 1,
+      maxLength: 16384
+    });
+  }
+});
+
+test("MCP rejects invalid follow-up bytes before dispatch and preserves an exact legal message", async () => {
+  const calls = [];
+  const claude = fakeProvider("claude-code");
+  claude.send = async (request) => {
+    calls.push(request);
+    return {request_sha256: "a".repeat(64), request};
+  };
+  const server = createMcpServer({
+    claude,
+    grok: fakeProvider("grok-build"),
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const call = (id, message) => server.handle({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: {name: "claude_send", arguments: {session_id: "session", message}}
+  });
+
+  for (const [index, message] of ["", "bad\u0000control", "é".repeat(8 * 1024 + 1)].entries()) {
+    const response = await call(121 + index, message);
+    assert.equal(response.result.isError, true);
+  }
+  assert.equal(calls.length, 0, "public validation fails before provider dispatch");
+
+  const legal = "a".repeat(16 * 1024);
+  const accepted = await call(124, legal);
+  assert.equal(accepted.result.isError ?? false, false);
+  assert.deepEqual(calls, [{session_id: "session", message: legal}]);
+});
+
+test("native MCP health preserves mixed provider continuation evidence independently", async () => {
+  const claude = fakeProvider("claude-code");
+  const grok = fakeProvider("grok-build");
+  claude.health = async () => ({
+    provider: "claude-code",
+    healthy: true,
+    capabilities: {continuations: ["poll", "restart-with-handoff", "send"]},
+    health_evidence: {native_canary: "passed", continuation_canary: "passed"}
+  });
+  grok.health = async () => ({
+    provider: "grok-build",
+    healthy: true,
+    capabilities: {continuations: ["poll", "restart-with-handoff"]},
+    health_evidence: {native_canary: "passed", continuation_canary: "failed"}
+  });
+  const server = createMcpServer({
+    claude,
+    grok,
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 125,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: true}}
+  });
+  const payload = JSON.parse(response.result.content[0].text);
+
+  assert.deepEqual(payload.providers.claude.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
+  assert.deepEqual(payload.providers.grok.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(payload.providers.claude.health_evidence.continuation_canary, "passed");
+  assert.equal(payload.providers.grok.health_evidence.continuation_canary, "failed");
 });
 
 test("MCP health keeps the default probe cheap and forwards only explicit native opt-in", async () => {
@@ -298,6 +382,53 @@ test("MCP bounds oversized provider values as valid JSON", async () => {
   assert.ok(Buffer.byteLength(text) <= 128 * 1024);
   assert.equal(payload.truncated, true);
   assert.match(payload.sha256, /^[0-9a-f]{64}$/);
+});
+
+test("a maximum legal collaborative snapshot round-trips through the MCP wrapper intact", async () => {
+  const grok = fakeProvider("grok-build");
+  const responseText = "x".repeat(64 * 1024);
+  grok.poll = async () => ({
+    session_id: "maximum",
+    status: "running",
+    revision: 99,
+    terminal: false,
+    continuable: true,
+    response: responseText,
+    response_summary: {
+      total_bytes: 64 * 1024,
+      returned_bytes: 64 * 1024,
+      truncated: false,
+      sha256: "a".repeat(64)
+    },
+    turn: {
+      index: 1,
+      state: "awaiting_input",
+      request_sha256: "b".repeat(64),
+      response_sha256: "a".repeat(64),
+      stop_reason: "end_turn",
+      turns_remaining: 11
+    },
+    events: [{revision: 99, kind: "turn_completed", payload: {index: 1}}]
+  });
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok,
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 126,
+    method: "tools/call",
+    params: {name: "grok_poll", arguments: {session_id: "maximum"}}
+  });
+  const publicText = response.result.content[0].text;
+  const payload = JSON.parse(publicText);
+
+  assert.ok(Buffer.byteLength(publicText) < 128 * 1024);
+  assert.equal(payload.truncated ?? false, false);
+  assert.equal(payload.response, responseText);
+  assert.equal(payload.turn.state, "awaiting_input");
+  assert.equal(payload.events[0].kind, "turn_completed");
 });
 
 test("MCP routes typed operations without changing provider identity", async () => {

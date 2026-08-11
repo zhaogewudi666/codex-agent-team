@@ -26,7 +26,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, reportProcessExit = true, onStart = null, onRequest = null} = {}) {
+function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, responsesOnPrompt = null, reportProcessExit = true, onStart = null, onRequest = null} = {}) {
   const calls = [];
   const promptQueue = prompts ?? [prompt];
   let promptIndex = 0;
@@ -44,7 +44,8 @@ function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPr
       if (method === "authenticate") return {};
       if (method === "session/new") return {sessionId: "native-session"};
       if (method === "session/prompt") {
-        if (responseOnPrompt) updateHandler({sessionUpdate: "agent_message_chunk", content: {text: responseOnPrompt}});
+        const response = responsesOnPrompt?.[promptIndex] ?? responseOnPrompt;
+        if (response) updateHandler({sessionUpdate: "agent_message_chunk", content: {text: response}});
         const nextPrompt = promptQueue[promptIndex++];
         if (!nextPrompt) throw new Error("unexpected extra session/prompt");
         return nextPrompt.promise;
@@ -301,32 +302,120 @@ test("health attests the exact Grok build and zero inherited MCP servers", async
       operations: ["readonly", "worker", "ask", "review", "challenge", "x-search"],
       model_policy: "packet-exact",
       version_policy: "detected-no-exact-pin",
+      continuations: ["poll", "restart-with-handoff"],
       repo_tools: ["search", "test", "lint", "build", "diff", "typecheck"]
     },
     health_evidence: {
       cli_probe: "passed",
       native_canary: "not_requested",
+      continuation_canary: "not_requested",
       proven_operations: []
     }
   });
 });
 
 test("native health performs a bounded ACP canary with the same exact identity", async () => {
-  const fake = fakeTransportFactory({responseOnPrompt: "CODEX_AGENT_TEAM_GROK_OK"});
-  fake.prompt.resolve({stopReason: "end_turn"});
-  const provider = createProvider(fake, {nativeCanaryCwd: process.cwd(), nativeTimeoutSeconds: 30});
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
   const health = await provider.health({native: true});
   assert.equal(health.healthy, true);
-  assert.equal(health.native_canary.status, "completed");
+  assert.equal(health.native_canary.status, "running");
   assert.equal(health.native_canary.attestation.provider, "grok-build");
   assert.equal(health.native_canary.attestation.model, "grok-4.5");
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
+  assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
+  assert.equal(health.continuation_canary.response, "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
+  assert.deepEqual(health.continuation_proof, {
+    provider: "grok-build",
+    provider_version: "1.2.3",
+    model: "grok-4.5",
+    protocol: "acp",
+    same_session_send: true
+  });
   assert.deepEqual(health.health_evidence, {
     cli_probe: "passed",
     native_canary: "passed",
+    continuation_canary: "passed",
     proven_operations: ["readonly"]
   });
+  assert.equal(fake.calls.filter(([method]) => method === "session/new").length, 1);
+  assert.deepEqual(
+    fake.calls.filter(([method]) => method === "session/prompt").map(([, params]) => params.sessionId),
+    ["native-session", "native-session"]
+  );
   assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("a successful private Grok canary admits the same exact runtime identity without packet proof", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const canaryPrompts = [deferred(), deferred()];
+  const canary = fakeTransportFactory({
+    prompts: canaryPrompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  const runtime = fakeTransportFactory();
+  canaryPrompts[0].resolve({stopReason: "end_turn"});
+  canaryPrompts[1].resolve({stopReason: "end_turn"});
+  const transports = [canary.transport, runtime.transport];
+  const provider = createGrokProvider({
+    buildInfo,
+    binary: "/opt/grok/bin/grok",
+    model: "grok-4.5",
+    createTransport: () => transports.shift(),
+    probeBinary: async () => ({version: "1.2.3"}),
+    verifyLinkedWorktree: async () => true,
+    worktreeObserverFactory: observerDouble({changed: false}),
+    randomId: (() => {
+      let index = 0;
+      return () => `private-proof-${++index}`;
+    })(),
+    nativeCanaryCwd: cwd,
+    nativeTimeoutSeconds: 30,
+    env: {PATH: "/usr/bin", HOME: "/tmp"}
+  });
+
+  assert.equal((await provider.health({native: true})).health_evidence.continuation_canary, "passed");
+  const started = await provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"});
+  runtime.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const boundary = await provider.poll({session_id: started.session_id});
+  assert.equal(boundary.continuable, true, "only the exact cached provider/model/protocol proof admits send");
+});
+
+test("a failed second native Grok turn preserves one-shot health but withholds send", async () => {
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "wrong-second-marker"]
+  });
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
 });
 
 test("readonly spawn uses official ACP stdio with one packet-bound repo MCP and no inheritance", async (t) => {
