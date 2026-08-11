@@ -16,6 +16,7 @@
     "test:integration": "node --test tests/integration/plugin-manifest.test.mjs tests/integration/release-metadata.test.mjs",
     "doctor": "node scripts/agent-team.mjs doctor",
     "validate:plugin": "node scripts/validate-plugin.mjs",
+    "verify:native-tier": "node scripts/run-native-tier-canaries.mjs",
     "build:release": "node scripts/build-release.mjs",
     "verify:release-tag": "node scripts/verify-release-tag.mjs",
     "verify:native-release-tag": "node scripts/verify-native-release-tag.mjs",
