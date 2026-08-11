@@ -1,0 +1,15 @@
+{
+  "matrix_version": "v0.5-nine-pair-1",
+  "frozen": true,
+  "pairs": [
+    {"pair_id":"pair-01","task_class":"architecture_review","task_level":"L2","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"claude","arm_order":"AB"},
+    {"pair_id":"pair-02","task_class":"interface_review","task_level":"L2","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"grok","arm_order":"BA"},
+    {"pair_id":"pair-03","task_class":"root_cause","task_level":"L3","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"claude","arm_order":"BA"},
+    {"pair_id":"pair-04","task_class":"specification_refinement","task_level":"L3","mode":"readonly","stratum":"continuation_isolation","frozen_provider":"grok","arm_order":"AB"},
+    {"pair_id":"pair-05","task_class":"backend_implementation","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"},
+    {"pair_id":"pair-06","task_class":"backend_implementation","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"BA"},
+    {"pair_id":"pair-07","task_class":"frontend_implementation","task_level":"L2","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"BA"},
+    {"pair_id":"pair-08","task_class":"frontend_review","task_level":"L2","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"},
+    {"pair_id":"pair-09","task_class":"blind_adjudication","task_level":"L3","mode":"writer","stratum":"adaptive","frozen_provider":null,"arm_order":"AB"}
+  ]
+}

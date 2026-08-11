@@ -18,6 +18,7 @@
     "validate:plugin": "node scripts/validate-plugin.mjs",
     "build:release": "node scripts/build-release.mjs",
     "verify:release-tag": "node scripts/verify-release-tag.mjs",
-    "verify:native-release-tag": "node scripts/verify-native-release-tag.mjs"
+    "verify:native-release-tag": "node scripts/verify-native-release-tag.mjs",
+    "benchmark:metrics": "node scripts/benchmark-metrics-from-results.mjs"
   }
 }

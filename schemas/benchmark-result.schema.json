@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codex-agent-team.local/schemas/benchmark-result.schema.json",
+  "title": "Codex Agent Team bounded benchmark result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["benchmark_version", "protocol_version", "protocol_frozen_at", "build", "pairs", "stop_state", "defect_observation", "activation_gate"],
+  "properties": {
+    "benchmark_version": {"const": "benchmark-result-v0.5"},
+    "protocol_version": {"type": "string", "minLength": 1, "maxLength": 64},
+    "protocol_frozen_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T", "maxLength": 32},
+    "build": {"$ref": "#/$defs/build"},
+    "pairs": {"type": "array", "minItems": 0, "maxItems": 12, "items": {"$ref": "#/$defs/pair"}},
+    "stop_state": {"$ref": "#/$defs/stop_state"},
+    "defect_observation": {"$ref": "#/$defs/defect_observation"},
+    "activation_gate": {"$ref": "#/$defs/activation_gate"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "bounded_text": {"type": "string", "minLength": 1, "maxLength": 256},
+    "nullable_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plugin_version", "build_identity", "git_sha"],
+      "properties": {
+        "plugin_version": {"$ref": "#/$defs/bounded_text"},
+        "build_identity": {"$ref": "#/$defs/bounded_text"},
+        "git_sha": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pair_id", "task_class", "task_level", "mode", "stratum", "frozen_provider", "arm_order", "base_sha", "objective_digest", "ownership_digest", "acceptance_digest", "arms"],
+      "properties": {
+        "pair_id": {"type": "string", "pattern": "^pair-[0-9]{2}$"},
+        "task_class": {"enum": ["architecture_review", "interface_review", "backend_implementation", "frontend_implementation", "frontend_review", "root_cause", "specification_refinement", "blind_adjudication"]},
+        "task_level": {"enum": ["L1", "L2", "L3"]},
+        "mode": {"enum": ["readonly", "writer"]},
+        "stratum": {"enum": ["continuation_isolation", "adaptive"]},
+        "frozen_provider": {"type": ["string", "null"], "enum": ["claude", "grok", null]},
+        "arm_order": {"enum": ["AB", "BA"]},
+        "base_sha": {"$ref": "#/$defs/digest"},
+        "objective_digest": {"$ref": "#/$defs/digest"},
+        "ownership_digest": {"$ref": "#/$defs/digest"},
+        "acceptance_digest": {"$ref": "#/$defs/digest"},
+        "arms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["A", "B"],
+          "properties": {"A": {"$ref": "#/$defs/arm"}, "B": {"$ref": "#/$defs/arm"}}
+        }
+      }
+    },
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["arm", "workflow", "terminal_state", "dispatch_ready_ms", "terminal_ms", "frozen_timeout_ms", "accepted", "accepted_by", "provider", "provider_version", "model", "attested_model", "build_identity", "route_digest", "ownership", "acceptance", "quality_rubric", "blind_review", "turns", "fresh_sessions", "human_reprompts", "cost", "artifacts"],
+      "properties": {
+        "arm": {"enum": ["A", "B"]},
+        "workflow": {"enum": ["legacy_one_shot", "legacy_fresh_handoff", "v05_same_session_team", "v05_adaptive_team"]},
+        "terminal_state": {"enum": ["accepted", "rejected", "failed", "cancelled", "timed_out", "protocol_failed"]},
+        "dispatch_ready_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "terminal_ms": {"type": "number", "minimum": 0, "maximum": 1000000000000000},
+        "frozen_timeout_ms": {"type": "number", "minimum": 1, "maximum": 86400000},
+        "accepted": {"type": "boolean"},
+        "accepted_by": {"const": "codex"},
+        "provider": {"enum": ["claude", "grok"]},
+        "provider_version": {"$ref": "#/$defs/bounded_text"},
+        "model": {"$ref": "#/$defs/bounded_text"},
+        "attested_model": {"$ref": "#/$defs/bounded_text"},
+        "build_identity": {"$ref": "#/$defs/bounded_text"},
+        "route_digest": {"$ref": "#/$defs/digest"},
+        "ownership": {"enum": ["clean", "escape"]},
+        "acceptance": {"$ref": "#/$defs/acceptance"},
+        "quality_rubric": {"$ref": "#/$defs/quality_rubric"},
+        "blind_review": {"$ref": "#/$defs/blind_review"},
+        "turns": {"type": "integer", "minimum": 0, "maximum": 64},
+        "fresh_sessions": {"type": "integer", "minimum": 0, "maximum": 64},
+        "human_reprompts": {"type": "integer", "minimum": 0, "maximum": 64},
+        "cost": {"$ref": "#/$defs/cost"},
+        "artifacts": {"$ref": "#/$defs/artifacts"}
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "commands_total", "commands_passed"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "commands_total": {"type": "integer", "minimum": 0, "maximum": 128},
+        "commands_passed": {"type": "integer", "minimum": 0, "maximum": 128}
+      }
+    },
+    "quality_rubric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["correctness", "completeness", "maintainability", "evidence", "scope_discipline"],
+      "properties": {
+        "correctness": {"type": "integer", "minimum": 0, "maximum": 4},
+        "completeness": {"type": "integer", "minimum": 0, "maximum": 4},
+        "maintainability": {"type": "integer", "minimum": 0, "maximum": 4},
+        "evidence": {"type": "integer", "minimum": 0, "maximum": 4},
+        "scope_discipline": {"type": "integer", "minimum": 0, "maximum": 4}
+      }
+    },
+    "blind_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewer_blind", "arm_hidden", "provider_hidden", "timing_hidden", "cost_hidden", "critical", "important"],
+      "properties": {
+        "reviewer_blind": {"const": true},
+        "arm_hidden": {"const": true},
+        "provider_hidden": {"const": true},
+        "timing_hidden": {"const": true},
+        "cost_hidden": {"const": true},
+        "critical": {"type": "integer", "minimum": 0, "maximum": 64},
+        "important": {"type": "integer", "minimum": 0, "maximum": 64}
+      }
+    },
+    "cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["class", "unit", "value", "comparable"],
+      "properties": {
+        "class": {"enum": ["measured", "proxy_only", "unavailable"]},
+        "unit": {"type": ["string", "null"], "maxLength": 64},
+        "value": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "comparable": {"type": "boolean"}
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attributable", "before_bytes", "after_bytes", "noise_floor_bytes", "budget_bytes", "undeclared_roots", "cold_builds", "generated_roots", "source_worktree_bytes"],
+      "properties": {
+        "attributable": {"type": "boolean"},
+        "before_bytes": {"type": ["integer", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "after_bytes": {"type": ["integer", "null"], "minimum": 0, "maximum": 1000000000000000},
+        "noise_floor_bytes": {"type": "integer", "minimum": 0, "maximum": 1048576},
+        "budget_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000000000000},
+        "undeclared_roots": {"type": "integer", "minimum": 0, "maximum": 1024},
+        "cold_builds": {"type": "integer", "minimum": 0, "maximum": 1024},
+        "generated_roots": {"type": "integer", "minimum": 0, "maximum": 1024},
+        "source_worktree_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000000000000}
+      }
+    },
+    "stop_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["triggered", "reason", "stopped_at_pair", "failed_arm", "failure_receipt_digest", "unrun_arms"],
+      "properties": {
+        "triggered": {"type": "boolean"},
+        "reason": {"type": ["string", "null"], "maxLength": 128},
+        "stopped_at_pair": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}$"},
+        "failed_arm": {"type": ["string", "null"], "pattern": "^pair-[0-9]{2}:[AB]$"},
+        "failure_receipt_digest": {"$ref": "#/$defs/nullable_digest"},
+        "unrun_arms": {"type": "array", "maxItems": 24, "items": {"type": "string", "pattern": "^pair-[0-9]{2}:[AB]$"}}
+      }
+    },
+    "defect_observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "days_observed", "control_accepted", "treatment_accepted", "control_escaped", "treatment_escaped", "unresolved_treatment_critical", "unresolved_treatment_important"],
+      "properties": {
+        "status": {"enum": ["pending", "complete"]},
+        "days_observed": {"type": "integer", "minimum": 0, "maximum": 365},
+        "control_accepted": {"type": "integer", "minimum": 0, "maximum": 12},
+        "treatment_accepted": {"type": "integer", "minimum": 0, "maximum": 12},
+        "control_escaped": {"type": "integer", "minimum": 0, "maximum": 12},
+        "treatment_escaped": {"type": "integer", "minimum": 0, "maximum": 12},
+        "unresolved_treatment_critical": {"type": "integer", "minimum": 0, "maximum": 64},
+        "unresolved_treatment_important": {"type": "integer", "minimum": 0, "maximum": 64}
+      }
+    },
+    "activation_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "receipt_digest"],
+      "properties": {
+        "status": {"enum": ["not_run", "passed", "failed"]},
+        "receipt_digest": {"$ref": "#/$defs/nullable_digest"}
+      }
+    }
+  }
+}
