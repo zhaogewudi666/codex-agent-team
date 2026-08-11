@@ -17,6 +17,10 @@ const buildInfo = {
   digest: "b".repeat(64)
 };
 
+const NATIVE_CANARY_MARKER = "CODEX_AGENT_TEAM_GROK_OK";
+const NATIVE_CONTINUATION_MARKER = "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK";
+const COLLABORATIVE_RESPONSE_BYTES_MAX = 64 * 1024;
+
 function deferred() {
   let resolve;
   let reject;
@@ -440,6 +444,141 @@ test("native health performs a bounded ACP canary with the requested exact model
     ["native-session", "native-session"]
   );
   assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("Grok native health accepts bounded prose with one trailing marker across both turns and close", async () => {
+  const firstResponse = `The read-only native turn completed without reading files.\n${NATIVE_CANARY_MARKER}\n`;
+  const continuationResponse = `The same native session completed its continuation.\n${NATIVE_CONTINUATION_MARKER}\n`;
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({prompts, responsesOnPrompt: [firstResponse, continuationResponse]});
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true, model: "grok-tier-frontier"});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.native_canary.response, firstResponse);
+  assert.equal(health.continuation_canary.response, continuationResponse);
+  assert.equal(health.continuation_canary.status, "completed");
+  assert.equal(health.continuation_canary.terminal, true);
+  assert.deepEqual(health.health_evidence, {
+    cli_probe: "passed",
+    native_canary: "passed",
+    continuation_canary: "passed",
+    proven_operations: ["readonly"]
+  });
+  assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
+});
+
+test("Grok native health accepts UTF-8 marker responses at the exact collaborative byte cap", async () => {
+  const atCap = (marker) => {
+    const multibytePrefix = "界";
+    const fillerBytes = COLLABORATIVE_RESPONSE_BYTES_MAX
+      - Buffer.byteLength(multibytePrefix)
+      - Buffer.byteLength(marker);
+    return `${multibytePrefix}${"x".repeat(fillerBytes)}${marker}`;
+  };
+  const firstResponse = atCap(NATIVE_CANARY_MARKER);
+  const continuationResponse = atCap(NATIVE_CONTINUATION_MARKER);
+  assert.equal(Buffer.byteLength(firstResponse), COLLABORATIVE_RESPONSE_BYTES_MAX);
+  assert.equal(Buffer.byteLength(continuationResponse), COLLABORATIVE_RESPONSE_BYTES_MAX);
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({prompts, responsesOnPrompt: [firstResponse, continuationResponse]});
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "passed");
+  assert.equal(health.continuation_canary.response, continuationResponse);
+});
+
+test("Grok native health rejects ambiguous or unbounded marker responses at every boundary", async (t) => {
+  const invalidResponses = (expected, other) => [
+    ["duplicate", `${expected}\n${expected}`],
+    ["cross-stage", `${other}\n${expected}`],
+    ["trailing-text", `${expected}\nnot-terminal`],
+    ["oversize", `${"x".repeat(COLLABORATIVE_RESPONSE_BYTES_MAX)}${expected}`],
+    ["control", `prefix\u0000${expected}`]
+  ];
+
+  for (const [name, response] of invalidResponses(NATIVE_CANARY_MARKER, NATIVE_CONTINUATION_MARKER)) {
+    await t.test(`first ${name}`, async () => {
+      const prompts = [deferred(), deferred()];
+      const fake = fakeTransportFactory({prompts, responsesOnPrompt: [response, NATIVE_CONTINUATION_MARKER]});
+      prompts[0].resolve({stopReason: "end_turn"});
+      prompts[1].resolve({stopReason: "end_turn"});
+      const provider = createProvider(fake, {nativeCanaryCwd: process.cwd(), nativeTimeoutSeconds: 30, nativeContinuationProof: null});
+
+      const health = await provider.health({native: true});
+
+      assert.equal(health.healthy, false);
+      assert.equal(health.health_evidence.native_canary, "failed");
+      assert.equal(health.health_evidence.continuation_canary, "failed");
+      assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+    });
+  }
+
+  for (const [name, response] of invalidResponses(NATIVE_CONTINUATION_MARKER, NATIVE_CANARY_MARKER)) {
+    await t.test(`second ${name}`, async () => {
+      const prompts = [deferred(), deferred()];
+      const fake = fakeTransportFactory({prompts, responsesOnPrompt: [NATIVE_CANARY_MARKER, response]});
+      prompts[0].resolve({stopReason: "end_turn"});
+      prompts[1].resolve({stopReason: "end_turn"});
+      const provider = createProvider(fake, {nativeCanaryCwd: process.cwd(), nativeTimeoutSeconds: 30, nativeContinuationProof: null});
+
+      const health = await provider.health({native: true});
+
+      assert.equal(health.healthy, true);
+      assert.equal(health.health_evidence.native_canary, "passed");
+      assert.equal(health.health_evidence.continuation_canary, "failed");
+      assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+    });
+  }
+
+  for (const [name, response] of invalidResponses(NATIVE_CONTINUATION_MARKER, NATIVE_CANARY_MARKER)) {
+    await t.test(`final ${name}`, async () => {
+      const prompts = [deferred(), deferred()];
+      const fake = fakeTransportFactory({prompts, responsesOnPrompt: [NATIVE_CANARY_MARKER, NATIVE_CONTINUATION_MARKER]});
+      prompts[0].resolve({stopReason: "end_turn"});
+      prompts[1].resolve({stopReason: "end_turn"});
+      const provider = createProvider(fake, {nativeCanaryCwd: process.cwd(), nativeTimeoutSeconds: 30, nativeContinuationProof: null});
+      const close = provider.close;
+      provider.close = async (request) => {
+        const responseBytes = Buffer.byteLength(response);
+        return {
+          ...(await close(request)),
+          response,
+          response_summary: {
+            total_bytes: responseBytes,
+            returned_bytes: responseBytes,
+            truncated: false,
+            sha256: createHash("sha256").update(response).digest("hex")
+          }
+        };
+      };
+
+      const health = await provider.health({native: true});
+
+      assert.equal(health.healthy, true);
+      assert.equal(health.health_evidence.native_canary, "passed");
+      assert.equal(health.health_evidence.continuation_canary, "failed");
+      assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+    });
+  }
 });
 
 test("Grok native health withholds send when graceful close cannot prove process quiescence", async () => {

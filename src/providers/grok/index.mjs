@@ -5,7 +5,7 @@ import {basename, dirname, isAbsolute, relative, resolve} from "node:path";
 import {performance} from "node:perf_hooks";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
-import {computePacketDigest, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, resolveTurnPolicy, validateTaskPacket} from "../../contract/index.mjs";
+import {computePacketDigest, DISPATCH_PROFILES, renderContextCapsule, resolvePacketRuntimeLimits, resolveTerminalIntake, resolveTurnPolicy, validateTaskPacket} from "../../contract/index.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {boundWorkerResult} from "../../contract/result.mjs";
 import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture, runNativeWriterCanary, verifyNativeWriterProof} from "../../shared/native-canary.mjs";
@@ -67,6 +67,35 @@ const DEFAULT_CLOCK = Object.freeze({
 const clean = (value, limit = 8000) => String(value ?? "").replace(SECRET_PATTERN, "$1$2[REDACTED]").slice(0, limit);
 const sha256 = (value) => createHash("sha256").update(String(value ?? "")).digest("hex");
 const execFileAsync = promisify(execFile);
+
+function countLiteral(value, marker) {
+  let count = 0;
+  let cursor = 0;
+  while ((cursor = value.indexOf(marker, cursor)) !== -1) {
+    count += 1;
+    cursor += marker.length;
+  }
+  return count;
+}
+
+function validNativeCanaryBoundary(snapshot, expectedMarker, otherMarker) {
+  const response = snapshot?.response;
+  const responseBytes = typeof response === "string" ? Buffer.byteLength(response, "utf8") : -1;
+  const summary = snapshot?.response_summary;
+  if (typeof response !== "string"
+    || responseBytes > DISPATCH_PROFILES.collaborative.response_bytes_max
+    || summary?.truncated !== false
+    || summary?.total_bytes !== responseBytes
+    || summary?.returned_bytes !== responseBytes
+    || summary?.sha256 !== sha256(response)
+    || FORBIDDEN_FOLLOWUP_CONTROLS.test(response)) {
+    return false;
+  }
+  const trimmed = response.trimEnd();
+  return trimmed.endsWith(expectedMarker)
+    && countLiteral(response, expectedMarker) === 1
+    && countLiteral(response, otherMarker) === 0;
+}
 
 const EXACT_FAILURE_CODES = new Map([
   ["authentication_error", "authentication"],
@@ -1787,7 +1816,7 @@ export function createGrokProvider(options = {}) {
             && snapshot.attestation.provider_version.length > 0;
           if (snapshot.status !== "running"
             || snapshot.turn?.state !== "awaiting_input"
-            || snapshot.response.trim() !== NATIVE_CANARY_MARKER
+            || !validNativeCanaryBoundary(snapshot, NATIVE_CANARY_MARKER, NATIVE_CONTINUATION_MARKER)
             || !exactAttestation) {
             throw new GrokProviderError("Native Grok canary did not complete successfully.", {kind: "provider", method: "session/prompt"});
           }
@@ -1818,7 +1847,7 @@ export function createGrokProvider(options = {}) {
               && snapshot.attestation?.inherited_mcp_count === 0;
             if (snapshot.status === "running"
               && snapshot.turn?.state === "awaiting_input"
-              && snapshot.response.trim() === NATIVE_CONTINUATION_MARKER
+              && validNativeCanaryBoundary(snapshot, NATIVE_CONTINUATION_MARKER, NATIVE_CANARY_MARKER)
               && sameSession
               && unchanged
               && continuationIdentityExact) {
@@ -1837,7 +1866,7 @@ export function createGrokProvider(options = {}) {
                 && finalSnapshot.continuable === false
                 && finalSnapshot.error === null
                 && finalSnapshot.turn?.state === "final"
-                && finalSnapshot.response.trim() === NATIVE_CONTINUATION_MARKER;
+                && validNativeCanaryBoundary(finalSnapshot, NATIVE_CONTINUATION_MARKER, NATIVE_CANARY_MARKER);
               if (!gracefullyClosed || !finalIdentityExact || !unchangedAfterClose) {
                 report.continuation_error = finalSnapshot.error?.message
                   ?? (unchangedAfterClose
