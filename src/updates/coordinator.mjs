@@ -215,11 +215,10 @@ function createCore({
         identity = identityView(await registry.inspect(provider), provider);
       } catch {
         if (previous) {
-          return writeState(provider, previous, {
-            ...previous,
-            status: "check_failed",
+          return ephemeralFailure(provider, {
             stage: "identity_unproven",
-            failure_class: "identity_unproven"
+            failureClass: "identity_unproven",
+            previous
           });
         }
         return ephemeralFailure(provider, {
@@ -579,7 +578,8 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
       const proven = resultSessionId === sessionId
         && result?.terminal === true
         && result?.continuable === false
-        && terminalStatuses.has(result?.status);
+        && terminalStatuses.has(result?.status)
+        && terminalStatuses.has(result?.provider_status);
       if (!proven) {
         throw coordinatorError("session_close_unproven", "Provider close did not prove exact terminal session convergence.");
       }

@@ -229,7 +229,7 @@ test("session, probe, and update leases are mutually exclusive and terminal sess
     close: async (request) => {
       calls.push(["close", request ?? null]);
       return request
-        ? {sessionId: "s1", status: "completed", terminal: true, continuable: false}
+        ? {sessionId: "s1", status: "completed", provider_status: "completed", terminal: true, continuable: false}
         : {closed: true};
     },
     health: async () => ({healthy: true}),
@@ -386,7 +386,7 @@ test("provider gate preserves seven methods and releases a session lease only af
     close: async () => {
       closeAttempts += 1;
       if (closeAttempts === 1) throw new Error("not quiescent");
-      return {session_id: "session-1", status: "completed", terminal: true, continuable: false};
+      return {session_id: "session-1", status: "completed", provider_status: "completed", terminal: true, continuable: false};
     },
     health: async () => ({healthy: true}),
     list: async () => [{session_id: "session-1"}]
@@ -413,8 +413,8 @@ test("provider gate retains leases for contradictory close evidence and releases
   const provider = {
     spawn: async () => ({session_id: "session-1"}),
     close: async () => converged
-      ? {session_id: "session-1", status: "failed", terminal: true, continuable: false}
-      : {session_id: "session-1", status: "running", terminal: false, continuable: true}
+      ? {session_id: "session-1", status: "failed", provider_status: "failed", terminal: true, continuable: false}
+      : {session_id: "session-1", status: "completed", provider_status: "running", terminal: true, continuable: false}
   };
   const gate = createProviderGate({providerName: "claude-code", provider, coordinator});
 
@@ -456,7 +456,7 @@ test("duplicate provider session identifiers fail closed without replacing the o
   });
   const provider = {
     spawn: async () => ({session_id: "duplicate"}),
-    close: async () => ({session_id: "duplicate", status: "cancelled", terminal: true, continuable: false})
+    close: async () => ({session_id: "duplicate", status: "cancelled", provider_status: "cancelled", terminal: true, continuable: false})
   };
   const gate = createProviderGate({providerName: "claude-code", provider, coordinator});
 
@@ -550,6 +550,36 @@ test("unconfigured checker fails honestly while retaining the proven local ident
   assert.equal(state.failure_class, "provider_check_unconfigured");
   assert.equal(state.current_version, "3.0.0");
   assert.equal(state.current_identity_digest, "c".repeat(64));
+});
+
+test("identity-unproven check returns an ephemeral historical view without advancing persistent generation", async () => {
+  const store = createMemoryActivationStore();
+  await store.compareAndSwap("claude-code", 0, {
+    provider: "claude-code",
+    status: "current",
+    current_version: "1.2.3",
+    current_identity_digest: "a".repeat(64),
+    candidate_version: null,
+    candidate_identity_digest: null,
+    stage: "checked",
+    failure_class: null
+  });
+  const before = await store.read("claude-code");
+  const coordinator = createUpdateCoordinator({
+    registry: {inspect: async () => { throw Object.assign(new Error("not configured"), {code: "identity_unproven"}); }},
+    store
+  });
+
+  const state = (await coordinator.prepare({
+    invocationId: "historical-identity-unproven",
+    providers: ["claude-code"]
+  }))["claude-code"];
+  assert.equal(state.status, "check_failed");
+  assert.equal(state.stage, "identity_unproven");
+  assert.equal(state.current_version, "1.2.3");
+  assert.equal(state.current_identity_digest, "a".repeat(64));
+  assert.equal(state.generation, before.generation);
+  assert.deepEqual(await store.read("claude-code"), before);
 });
 
 test("stale check decisions cannot overwrite a newer update-ready generation", async () => {
