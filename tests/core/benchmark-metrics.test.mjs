@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {execFile} from "node:child_process";
+import {createHash} from "node:crypto";
 import {readFile, writeFile, mkdtemp, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -9,15 +10,24 @@ import test from "node:test";
 
 import {
   MAX_INPUT_BYTES,
+  readBoundedBenchmarkFile,
   summarizeBenchmark,
   validateBenchmarkInput
 } from "../../scripts/benchmark-metrics-from-results.mjs";
 
 const execFileAsync = promisify(execFile);
 const matrixUrl = new URL("../fixtures/benchmark/cases.json", import.meta.url);
+const protocolUrl = new URL("../../docs/benchmarks/v0.5-protocol.md", import.meta.url);
 const cliUrl = new URL("../../scripts/benchmark-metrics-from-results.mjs", import.meta.url);
 
 const sha = (character) => character.repeat(64);
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+const canonicalize = (value) => Array.isArray(value)
+  ? value.map(canonicalize)
+  : value && typeof value === "object"
+    ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([key, entry]) => [key, canonicalize(entry)]))
+    : value;
+const stableJson = (value) => JSON.stringify(canonicalize(value));
 
 const makeArm = ({
   arm,
@@ -80,7 +90,9 @@ const makeArm = ({
 });
 
 async function makeInput() {
-  const matrix = JSON.parse(await readFile(matrixUrl, "utf8"));
+  const matrixRaw = await readFile(matrixUrl);
+  const protocolRaw = await readFile(protocolUrl);
+  const matrix = JSON.parse(matrixRaw.toString("utf8"));
   const pairs = matrix.pairs.map((entry, index) => {
     const aProvider = entry.frozen_provider ?? (index % 2 === 0 ? "claude" : "grok");
     const bProvider = entry.frozen_provider ?? (index % 2 === 0 ? "grok" : "claude");
@@ -89,25 +101,47 @@ async function makeInput() {
     if (entry.stratum === "continuation_isolation") {
       b.workflow = "v05_same_session_team";
     }
-    return {
-      ...entry,
-      base_sha: sha(String((index % 9) + 1)),
+    const frozenFacts = {
       objective_digest: sha("c"),
+      base_sha: sha(String((index % 9) + 1)),
       ownership_digest: sha("d"),
       acceptance_digest: sha("e"),
+      entitlement_digest: sha("1"),
+      quality_floor: entry.task_level === "L3" ? "frontier" : "balanced",
+      cache_temperature: index % 2 === 0 ? "warm" : "cold",
+      noise_floor_bytes: 1_048_576,
+      artifact_budget_bytes: 10_000_000,
+      verification_slot_limit: 2,
+      verification_slot_digest: sha("2")
+    };
+    const frozenFactsDigest = digest(stableJson(frozenFacts));
+    for (const arm of [a, b]) {
+      arm.frozen_facts_digest = frozenFactsDigest;
+      arm.acceptance.command_evidence_digest = frozenFacts.acceptance_digest;
+    }
+    return {
+      ...entry,
+      case_digest: digest(stableJson(entry)),
+      frozen_facts: frozenFacts,
+      frozen_facts_digest: frozenFactsDigest,
       arms: {A: a, B: b}
     };
   });
   return {
     benchmark_version: "benchmark-result-v0.5",
     protocol_version: "v0.5-nine-pair-1",
+    protocol_digest: digest(protocolRaw),
+    cases_digest: digest(matrixRaw),
     protocol_frozen_at: "2026-08-12T00:00:00.000Z",
     build: {plugin_version: "0.5.0-rc.1", build_identity: "v0.5-test+build.1", git_sha: sha("f")},
     pairs,
-    stop_state: {triggered: false, reason: null, stopped_at_pair: null, failed_arm: null, failure_receipt_digest: null, unrun_arms: []},
+    stop_state: {triggered: false, reason: null, stopped_at_pair: null, failed_arm: null, failed_receipt: null, failure_receipt_digest: null, unrun_arms: []},
     defect_observation: {
       status: "pending",
       days_observed: 0,
+      window_started_at: null,
+      window_ended_at: null,
+      pairs_observed: 9,
       control_accepted: 9,
       treatment_accepted: 9,
       control_escaped: 0,
@@ -136,6 +170,9 @@ test("a qualifying Day-0 sample is provisional because observation and activatio
   assert.equal(result.day0_provisional, true);
   assert.equal(result.release_go, false);
   assert.equal(result.decision, "provisional_quality_go");
+  assert.equal(result.protocol_version, "v0.5-nine-pair-1");
+  assert.match(result.protocol_digest, /^[a-f0-9]{64}$/);
+  assert.match(result.cases_digest, /^[a-f0-9]{64}$/);
   assert.equal(result.quality.accepted_rate.B, 1);
   assert.equal(result.quality.median_delta, 5);
   assert.equal(result.quality.wins, 9);
@@ -148,6 +185,8 @@ test("release go requires a complete seven-day window and passed actual activati
   const input = await makeInput();
   input.defect_observation.status = "complete";
   input.defect_observation.days_observed = 7;
+  input.defect_observation.window_started_at = "2026-08-12T00:00:00.000Z";
+  input.defect_observation.window_ended_at = "2026-08-19T00:00:00.000Z";
   input.activation_gate = {status: "passed", receipt_digest: sha("9")};
   const result = summarizeBenchmark(input);
   assert.equal(result.release_go, true);
@@ -171,10 +210,74 @@ test("the executable schema rejects unknown and sensitive fields and bounds rece
   wrongContract.benchmark_version = "invented-contract";
   assert.match((await validateBenchmarkInput(wrongContract)).join("\n"), /expected const/);
 
+  const wrongProtocol = structuredClone(valid);
+  wrongProtocol.protocol_version = "v0.5-invented";
+  assert.match((await validateBenchmarkInput(wrongProtocol)).join("\n"), /expected const|protocol/i);
+
+  for (const sensitiveValue of [
+    "Bearer abcdefghijklmnopqrstuvwxyz123456",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature-value",
+    ["sk", "prohibited-value-1234567890123456"].join("-"),
+    ["", "Users", "private", "credential-file"].join("/"),
+    ["", "opt", "private-app", "config"].join("/"),
+    "https://10.1.2.3/private",
+    ["postgres", "//named-user:prohibited-pass@public.example/db"].join(":"),
+    "build-cache.internal",
+    "opaqueCredentialValueABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  ]) {
+    const deepSensitive = structuredClone(valid);
+    deepSensitive.pairs[0].arms.A.build_identity = sensitiveValue;
+    const errors = await validateBenchmarkInput(deepSensitive);
+    assert.match(errors.join("\n"), /sensitive value shape/i);
+    assert.doesNotMatch(errors.join("\n"), new RegExp(sensitiveValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+
   const oversized = structuredClone(valid);
   oversized.pairs[0].arms.A.build_identity = "x".repeat(70_000);
   assert.match((await validateBenchmarkInput(oversized)).join("\n"), /maxLength|receipt.*bytes/i);
   assert.ok(MAX_INPUT_BYTES <= 1_048_576);
+});
+
+test("bounded file input rejects an oversized file before JSON parsing", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-team-benchmark-bounded-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const inputPath = join(directory, "oversized.json");
+  await writeFile(inputPath, Buffer.alloc(MAX_INPUT_BYTES + 1, 0x20));
+  await assert.rejects(readBoundedBenchmarkFile(inputPath), /exceeds.*bytes/i);
+});
+
+test("runtime binds the protocol, frozen cases, facts, commands, task metadata, and artifact policy", async () => {
+  const valid = await makeInput();
+  assert.deepEqual(await validateBenchmarkInput(valid), []);
+  const mutations = [
+    (input) => { input.cases_digest = sha("0"); },
+    (input) => { input.protocol_digest = sha("0"); },
+    (input) => { input.pairs[0].case_digest = sha("0"); },
+    (input) => { input.pairs[0].task_class = "interface_review"; },
+    (input) => { input.pairs[0].frozen_facts.quality_floor = "fast"; },
+    (input) => { input.pairs[0].arms.A.frozen_facts_digest = sha("0"); },
+    (input) => { input.pairs[0].arms.B.acceptance.command_evidence_digest = sha("0"); },
+    (input) => { input.pairs[0].arms.B.artifacts.noise_floor_bytes -= 1; },
+    (input) => { input.pairs[0].arms.B.artifacts.budget_bytes -= 1; }
+  ];
+  for (const mutate of mutations) {
+    const input = structuredClone(valid);
+    mutate(input);
+    assert.notDeepEqual(await validateBenchmarkInput(input), []);
+  }
+});
+
+test("acceptance passes only with a nonzero fully-passed command receipt", async () => {
+  const valid = await makeInput();
+  for (const change of [
+    {passed: true, commands_total: 0, commands_passed: 0},
+    {passed: true, commands_total: 2, commands_passed: 1},
+    {passed: false, commands_total: 2, commands_passed: 2}
+  ]) {
+    const input = structuredClone(valid);
+    Object.assign(input.pairs[0].arms.A.acceptance, change);
+    assert.match((await validateBenchmarkInput(input)).join("\n"), /acceptance|commands/i);
+  }
 });
 
 test("quality gates fail closed for insufficient wins, negative categories, drift, findings, and ownership escape", async () => {
@@ -205,6 +308,7 @@ test("diagnostics cap timeouts and report incomparable units and zero accepted d
     pair.arms.A.accepted = false;
     pair.arms.A.terminal_state = "failed";
     pair.arms.A.acceptance.passed = false;
+    pair.arms.A.acceptance.commands_passed = 1;
   }
   const result = summarizeBenchmark(input);
   assert.equal(result.diagnostics.pairs[0].capped_ttvr_ms.A, 2_000);
@@ -233,9 +337,16 @@ test("a stop receipt preserves partial evidence and lists arms that were not sta
     reason: "model_drift",
     stopped_at_pair: "pair-03",
     failed_arm: "pair-03:B",
-    failure_receipt_digest: sha("8"),
+    failed_receipt: structuredClone(input.pairs[2].arms.B),
+    failure_receipt_digest: null,
     unrun_arms: ["pair-04:A", "pair-04:B", "pair-05:A", "pair-05:B"]
   };
+  input.pairs[2].arms.B.terminal_state = "protocol_failed";
+  input.pairs[2].arms.B.accepted = false;
+  input.pairs[2].arms.B.acceptance.passed = false;
+  input.pairs[2].arms.B.acceptance.commands_passed = 1;
+  input.stop_state.failed_receipt = structuredClone(input.pairs[2].arms.B);
+  input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
   const result = summarizeBenchmark(input);
   assert.equal(result.partial, true);
   assert.equal(result.decision, "stopped");
@@ -252,14 +363,112 @@ test("a stop before the first complete pair still produces a bounded partial sum
     reason: "ownership_escape",
     stopped_at_pair: "pair-01",
     failed_arm: "pair-01:A",
-    failure_receipt_digest: sha("7"),
+    failed_receipt: structuredClone((await makeInput()).pairs[0].arms.A),
+    failure_receipt_digest: null,
     unrun_arms: ["pair-01:B", "pair-02:A", "pair-02:B"]
   };
+  input.stop_state.failed_receipt.terminal_state = "failed";
+  input.stop_state.failed_receipt.accepted = false;
+  input.stop_state.failed_receipt.acceptance.passed = false;
+  input.stop_state.failed_receipt.acceptance.commands_passed = 1;
+  input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
   const result = summarizeBenchmark(input);
   assert.equal(result.complete_pairs, 0);
   assert.equal(result.partial, true);
   assert.equal(result.decision, "stopped");
   assert.equal(result.quality_go, false);
+});
+
+test("stop evidence must identify and hash an actually failed or stopped receipt", async () => {
+  const input = await makeInput();
+  input.stop_state = {
+    triggered: true,
+    reason: "model_drift",
+    stopped_at_pair: "pair-01",
+    failed_arm: "pair-01:A",
+    failed_receipt: structuredClone(input.pairs[0].arms.A),
+    failure_receipt_digest: null,
+    unrun_arms: ["pair-01:B"]
+  };
+  input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
+  assert.match((await validateBenchmarkInput(input)).join("\n"), /failed|stopped|terminal/i);
+});
+
+test("defect release gate binds exact seven-day dates and actual accepted denominators", async () => {
+  const input = await makeInput();
+  input.defect_observation = {
+    ...input.defect_observation,
+    status: "complete",
+    days_observed: 7,
+    window_started_at: "2026-08-12T00:00:00.000Z",
+    window_ended_at: "2026-08-19T00:00:00.000Z"
+  };
+  input.activation_gate = {status: "passed", receipt_digest: sha("9")};
+  assert.equal(summarizeBenchmark(input).release_go, true);
+
+  for (const mutate of [
+    (value) => { value.defect_observation.window_ended_at = "2026-08-18T23:59:59.999Z"; },
+    (value) => { value.defect_observation.treatment_accepted -= 1; },
+    (value) => { value.defect_observation.pairs_observed = 8; }
+  ]) {
+    const changed = structuredClone(input);
+    mutate(changed);
+    assert.equal(summarizeBenchmark(changed).release_go, false);
+  }
+});
+
+test("artifact pollution, budget, and comparison evidence are release gates and retained diagnostics", async () => {
+  const input = await makeInput();
+  input.pairs[0].arms.B.artifacts.after_bytes = 11_000_001;
+  input.pairs[1].arms.B.artifacts.undeclared_roots = 1;
+  const result = summarizeBenchmark(input);
+  assert.equal(result.quality_go, false);
+  assert.equal(result.gates.artifact_budget, false);
+  assert.equal(result.gates.no_artifact_pollution, false);
+  assert.equal(result.diagnostics.artifacts.cold_builds.A, 0);
+  assert.equal(result.diagnostics.artifacts.source_worktree_bytes.B, 9_000);
+  assert.equal(result.diagnostics.pairs[0].artifacts.B.budget_exceeded, true);
+});
+
+test("quality thresholds include their exact passing and failing edges", async () => {
+  const atEdge = await makeInput();
+  for (const [index, pair] of atEdge.pairs.entries()) {
+    for (const category of ["correctness", "completeness", "maintainability", "evidence", "scope_discipline"]) {
+      pair.arms.A.quality_rubric[category] = 3;
+      pair.arms.B.quality_rubric[category] = 3;
+    }
+    if (index < 6) {
+      pair.arms.B.quality_rubric.correctness = 4;
+      pair.arms.B.quality_rubric.completeness = 4;
+    }
+    if (index >= 7) {
+      for (const arm of [pair.arms.A, pair.arms.B]) {
+        arm.accepted = false;
+        arm.terminal_state = "failed";
+        arm.acceptance.passed = false;
+        arm.acceptance.commands_passed = 1;
+      }
+    }
+  }
+  const passing = summarizeBenchmark(atEdge);
+  assert.equal(passing.quality.median_delta, 2);
+  assert.equal(passing.quality.wins, 6);
+  assert.equal(passing.quality.accepted_rate.B, 7 / 9);
+  assert.equal(passing.quality_go, true);
+
+  const belowAcceptance = structuredClone(atEdge);
+  for (const arm of [belowAcceptance.pairs[6].arms.A, belowAcceptance.pairs[6].arms.B]) {
+    arm.accepted = false;
+    arm.terminal_state = "failed";
+    arm.acceptance.passed = false;
+    arm.acceptance.commands_passed = 1;
+  }
+  assert.equal(summarizeBenchmark(belowAcceptance).quality_go, false);
+
+  const belowWins = structuredClone(atEdge);
+  belowWins.pairs[5].arms.B.quality_rubric.correctness = 3;
+  belowWins.pairs[5].arms.B.quality_rubric.completeness = 3;
+  assert.equal(summarizeBenchmark(belowWins).quality_go, false);
 });
 
 test("CLI emits bounded JSON and exits one for a non-go result", async (t) => {

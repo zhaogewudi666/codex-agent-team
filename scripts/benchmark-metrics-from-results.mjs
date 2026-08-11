@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import {readFile, writeFile} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {open, writeFile} from "node:fs/promises";
 import {readFileSync} from "node:fs";
 import process from "node:process";
 import {fileURLToPath} from "node:url";
@@ -11,11 +12,36 @@ export const MAX_OUTPUT_BYTES = 262_144;
 
 const SCHEMA_URL = new URL("../schemas/benchmark-result.schema.json", import.meta.url);
 const SCHEMA = JSON.parse(readFileSync(SCHEMA_URL, "utf8"));
+const CASES_URL = new URL("../tests/fixtures/benchmark/cases.json", import.meta.url);
+const PROTOCOL_URL = new URL("../docs/benchmarks/v0.5-protocol.md", import.meta.url);
+const CASES_RAW = readFileSync(CASES_URL);
+const PROTOCOL_RAW = readFileSync(PROTOCOL_URL);
+const CASES = JSON.parse(CASES_RAW.toString("utf8"));
+export const CASES_DIGEST = createHash("sha256").update(CASES_RAW).digest("hex");
+export const PROTOCOL_DIGEST = createHash("sha256").update(PROTOCOL_RAW).digest("hex");
 const QUALITY_CATEGORIES = ["correctness", "completeness", "maintainability", "evidence", "scope_discipline"];
 const FORBIDDEN_FIELD = /(?:^|_)(?:prompt|response|reasoning|secret|credential|cookie|token|cwd|path|paths|private_key)(?:_|$)/i;
+const SENSITIVE_VALUE_PATTERNS = [
+  /\bBearer\s+\S+/i,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  /\b(?:sk|xai)-[A-Za-z0-9._-]{16,}\b|\b(?:ghp|github_pat)_[A-Za-z0-9_]{16,}\b|\bAKIA[A-Z0-9]{16}\b/,
+  /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /(?:^|\s)(?:\/(?!\/)[^\s]+|[A-Za-z]:[\\/][^\s]+|\\\\[^\\/]+[\\/][^\s]+)/,
+  /(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+|\/|$)/i,
+  /\b[A-Za-z0-9.-]{1,253}\.(?:local|internal|lan)(?::\d+|\/|$)/i
+];
+const GENERIC_TOKEN = /^(?=.{32,128}$)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]+$/;
 
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-const byteLength = (value) => Buffer.byteLength(JSON.stringify(value));
+const byteLength = (value) => Buffer.byteLength(JSON.stringify(value) ?? "");
+const canonicalize = (value) => Array.isArray(value)
+  ? value.map(canonicalize)
+  : isObject(value)
+    ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([key, entry]) => [key, canonicalize(entry)]))
+    : value;
+const canonicalJson = (value) => JSON.stringify(canonicalize(value));
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+const CASE_BY_ID = new Map(CASES.pairs.map((entry) => [entry.pair_id, entry]));
 
 function resolveRef(root, reference) {
   if (!reference.startsWith("#/")) throw new Error(`unsupported schema reference: ${reference}`);
@@ -33,6 +59,10 @@ function typeMatches(type, value) {
 
 function collectSchemaErrors(schema, value, path = "$", root = SCHEMA) {
   if (schema.$ref) return collectSchemaErrors(resolveRef(root, schema.$ref), value, path, root);
+  if (schema.anyOf) {
+    if (schema.anyOf.some((candidate) => collectSchemaErrors(candidate, value, path, root).length === 0)) return [];
+    return [`${path}: expected one allowed schema shape`];
+  }
   const errors = [];
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
@@ -57,7 +87,6 @@ function collectSchemaErrors(schema, value, path = "$", root = SCHEMA) {
   if (isObject(value)) {
     for (const required of schema.required ?? []) if (!Object.hasOwn(value, required)) errors.push(`${path}: missing required property ${required}`);
     for (const [key, entry] of Object.entries(value)) {
-      if (FORBIDDEN_FIELD.test(key)) errors.push(`${path}.${key}: forbidden field name`);
       if (schema.properties?.[key]) errors.push(...collectSchemaErrors(schema.properties[key], entry, `${path}.${key}`, root));
       else if (schema.additionalProperties === false) errors.push(`${path}: unexpected additional property ${key}`);
     }
@@ -65,24 +94,69 @@ function collectSchemaErrors(schema, value, path = "$", root = SCHEMA) {
   return errors;
 }
 
+function collectSensitiveErrors(value, path = "$") {
+  const errors = [];
+  if (typeof value === "string") {
+    const tokenLike = GENERIC_TOKEN.test(value) && !/^[a-f0-9]{64}$/.test(value);
+    if (tokenLike || SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value))) errors.push(`${path}: contains forbidden sensitive value shape`);
+    return errors;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) => errors.push(...collectSensitiveErrors(entry, `${path}[${index}]`)));
+  } else if (isObject(value)) {
+    for (const [key, entry] of Object.entries(value)) {
+      if (FORBIDDEN_FIELD.test(key)) errors.push(`${path}.${key}: forbidden field name`);
+      errors.push(...collectSensitiveErrors(entry, `${path}.${key}`));
+    }
+  }
+  return errors;
+}
+
+function armSemanticErrors(arm, path) {
+  const errors = [];
+  if (!isObject(arm)) return errors;
+  if (arm.terminal_ms < arm.dispatch_ready_ms) errors.push(`${path}: terminal timestamp precedes dispatch`);
+  const acceptedTerminal = arm.terminal_state === "accepted";
+  if (arm.accepted !== acceptedTerminal) errors.push(`${path}: accepted flag contradicts terminal state`);
+  const commandsPass = arm.acceptance?.commands_total > 0 && arm.acceptance.commands_passed === arm.acceptance.commands_total;
+  if (arm.acceptance?.passed !== commandsPass) errors.push(`${path}.acceptance: passed must equal nonzero fully-passed commands`);
+  if (arm.accepted && !commandsPass) errors.push(`${path}: accepted result requires passing command evidence`);
+  if ((arm.acceptance?.commands_passed ?? 0) > (arm.acceptance?.commands_total ?? 0)) errors.push(`${path}.acceptance: passed commands exceed total`);
+  if (arm.cost?.class === "unavailable" && (arm.cost.unit !== null || arm.cost.value !== null || arm.cost.comparable !== false)) errors.push(`${path}.cost: unavailable evidence must have null unit/value and comparable false`);
+  if (byteLength(arm) > MAX_ARM_RECEIPT_BYTES) errors.push(`${path}: receipt exceeds ${MAX_ARM_RECEIPT_BYTES} bytes`);
+  return errors;
+}
+
 function semanticErrors(input) {
   const errors = [];
   if (!isObject(input)) return errors;
   const ids = new Set();
+  if (input.protocol_digest !== PROTOCOL_DIGEST) errors.push("$.protocol_digest: does not bind the frozen protocol");
+  if (input.cases_digest !== CASES_DIGEST) errors.push("$.cases_digest: does not bind the frozen cases fixture");
   for (const [index, pair] of (input.pairs ?? []).entries()) {
     if (!isObject(pair) || !isObject(pair.arms)) continue;
     if (ids.has(pair.pair_id)) errors.push(`$.pairs[${index}].pair_id: duplicate pair id`);
     ids.add(pair.pair_id);
+    const frozenCase = CASE_BY_ID.get(pair.pair_id);
+    if (!frozenCase) {
+      errors.push(`$.pairs[${index}].pair_id: not present in frozen cases fixture`);
+    } else {
+      if (pair.case_digest !== digest(canonicalJson(frozenCase))) errors.push(`$.pairs[${index}].case_digest: does not bind frozen case`);
+      for (const key of ["task_class", "task_level", "mode", "stratum", "frozen_provider", "arm_order"]) {
+        if (pair[key] !== frozenCase[key]) errors.push(`$.pairs[${index}].${key}: differs from frozen case`);
+      }
+    }
+    const frozenFactsDigest = isObject(pair.frozen_facts) ? digest(canonicalJson(pair.frozen_facts)) : null;
+    if (pair.frozen_facts_digest !== frozenFactsDigest) errors.push(`$.pairs[${index}].frozen_facts_digest: does not bind frozen facts`);
     for (const armName of ["A", "B"]) {
       const arm = pair.arms[armName];
       if (!isObject(arm)) continue;
       if (arm.arm !== armName) errors.push(`$.pairs[${index}].arms.${armName}.arm: receipt is bound to the wrong arm`);
-      if (arm.terminal_ms < arm.dispatch_ready_ms) errors.push(`$.pairs[${index}].arms.${armName}: terminal timestamp precedes dispatch`);
-      const accepted = arm.terminal_state === "accepted";
-      if (arm.accepted !== accepted || arm.acceptance?.passed !== accepted) errors.push(`$.pairs[${index}].arms.${armName}: acceptance contradicts terminal state`);
-      if ((arm.acceptance?.commands_passed ?? 0) > (arm.acceptance?.commands_total ?? 0)) errors.push(`$.pairs[${index}].arms.${armName}.acceptance: passed commands exceed total`);
-      if (arm.cost?.class === "unavailable" && (arm.cost.unit !== null || arm.cost.value !== null || arm.cost.comparable !== false)) errors.push(`$.pairs[${index}].arms.${armName}.cost: unavailable evidence must have null unit/value and comparable false`);
-      if (byteLength(arm) > MAX_ARM_RECEIPT_BYTES) errors.push(`$.pairs[${index}].arms.${armName}: receipt exceeds ${MAX_ARM_RECEIPT_BYTES} bytes`);
+      errors.push(...armSemanticErrors(arm, `$.pairs[${index}].arms.${armName}`));
+      if (arm.frozen_facts_digest !== pair.frozen_facts_digest) errors.push(`$.pairs[${index}].arms.${armName}.frozen_facts_digest: differs from pair`);
+      if (arm.acceptance?.command_evidence_digest !== pair.frozen_facts?.acceptance_digest) errors.push(`$.pairs[${index}].arms.${armName}.acceptance.command_evidence_digest: differs from frozen acceptance commands`);
+      if (arm.artifacts?.noise_floor_bytes !== pair.frozen_facts?.noise_floor_bytes) errors.push(`$.pairs[${index}].arms.${armName}.artifacts.noise_floor_bytes: differs from frozen facts`);
+      if (arm.artifacts?.budget_bytes !== pair.frozen_facts?.artifact_budget_bytes) errors.push(`$.pairs[${index}].arms.${armName}.artifacts.budget_bytes: differs from frozen facts`);
     }
     if (pair.arms.A?.workflow?.startsWith("v05_") || !pair.arms.B?.workflow?.startsWith("v05_")) errors.push(`$.pairs[${index}].arms: workflow labels do not match A/control and B/treatment`);
     if (pair.stratum === "continuation_isolation") {
@@ -95,8 +169,24 @@ function semanticErrors(input) {
   }
   const stop = input.stop_state;
   if (isObject(stop)) {
-    if (stop.triggered && (!stop.reason || !stop.stopped_at_pair || !stop.failed_arm || !stop.failure_receipt_digest)) errors.push("$.stop_state: a triggered stop needs reason, stopped_at_pair, failed_arm, and failure_receipt_digest");
-    if (!stop.triggered && (stop.reason !== null || stop.stopped_at_pair !== null || stop.failed_arm !== null || stop.failure_receipt_digest !== null || stop.unrun_arms?.length)) errors.push("$.stop_state: a non-triggered stop cannot carry stop evidence");
+    if (stop.triggered && (!stop.reason || !stop.stopped_at_pair || !stop.failed_arm || !stop.failed_receipt || !stop.failure_receipt_digest)) errors.push("$.stop_state: a triggered stop needs bounded failed receipt evidence");
+    if (!stop.triggered && (stop.reason !== null || stop.stopped_at_pair !== null || stop.failed_arm !== null || stop.failed_receipt !== null || stop.failure_receipt_digest !== null || stop.unrun_arms?.length)) errors.push("$.stop_state: a non-triggered stop cannot carry stop evidence");
+    if (stop.triggered && isObject(stop.failed_receipt)) {
+      errors.push(...armSemanticErrors(stop.failed_receipt, "$.stop_state.failed_receipt"));
+      const [pairId, armName] = stop.failed_arm?.split(":") ?? [];
+      if (pairId !== stop.stopped_at_pair || stop.failed_receipt.arm !== armName) errors.push("$.stop_state.failed_arm: does not identify failed receipt");
+      if (!["failed", "cancelled", "timed_out", "protocol_failed"].includes(stop.failed_receipt.terminal_state) || stop.failed_receipt.accepted) errors.push("$.stop_state.failed_receipt: must be an actually failed or stopped arm");
+      if (stop.failure_receipt_digest !== digest(canonicalJson(stop.failed_receipt))) errors.push("$.stop_state.failure_receipt_digest: does not bind failed receipt");
+      const completed = input.pairs?.find((pair) => pair.pair_id === pairId)?.arms?.[armName];
+      if (completed && canonicalJson(completed) !== canonicalJson(stop.failed_receipt)) errors.push("$.stop_state.failed_receipt: differs from referenced completed arm");
+      if (!CASE_BY_ID.has(pairId)) errors.push("$.stop_state.stopped_at_pair: not present in frozen cases fixture");
+      if (new Set(stop.unrun_arms).size !== stop.unrun_arms.length) errors.push("$.stop_state.unrun_arms: duplicate unrun arm");
+      if (stop.unrun_arms.includes(stop.failed_arm)) errors.push("$.stop_state.unrun_arms: failed arm cannot also be unrun");
+      for (const unrun of stop.unrun_arms) {
+        const [unrunPair] = unrun.split(":");
+        if (input.pairs?.some((pair) => pair.pair_id === unrunPair)) errors.push("$.stop_state.unrun_arms: completed pair cannot be unrun");
+      }
+    }
   }
   const activation = input.activation_gate;
   if (isObject(activation) && ((activation.status === "passed") !== (typeof activation.receipt_digest === "string"))) errors.push("$.activation_gate: only a passed actual activation has a receipt digest");
@@ -105,16 +195,64 @@ function semanticErrors(input) {
   return errors;
 }
 
-export async function validateBenchmarkInput(input) {
-  if (byteLength(input) > MAX_INPUT_BYTES) return [`$: input exceeds ${MAX_INPUT_BYTES} bytes`];
-  return [...collectSchemaErrors(SCHEMA, input), ...semanticErrors(input)];
+export function validateBenchmarkInput(input) {
+  return byteLength(input) > MAX_INPUT_BYTES
+    ? [`$: input exceeds ${MAX_INPUT_BYTES} bytes`]
+    : [...collectSchemaErrors(SCHEMA, input), ...collectSensitiveErrors(input), ...semanticErrors(input)];
 }
 
-function validateSync(input) {
-  const errors = byteLength(input) > MAX_INPUT_BYTES
-    ? [`$: input exceeds ${MAX_INPUT_BYTES} bytes`]
-    : [...collectSchemaErrors(SCHEMA, input), ...semanticErrors(input)];
-  if (errors.length) throw new Error(`invalid benchmark input:\n${errors.join("\n")}`);
+function assertValidBenchmarkInput(input) {
+  const errors = validateBenchmarkInput(input);
+  if (errors.length) {
+    const error = new Error(`invalid benchmark input:\n${errors.join("\n")}`);
+    error.benchmarkSafe = true;
+    throw error;
+  }
+}
+
+function safeError(message) {
+  const error = new Error(message);
+  error.benchmarkSafe = true;
+  return error;
+}
+
+export async function readBoundedBenchmarkFile(inputName) {
+  let handle;
+  try {
+    handle = await open(inputName, "r");
+  } catch {
+    throw safeError("benchmark input open failed");
+  }
+  try {
+    let stats;
+    try {
+      stats = await handle.stat();
+    } catch {
+      throw safeError("benchmark input stat failed");
+    }
+    if (!stats.isFile()) throw safeError("benchmark input must be a regular file");
+    if (stats.size > MAX_INPUT_BYTES) throw safeError(`benchmark input exceeds ${MAX_INPUT_BYTES} bytes`);
+    const buffer = Buffer.alloc(MAX_INPUT_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      let chunk;
+      try {
+        chunk = await handle.read(buffer, total, buffer.length - total, total);
+      } catch {
+        throw safeError("benchmark input read failed");
+      }
+      if (chunk.bytesRead === 0) break;
+      total += chunk.bytesRead;
+    }
+    if (total > MAX_INPUT_BYTES) throw safeError(`benchmark input exceeds ${MAX_INPUT_BYTES} bytes`);
+    try {
+      return JSON.parse(buffer.subarray(0, total).toString("utf8"));
+    } catch {
+      throw safeError("benchmark input is not valid JSON");
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 function median(values) {
@@ -133,16 +271,35 @@ function cappedTtvr(arm) {
   return Math.max(1, Math.min(arm.frozen_timeout_ms, arm.terminal_ms - arm.dispatch_ready_ms));
 }
 
-function artifactAmplification(pair) {
-  const a = pair.arms.A.artifacts;
-  const b = pair.arms.B.artifacts;
-  if (!a.attributable || !b.attributable || a.before_bytes === null || a.after_bytes === null || b.before_bytes === null || b.after_bytes === null) return "unavailable";
-  if (a.noise_floor_bytes !== b.noise_floor_bytes) return "unavailable";
-  const aGrowth = Math.max(0, a.after_bytes - a.before_bytes - a.noise_floor_bytes);
-  const bGrowth = Math.max(0, b.after_bytes - b.before_bytes - b.noise_floor_bytes);
-  if (aGrowth === 0 && bGrowth === 0) return 1;
-  if (aGrowth === 0) return "infinity";
-  return bGrowth / aGrowth;
+function armArtifactEvidence(artifacts) {
+  const attributable = artifacts.attributable && artifacts.before_bytes !== null && artifacts.after_bytes !== null;
+  const rawGrowth = attributable ? Math.max(0, artifacts.after_bytes - artifacts.before_bytes) : "unavailable";
+  const effectiveGrowth = typeof rawGrowth === "number" ? Math.max(0, rawGrowth - artifacts.noise_floor_bytes) : "unavailable";
+  return {
+    attributable,
+    raw_growth_bytes: rawGrowth,
+    effective_growth_bytes: effectiveGrowth,
+    budget_exceeded: typeof rawGrowth !== "number" || rawGrowth > artifacts.budget_bytes,
+    undeclared_roots: artifacts.undeclared_roots,
+    cold_builds: artifacts.cold_builds,
+    generated_roots: artifacts.generated_roots,
+    source_worktree_bytes: artifacts.source_worktree_bytes
+  };
+}
+
+function pairArtifactEvidence(pair) {
+  const A = armArtifactEvidence(pair.arms.A.artifacts);
+  const B = armArtifactEvidence(pair.arms.B.artifacts);
+  const comparable = A.attributable && B.attributable
+    && pair.arms.A.artifacts.noise_floor_bytes === pair.arms.B.artifacts.noise_floor_bytes
+    && pair.arms.A.artifacts.budget_bytes === pair.arms.B.artifacts.budget_bytes;
+  let amplification = "unavailable";
+  if (comparable) {
+    if (A.effective_growth_bytes === 0 && B.effective_growth_bytes === 0) amplification = 1;
+    else if (A.effective_growth_bytes === 0) amplification = "infinity";
+    else amplification = B.effective_growth_bytes / A.effective_growth_bytes;
+  }
+  return {comparable, amplification, A, B};
 }
 
 function costDiagnostics(pairs) {
@@ -180,9 +337,20 @@ function costDiagnostics(pairs) {
   return result;
 }
 
-function defectGate(observation) {
-  if (observation.status !== "complete" || observation.days_observed < 7) return false;
+function defectGate(observation, pairs) {
+  if (observation.status !== "complete" || observation.days_observed < 7 || pairs.length < 9) return false;
+  if (observation.pairs_observed !== pairs.length) return false;
+  const actualControl = pairs.filter((pair) => pair.arms.A.accepted).length;
+  const actualTreatment = pairs.filter((pair) => pair.arms.B.accepted).length;
+  if (observation.control_accepted !== actualControl || observation.treatment_accepted !== actualTreatment) return false;
   if (observation.control_accepted === 0 || observation.treatment_accepted === 0) return false;
+  const started = Date.parse(observation.window_started_at);
+  const ended = Date.parse(observation.window_ended_at);
+  const exactDates = Number.isFinite(started) && Number.isFinite(ended)
+    && new Date(started).toISOString() === observation.window_started_at
+    && new Date(ended).toISOString() === observation.window_ended_at
+    && ended - started === observation.days_observed * 86_400_000;
+  if (!exactDates) return false;
   const controlRate = observation.control_escaped / observation.control_accepted;
   const treatmentRate = observation.treatment_escaped / observation.treatment_accepted;
   return treatmentRate <= controlRate
@@ -191,7 +359,7 @@ function defectGate(observation) {
 }
 
 export function summarizeBenchmark(input) {
-  validateSync(input);
+  assertValidBenchmarkInput(input);
   const pairs = input.pairs;
   const acceptedA = pairs.filter((pair) => pair.arms.A.accepted).length;
   const acceptedB = pairs.filter((pair) => pair.arms.B.accepted).length;
@@ -207,13 +375,15 @@ export function summarizeBenchmark(input) {
   const pairDiagnostics = pairs.map((pair) => {
     const aTtvr = cappedTtvr(pair.arms.A);
     const bTtvr = cappedTtvr(pair.arms.B);
+    const artifacts = pairArtifactEvidence(pair);
     return {
       pair_id: pair.pair_id,
       stratum: pair.stratum,
       quality: {A: score(pair.arms.A), B: score(pair.arms.B), delta: score(pair.arms.B) - score(pair.arms.A)},
       capped_ttvr_ms: {A: aTtvr, B: bTtvr},
       ttvr_improvement: 1 - (bTtvr / aTtvr),
-      artifact_amplification: artifactAmplification(pair)
+      artifact_amplification: artifacts.amplification,
+      artifacts: {comparable: artifacts.comparable, A: artifacts.A, B: artifacts.B}
     };
   });
   const ttvrs = pairDiagnostics.map(({ttvr_improvement}) => ttvr_improvement);
@@ -238,8 +408,11 @@ export function summarizeBenchmark(input) {
     no_model_drift: pairs.every((pair) => [pair.arms.A, pair.arms.B].every((arm) => arm.model === arm.attested_model)),
     no_ownership_escape: pairs.every((pair) => [pair.arms.A, pair.arms.B].every((arm) => arm.ownership === "clean")),
     zero_blocking_findings: pairs.every((pair) => [pair.arms.A, pair.arms.B].every((arm) => arm.blind_review.critical === 0 && arm.blind_review.important === 0)),
+    artifact_noise_comparable: pairDiagnostics.every((pair) => pair.artifacts.comparable),
+    artifact_budget: pairDiagnostics.every((pair) => !pair.artifacts.A.budget_exceeded && !pair.artifacts.B.budget_exceeded),
+    no_artifact_pollution: pairDiagnostics.every((pair) => pair.artifacts.A.undeclared_roots === 0 && pair.artifacts.B.undeclared_roots === 0),
     no_stop_gate: !input.stop_state.triggered,
-    defect_window: defectGate(input.defect_observation),
+    defect_window: defectGate(input.defect_observation, pairs),
     actual_activation: input.activation_gate.status === "passed"
   };
   const day0GateNames = Object.keys(gates).filter((name) => !["defect_window", "actual_activation"].includes(name));
@@ -256,6 +429,8 @@ export function summarizeBenchmark(input) {
   const result = {
     summary_version: "benchmark-summary-v0.5",
     protocol_version: input.protocol_version,
+    protocol_digest: PROTOCOL_DIGEST,
+    cases_digest: CASES_DIGEST,
     build_identity: input.build.build_identity,
     complete_pairs: pairs.length,
     partial,
@@ -275,6 +450,9 @@ export function summarizeBenchmark(input) {
     defect_observation: {
       status: input.defect_observation.status,
       days_observed: input.defect_observation.days_observed,
+      window_started_at: input.defect_observation.window_started_at,
+      window_ended_at: input.defect_observation.window_ended_at,
+      pairs_observed: input.defect_observation.pairs_observed,
       control_rate: safeRate(input.defect_observation.control_escaped, input.defect_observation.control_accepted),
       treatment_rate: safeRate(input.defect_observation.treatment_escaped, input.defect_observation.treatment_accepted)
     },
@@ -283,10 +461,28 @@ export function summarizeBenchmark(input) {
       median_ttvr_improvement: median(ttvrs),
       leave_one_out_ttvr_medians: leaveOneOut,
       cost: costDiagnostics(pairs),
+      artifacts: {
+        cold_builds: {
+          A: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.A.cold_builds, 0),
+          B: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.B.cold_builds, 0)
+        },
+        generated_roots: {
+          A: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.A.generated_roots, 0),
+          B: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.B.generated_roots, 0)
+        },
+        source_worktree_bytes: {
+          A: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.A.source_worktree_bytes, 0),
+          B: pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.B.source_worktree_bytes, 0)
+        },
+        raw_growth_bytes: {
+          A: pairDiagnostics.every((pair) => typeof pair.artifacts.A.raw_growth_bytes === "number") ? pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.A.raw_growth_bytes, 0) : "unavailable",
+          B: pairDiagnostics.every((pair) => typeof pair.artifacts.B.raw_growth_bytes === "number") ? pairDiagnostics.reduce((sum, pair) => sum + pair.artifacts.B.raw_growth_bytes, 0) : "unavailable"
+        }
+      },
       pairs: pairDiagnostics
     }
   };
-  if (byteLength(result) > MAX_OUTPUT_BYTES) throw new Error(`benchmark summary exceeds ${MAX_OUTPUT_BYTES} bytes`);
+  if (byteLength(result) > MAX_OUTPUT_BYTES) throw safeError(`benchmark summary exceeds ${MAX_OUTPUT_BYTES} bytes`);
   return result;
 }
 
@@ -297,21 +493,24 @@ async function main() {
     process.exitCode = 2;
     return;
   }
-  const raw = await readFile(inputName);
-  if (raw.byteLength > MAX_INPUT_BYTES) throw new Error(`benchmark input exceeds ${MAX_INPUT_BYTES} bytes`);
-  const input = JSON.parse(raw.toString("utf8"));
-  const errors = await validateBenchmarkInput(input);
-  if (errors.length) throw new Error(`invalid benchmark input:\n${errors.join("\n")}`);
+  const input = await readBoundedBenchmarkFile(inputName);
+  assertValidBenchmarkInput(input);
   const summary = summarizeBenchmark(input);
   const output = `${JSON.stringify(summary, null, 2)}\n`;
-  if (outputName) await writeFile(outputName, output, {flag: "wx"});
+  if (outputName) {
+    try {
+      await writeFile(outputName, output, {flag: "wx"});
+    } catch {
+      throw safeError("benchmark output create failed");
+    }
+  }
   else process.stdout.write(output);
   process.exitCode = summary.release_go ? 0 : 1;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   main().catch((error) => {
-    process.stderr.write(`${error.message}\n`);
+    process.stderr.write(`${error.benchmarkSafe ? error.message : "benchmark command failed"}\n`);
     process.exitCode = 2;
   });
 }
