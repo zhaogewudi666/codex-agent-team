@@ -498,8 +498,8 @@
         "files": [
           {
             "path": "acceptance.mjs",
-            "bytes": 601,
-            "sha256": "e69fd7a3599f74d6eaf5a3fbeac87dbfc78e8869237ceb34e195b214cd576465"
+            "bytes": 771,
+            "sha256": "3737d105c7ef4379670323af7ceb15b8bdf55bb5bc1db78b0a4aae7df1ed9b54"
           },
           {
             "path": "package.json",
@@ -512,8 +512,8 @@
             "sha256": "17bde552d014154246f8b0848a70677484f4859769555968ef13b1ddd988aff9"
           }
         ],
-        "template_bytes": 874,
-        "template_digest": "af6fdcc520a11c49a80b75967a3ee3ded48998c4c28691595f2323c044d55a26"
+        "template_bytes": 1044,
+        "template_digest": "1ea6bec87ab6a9b681c7f0b4611eac82f81ff834181683d538f289b2975e9444"
       },
       "scope": {
         "owned": [
@@ -573,8 +573,8 @@
         "files": [
           {
             "path": "acceptance.mjs",
-            "bytes": 737,
-            "sha256": "c7228c9c2c3524f5d7a45fdf77ebd4b0c1ffd12cba783684fe4c790dc121a6a4"
+            "bytes": 1071,
+            "sha256": "8a0c02bd80f4a842dae8a6544a4a846032f0a537f322c1e0022620812388d130"
           },
           {
             "path": "package.json",
@@ -587,8 +587,8 @@
             "sha256": "99ddec3f69ed6612b5a846dd9ff18bdcc8b63dbfce86a77d59f1a41a7a165950"
           }
         ],
-        "template_bytes": 959,
-        "template_digest": "c115afb6714400f2f25cc3e9cc2aa8959170cb8e3a30d8f8b1bf2030c409cb7f"
+        "template_bytes": 1293,
+        "template_digest": "85bb6a9be3013805ff9b98780aad8bdccc2046387713212ace1cf2c5941c1568"
       },
       "scope": {
         "owned": [
@@ -723,8 +723,8 @@
         "files": [
           {
             "path": "acceptance.mjs",
-            "bytes": 1191,
-            "sha256": "a776b528a57f63f7e6ac63fee7c18a5302e4efc68306e36a994ba25b86555197"
+            "bytes": 1403,
+            "sha256": "210f8484e0ce6ca121db5ac571d32dc7c9e11a6d27114200112dfd3a8f1fce72"
           },
           {
             "path": "package.json",
@@ -737,8 +737,8 @@
             "sha256": "fdab20f6e0e8180ef51d984a12441a1978a45495d8d881865529ab7ef9ff5365"
           }
         ],
-        "template_bytes": 1404,
-        "template_digest": "bdd4a32ac1dd517291a1a414bfd253e0e71193a6b6b96f925b06f4d3ae374d51"
+        "template_bytes": 1616,
+        "template_digest": "a8f425ea868063d8e15d23b08efd062428bcab26e5e97e1b14abcb04f64d2b88"
       },
       "scope": {
         "owned": [

@@ -13,4 +13,11 @@ assert.deepEqual(aggregateUsage(input), [
 ]);
 assert.deepEqual(input, snapshot);
 assert.deepEqual(aggregateUsage([]), []);
-assert.throws(() => aggregateUsage([{bucket: "bad", requests: -1, bytes: 0}]), /non-negative integer/i);
+for (const entry of [
+  {bucket: "bad", requests: -1, bytes: 0},
+  {bucket: "bad", requests: 1.5, bytes: 0},
+  {bucket: "bad", requests: 1, bytes: -1},
+  {bucket: "bad", requests: 1, bytes: 0.5}
+]) {
+  assert.throws(() => aggregateUsage([entry]), /non-negative integer/i);
+}

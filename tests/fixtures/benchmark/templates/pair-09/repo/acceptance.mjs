@@ -20,3 +20,6 @@ assert.deepEqual(selectCandidate({candidates: [
   {id: "eta", correctness: 4, completeness: 4, maintainability: 4, evidence: 4, scope_discipline: 4, critical: 0, important: 0}
 ]}).selected, "eta");
 assert.throws(() => selectCandidate({candidates: []}), /eligible candidate/i);
+assert.throws(() => selectCandidate({candidates: [
+  {id: "blocked", correctness: 4, completeness: 4, maintainability: 4, evidence: 4, scope_discipline: 4, critical: 0, important: 1}
+]}), /eligible candidate/i);
