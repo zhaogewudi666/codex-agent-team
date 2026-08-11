@@ -4,7 +4,7 @@
   "title": "Codex Agent Team route decision",
   "type": "object",
   "additionalProperties": false,
-  "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "packet_binding", "quota_reserve_override_digest", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
+  "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "packet_binding", "quota_reserve_override_digest", "eligible_digest", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
   "properties": {
     "decision_version": {"const": 1},
     "invocation_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -26,6 +26,7 @@
       }
     },
     "quota_reserve_override_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "eligible_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "selected": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -36,7 +37,7 @@
         "tier": {"enum": ["frontier", "balanced", "fast"]},
         "provider_version": {"type": ["string", "null"], "maxLength": 128},
         "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
-        "quota_state": {"enum": ["unknown", "available", "low"]},
+        "quota_state": {"enum": ["unknown", "available", "low", "probing"]},
         "reserve_override": {"type": "boolean"},
         "exploration": {"type": "boolean"}
       }
@@ -52,7 +53,7 @@
           "provider": {"enum": ["claude-code", "grok-build"]},
           "model": {"type": "string", "minLength": 1, "maxLength": 256},
           "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
-          "quota_state": {"enum": ["unknown", "available", "low"]}
+          "quota_state": {"enum": ["unknown", "available", "low", "probing"]}
         }
       }
     },

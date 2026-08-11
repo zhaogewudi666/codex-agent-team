@@ -314,6 +314,31 @@ test("Grok forwards current reserve override evidence to route admission before 
   assert.deepEqual(fake.calls, []);
 });
 
+test("Grok rejects a routed provider version drift before creating or starting transport", async (t) => {
+  const repo = await fixture();
+  t.after(repo.cleanup);
+  const fake = fakeTransportFactory();
+  let transports = 0;
+  const provider = createProvider(fake, {
+    createTransport: () => { transports += 1; return fake.transport; },
+    admitRoute: async () => ({
+      admitted: true,
+      expected_identity: {provider: "grok-build", model: "grok-4.5", provider_version: "9.9.9"}
+    })
+  });
+  const packet = grokPacketV3(repo.cwd);
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+  packet.dispatch.quota_snapshot_digest = "b".repeat(64);
+  packet.dispatch.route_decision_digest = "c".repeat(64);
+
+  await assert.rejects(
+    provider.spawn({packet, operation: "readonly"}),
+    (error) => error.code === "route_provider_version_mismatch" && error.kind === "stale_activation"
+  );
+  assert.equal(transports, 0);
+  assert.deepEqual(fake.calls, []);
+});
+
 function collaborativeGrokPacket(cwd, operation = "readonly") {
   const packet = grokPacketV3(cwd);
   packet.task_id = `grok-collaborative-${operation}`;
@@ -368,7 +393,7 @@ test("health attests the exact Grok build and zero inherited MCP servers", async
   });
 });
 
-test("native health performs a bounded ACP canary with the same exact identity", async () => {
+test("native health performs a bounded ACP canary with the requested exact model identity", async () => {
   const prompts = [deferred(), deferred()];
   const fake = fakeTransportFactory({
     prompts,
@@ -381,11 +406,12 @@ test("native health performs a bounded ACP canary with the same exact identity",
     nativeTimeoutSeconds: 30,
     nativeContinuationProof: null
   });
-  const health = await provider.health({native: true});
+  const health = await provider.health({native: true, model: "grok-tier-frontier"});
   assert.equal(health.healthy, true);
   assert.equal(health.native_canary.status, "running");
   assert.equal(health.native_canary.attestation.provider, "grok-build");
-  assert.equal(health.native_canary.attestation.model, "grok-4.5");
+  assert.equal(health.model, "grok-tier-frontier");
+  assert.equal(health.native_canary.attestation.model, "grok-tier-frontier");
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
   assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
   assert.equal(health.continuation_canary.response, "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK");
@@ -397,7 +423,7 @@ test("native health performs a bounded ACP canary with the same exact identity",
   assert.deepEqual(health.continuation_proof, {
     provider: "grok-build",
     provider_version: "1.2.3",
-    model: "grok-4.5",
+    model: "grok-tier-frontier",
     protocol: "acp",
     same_session_send: true
   });

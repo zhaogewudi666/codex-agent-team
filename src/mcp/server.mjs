@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
 import {readFileSync, realpathSync} from "node:fs";
+import {execFile} from "node:child_process";
 import { createInterface } from "node:readline";
 import {fileURLToPath} from "node:url";
+import {promisify} from "node:util";
 import {loadBuildInfo} from "../shared/build-info.mjs";
 import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../contract/index.mjs";
 import {summarizeMcpValue} from "../contract/result.mjs";
@@ -14,6 +16,11 @@ import {createQuotaTelemetryAdapters} from "../routing/quota-adapters.mjs";
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
 const TASK_PACKET_SCHEMA = JSON.parse(readFileSync(new URL("../../schemas/task-packet.schema.json", import.meta.url), "utf8"));
+const execFileAsync = promisify(execFile);
+const ROUTING_PROOF_FRESHNESS_MS = 15 * 60_000;
+const ROUTING_CACHE_LIMIT = 64;
+const GROK_MODELS_MAX_BYTES = 64 * 1024;
+const SAFE_PROBE_ENV = Object.freeze(["HOME", "LANG", "LC_ALL", "LC_CTYPE", "PATH", "SHELL", "TMP", "TEMP", "TMPDIR"]);
 
 const inputSchema = (properties, required = []) => ({
   type: "object",
@@ -89,6 +96,11 @@ export const TOOL_DEFINITIONS = [
       type: "string",
       minLength: 1,
       description: "Exact Claude model for the native Claude canary only. Valid only with native=true; never becomes a routing default."
+    },
+    grok_model: {
+      type: "string",
+      minLength: 1,
+      description: "Exact Grok model for the native Grok canary only. Valid only with native=true; never becomes routing proof unless the canary attests it."
     }
   })},
   {name: "agent_team_route", description: "Resolve one read-only bounded route decision from current evidence. It does not start providers, schedule work, or create an aggregate run.", inputSchema: inputSchema({
@@ -200,6 +212,207 @@ function validateFollowupMessage(message) {
   return message;
 }
 
+const boundedCandidate = (value) => typeof value === "string"
+  && value.trim().length > 0
+  && value.trim().length <= 256
+  && !forbiddenFollowupControl(value)
+  ? value.trim()
+  : null;
+
+const boundedProviderVersion = (value) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= 128
+  ? value.trim()
+  : null;
+
+async function defaultGrokModelsText({env = process.env} = {}) {
+  const childEnv = {};
+  for (const key of SAFE_PROBE_ENV) if (typeof env?.[key] === "string") childEnv[key] = env[key];
+  const binary = boundedCandidate(env?.CODEX_AGENT_TEAM_GROK_BIN) ?? "grok";
+  const result = await execFileAsync(binary, ["models"], {
+    env: childEnv,
+    shell: false,
+    windowsHide: true,
+    timeout: 15_000,
+    maxBuffer: GROK_MODELS_MAX_BYTES
+  });
+  return String(result.stdout ?? "").slice(0, GROK_MODELS_MAX_BYTES);
+}
+
+export function createServerOwnedRoutingSuppliers({
+  clock = {now: Date.now},
+  env = process.env,
+  grokModelsText = (context) => defaultGrokModelsText({...context, env}),
+  freshnessMs = ROUTING_PROOF_FRESHNESS_MS
+} = {}) {
+  const maximumFreshness = Math.min(Math.max(Number(freshnessMs) || ROUTING_PROOF_FRESHNESS_MS, 1), 60 * 60_000);
+  const candidates = new Map();
+  const proofs = new Map();
+  const telemetry = new Map();
+
+  const trimMap = (map, maximum = ROUTING_CACHE_LIMIT) => {
+    while (map.size > maximum) map.delete(map.keys().next().value);
+  };
+  const addCandidate = (provider, value) => {
+    if (provider !== "claude-code" && provider !== "grok-build") return false;
+    const candidate = boundedCandidate(value);
+    if (candidate === null) return false;
+    const key = `${provider}\0${candidate}`;
+    candidates.delete(key);
+    candidates.set(key, {provider, candidate});
+    trimMap(candidates);
+    return true;
+  };
+  addCandidate("claude-code", env?.CODEX_AGENT_TEAM_CLAUDE_MODEL);
+  addCandidate("grok-build", env?.CODEX_AGENT_TEAM_GROK_MODEL);
+
+  const freshProof = (provider, candidate) => {
+    const proof = proofs.get(`${provider}\0${candidate}`);
+    const age = proof ? clock.now() - proof.observed_at : Number.POSITIVE_INFINITY;
+    return proof && age >= 0 && age <= maximumFreshness ? proof : null;
+  };
+  const recordNativeHealth = (provider, health, {candidate = null} = {}) => {
+    const attestation = health?.native_canary?.attestation;
+    const requestedCandidate = boundedCandidate(candidate);
+    const knownCandidates = [...candidates.values()].filter((entry) => entry.provider === provider);
+    const exactCandidate = requestedCandidate ?? (knownCandidates.length === 1 ? knownCandidates[0].candidate : null);
+    if (exactCandidate === null) return false;
+    addCandidate(provider, exactCandidate);
+    const key = `${provider}\0${exactCandidate}`;
+    proofs.delete(key);
+    const providerVersion = boundedProviderVersion(health?.provider_version);
+    const exactModel = boundedCandidate(attestation?.model);
+    const protocol = boundedCandidate(health?.protocol);
+    const exact = health?.healthy === true
+      && health?.provider === provider
+      && health?.health_evidence?.native_canary === "passed"
+      && attestation?.provider === provider
+      && providerVersion !== null
+      && attestation?.provider_version === providerVersion
+      && exactModel !== null
+      && protocol !== null
+      && attestation?.protocol === protocol;
+    if (!exact) return false;
+    const operations = (Array.isArray(health?.health_evidence?.proven_operations)
+      ? health.health_evidence.proven_operations
+      : ["readonly"])
+      .filter((value) => typeof value === "string" && value.length > 0)
+      .slice(0, 16);
+    const proof = Object.freeze({
+      provider,
+      discovery_id: exactCandidate,
+      exact_model: exactModel,
+      status: "verified",
+      tier: "balanced",
+      capabilities: ["code", "review", "challenge", ...(operations.includes("x-search") ? ["x-search"] : [])],
+      operations,
+      context_window: 1,
+      entitled: true,
+      healthy: true,
+      native_proof: true,
+      provider_version: providerVersion,
+      quota_bucket: "default",
+      source: "server-native-health",
+      observed_at: clock.now(),
+      protocol
+    });
+    proofs.set(key, proof);
+    trimMap(proofs);
+    return true;
+  };
+  const candidateEntry = ({provider, candidate}) => {
+    const proof = freshProof(provider, candidate);
+    return proof === null
+      ? {
+          discovery_id: candidate,
+          exact_model: null,
+          status: "candidate",
+          native_proof: false,
+          entitled: false,
+          healthy: false,
+          source: "server-candidate"
+        }
+      : {...proof};
+  };
+  const candidatesFor = (provider) => [...candidates.values()].filter((entry) => entry.provider === provider).slice(0, ROUTING_CACHE_LIMIT);
+
+  const recordAvailability = (signal = {}) => {
+    const provider = signal.provider;
+    const bucket = boundedCandidate(signal.bucket);
+    if ((provider !== "claude-code" && provider !== "grok-build") || bucket === null) return false;
+    let state = signal.state;
+    if (signal.failure_reason === "quota_exhausted" || signal.failure_reason === "balance_exhausted") state = "exhausted";
+    if (signal.failure_reason === "rate_limited") state = "cooldown";
+    if (!["unknown", "available", "low", "exhausted", "cooldown", "probing"].includes(state)) return false;
+    const entry = Object.freeze({provider, bucket, state, observed_at: clock.now(), source: "provider-terminal"});
+    const key = `${provider}\0${bucket}`;
+    telemetry.delete(key);
+    telemetry.set(key, entry);
+    trimMap(telemetry);
+    return true;
+  };
+  const telemetryFor = (provider, context = {}) => {
+    const requested = new Set((Array.isArray(context.buckets) ? context.buckets : []).filter((value) => typeof value === "string"));
+    return [...telemetry.values()]
+      .filter((entry) => {
+        const age = clock.now() - entry.observed_at;
+        return entry.provider === provider
+          && age >= 0
+          && age <= maximumFreshness
+          && (requested.size === 0 || requested.has(entry.bucket));
+      })
+      .slice(0, ROUTING_CACHE_LIMIT)
+      .map((entry) => ({...entry}));
+  };
+
+  return Object.freeze({
+    addCandidate,
+    recordNativeHealth,
+    recordAvailability,
+    modelDiscovery: Object.freeze({
+      claudeDiscovery: async () => candidatesFor("claude-code").map(candidateEntry),
+      grokModelsText: async (context) => {
+        let discovered = "";
+        try {
+          discovered = String(await grokModelsText(context) ?? "").slice(0, GROK_MODELS_MAX_BYTES);
+        } catch {
+          // Configured values remain candidates only; lack of native proof still fails closed.
+        }
+        const configured = candidatesFor("grok-build").map(({candidate}) => `- ${candidate}`).join("\n");
+        return `${discovered}\n${configured}`.slice(0, GROK_MODELS_MAX_BYTES);
+      },
+      grokNativeEvidence: async ({candidates: discovered = []} = {}) => discovered
+        .map((candidate) => freshProof("grok-build", candidate))
+        .filter(Boolean)
+    }),
+    quotaTelemetry: Object.freeze({
+      claudeTelemetry: async (context) => telemetryFor("claude-code", context),
+      grokTelemetry: async (context) => telemetryFor("grok-build", context)
+    })
+  });
+}
+
+const OUTCOME_KEYS = new Set(["route_decision_digest", "accepted", "material", "quality", "ttvr_ms", "cost_units"]);
+
+function validateRouteOutcome(value) {
+  const input = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const invalidKeys = Object.keys(input).filter((key) => !OUTCOME_KEYS.has(key));
+  const digestValid = /^[0-9a-f]{64}$/.test(input.route_decision_digest ?? "");
+  const qualityValid = input.quality === undefined || input.quality === null
+    || (typeof input.quality === "number" && Number.isFinite(input.quality) && input.quality >= 0 && input.quality <= 1);
+  const ttvrValid = input.ttvr_ms === undefined || input.ttvr_ms === null
+    || (Number.isInteger(input.ttvr_ms) && input.ttvr_ms >= 0 && input.ttvr_ms <= 86_400_000);
+  const costValid = input.cost_units === undefined || input.cost_units === null
+    || (typeof input.cost_units === "number" && Number.isFinite(input.cost_units) && input.cost_units >= 0 && input.cost_units <= 1_000_000);
+  if (invalidKeys.length > 0 || !digestValid || typeof input.accepted !== "boolean" || typeof input.material !== "boolean"
+    || !qualityValid || !ttvrValid || !costValid) {
+    throw Object.assign(new Error("Route outcome fields do not match the frozen runtime contract."), {
+      kind: "configuration",
+      code: "route_outcome_invalid",
+      parameterKeys: invalidKeys.length > 0 ? invalidKeys : ["route_decision_digest", "accepted", "material"]
+    });
+  }
+  return Object.fromEntries([...OUTCOME_KEYS].filter((key) => Object.hasOwn(input, key)).map((key) => [key, input[key]]));
+}
+
 const route = (name) => {
   if (typeof name === "string" && name.startsWith("repo.")) return {provider: null, method: "repo", operation: name};
   if (name === "agent_team_health") return {provider: null, method: "health", operation: "health"};
@@ -225,7 +438,7 @@ const route = (name) => {
   return entry ? {provider, method: entry[0], operation: entry[1]} : null;
 };
 
-export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner, routing = createRoutingEngine()}) {
+export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner, routing = createRoutingEngine(), routingEvidence = null}) {
   if (!claude || !grok || !buildInfo) throw new Error("claude, grok, and buildInfo are required");
   const providers = {claude, grok};
   let closePromise = null;
@@ -234,10 +447,11 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
     if (!target) throw Object.assign(new Error(`Unknown tool: ${name}`), {kind: "configuration"});
     if (target.method === "health") {
       const hasClaudeModel = Object.hasOwn(args, "claude_model");
-      if (hasClaudeModel && args.native !== true) {
+      const hasGrokModel = Object.hasOwn(args, "grok_model");
+      if ((hasClaudeModel || hasGrokModel) && args.native !== true) {
         throw Object.assign(
-          new Error("claude_model is valid only with native=true for agent_team_health."),
-          {kind: "configuration", parameterKeys: ["claude_model", "native"]}
+          new Error("Exact provider model overrides are valid only with native=true for agent_team_health."),
+          {kind: "configuration", parameterKeys: [hasClaudeModel ? "claude_model" : "grok_model", "native"]}
         );
       }
       let claudeModel = null;
@@ -250,15 +464,31 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
         }
         claudeModel = args.claude_model.trim();
       }
+      let grokModel = null;
+      if (hasGrokModel) {
+        if (typeof args.grok_model !== "string" || args.grok_model.trim().length === 0) {
+          throw Object.assign(new Error("grok_model must be a non-empty exact Grok model id."), {
+            kind: "configuration", parameterKeys: ["grok_model"]
+          });
+        }
+        grokModel = args.grok_model.trim();
+      }
       if (args.native === true) {
+        routingEvidence?.addCandidate?.("claude-code", claudeModel);
+        routingEvidence?.addCandidate?.("grok-build", grokModel);
         const claudeHealthOptions = claudeModel === null
           ? {native: true}
           : {native: true, model: claudeModel};
+        const grokHealthOptions = grokModel === null
+          ? {native: true}
+          : {native: true, model: grokModel};
         const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
           claude.health(claudeHealthOptions),
-          grok.health({native: true}),
+          grok.health(grokHealthOptions),
           routing.snapshot()
         ]);
+        routingEvidence?.recordNativeHealth?.("claude-code", claudeHealth, {candidate: claudeModel});
+        routingEvidence?.recordNativeHealth?.("grok-build", grokHealth, {candidate: grokModel});
         return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
       }
       const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
@@ -269,7 +499,7 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
       return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
     }
     if (target.method === "route") return routing.resolve(args.task_facts);
-    if (target.method === "route-outcome") return routing.record({kind: "route_outcome", ...args});
+    if (target.method === "route-outcome") return routing.record({...validateRouteOutcome(args), kind: "route_outcome"});
     if (target.method === "validate") {
       return inspectTaskPacket(args.packet);
     }
@@ -389,21 +619,31 @@ export function serveStdio({server, input = process.stdin, output = process.stdo
   return closed;
 }
 
-export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = {}} = {}) {
+export async function startDefaultServer({modelDiscovery = {}, quotaTelemetry = {}, routingSuppliers = null, env = process.env} = {}) {
   const [{createClaudeProvider}, {createGrokProvider}] = await Promise.all([
     import("../providers/claude/index.mjs"),
     import("../providers/grok/index.mjs")
   ]);
   const buildInfo = await loadBuildInfo(import.meta.url);
-  const routing = createRoutingEngine({
-    modelAdapters: createModelDiscoveryAdapters(modelDiscovery),
-    quotaAdapters: createQuotaTelemetryAdapters(quotaTelemetry)
+  const suppliers = routingSuppliers ?? createServerOwnedRoutingSuppliers({env});
+  let routing = null;
+  const admitRoute = (input) => routing.admit(input);
+  const onAvailabilitySignal = async (signal) => {
+    suppliers.recordAvailability?.(signal);
+    return routing.record(signal);
+  };
+  const claude = createClaudeProvider({buildInfo, env, nativeModel: env?.CODEX_AGENT_TEAM_CLAUDE_MODEL, admitRoute, onAvailabilitySignal});
+  const grok = createGrokProvider({buildInfo, env, model: env?.CODEX_AGENT_TEAM_GROK_MODEL, admitRoute, onAvailabilitySignal});
+  routing = createRoutingEngine({
+    modelAdapters: createModelDiscoveryAdapters({...suppliers.modelDiscovery, ...modelDiscovery}),
+    quotaAdapters: createQuotaTelemetryAdapters({...suppliers.quotaTelemetry, ...quotaTelemetry})
   });
   const server = createMcpServer({
-    claude: createClaudeProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),
-    grok: createGrokProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),
+    claude,
+    grok,
     buildInfo,
-    routing
+    routing,
+    routingEvidence: suppliers
   });
   return serveStdio({server});
 }

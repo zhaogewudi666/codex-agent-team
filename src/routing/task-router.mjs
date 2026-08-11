@@ -43,9 +43,8 @@ export function createTaskRouter({ledger = null} = {}) {
           && override?.invocation_id === invocationId
           && typeof override?.override_id === "string"
           && override.override_id.trim().length > 0;
-        if (reason === null && quota.state === "unknown") reason = "provider_quota_unknown";
         if (reason === null && quota.state === "low" && !currentOverride) reason = "provider_quota_reserved";
-        if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown" || quota.state === "probing")) reason = "provider_quota_exhausted";
+        if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown")) reason = "provider_quota_exhausted";
         if (reason === null && operation === "worker" && acceptedCount === 0) reason = "model_unproven_for_write";
         if (reason !== null) {
           rejections.push({provider: entry.provider, model: entry.exact_model, reason});

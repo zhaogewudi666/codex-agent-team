@@ -130,6 +130,26 @@ test("Claude forwards current reserve override evidence to route admission befor
   assert.deepEqual(cli.launches, []);
 });
 
+test("Claude rejects a routed provider version drift before launching the task process", async () => {
+  const cli = new FakeClaudeCli();
+  const provider = await createProviderUnderTest({
+    cli,
+    admitRoute: async () => ({
+      admitted: true,
+      expected_identity: {provider: "claude-code", model: "claude-sonnet-4-5-20250929", provider_version: "9.9.9"}
+    })
+  });
+  const packet = buildTaskPacket({cwd: "/tmp", packetVersion: 3, profile: "collaborative"});
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+  packet.dispatch.quota_snapshot_digest = "b".repeat(64);
+  packet.dispatch.route_decision_digest = "c".repeat(64);
+
+  const error = await rejectsWith(provider.spawn({packet, operation: "readonly"}), "stale_activation", "route provider version drift");
+  assert.equal(error.payload.provider_error_code, "route_provider_version_mismatch");
+  assert.equal(cli.launches.length, 1, "only the bounded --version probe may launch");
+  assert.deepEqual(cli.argsOf(0), ["--version"]);
+});
+
 test("unknown provider-local session identifiers are rejected", async () => {
   const provider = await createProviderUnderTest({ cli: { launchProcess: forbiddenLauncher() } });
   for (const method of ["poll", "send", "cancel", "close"]) {

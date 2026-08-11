@@ -151,15 +151,16 @@ test("low reserve needs a current explicit override while exhausted and cooldown
   assert.equal(staleOverride.selected, null);
 });
 
-test("quota admission never substitutes another bucket from the same provider", () => {
+test("missing exact bucket telemetry normalizes to eligible unknown without substituting another bucket", () => {
   const router = createTaskRouter({clock});
   const result = router.resolve(task(), {
     models: [model("claude-code", "claude-weekly", "balanced", "2026-08-09", {quota_bucket: "weekly"})],
     availability: [available("claude-code", "available", {bucket: "five-hour"})]
   });
 
-  assert.equal(result.selected, null);
-  assert.equal(result.rejections[0].reason, "provider_quota_unknown");
+  assert.equal(result.selected.model, "claude-weekly");
+  assert.equal(result.selected.quota_bucket, "weekly");
+  assert.equal(result.selected.quota_state, "unknown");
 });
 
 test("ten-task starvation selects one suitable read-only exploration lane but never grants write ownership", async () => {
@@ -398,6 +399,79 @@ test("route outcomes derive model identity from one retained decision and record
     engine.record(signal),
     (error) => error.code === "route_outcome_duplicate"
   );
+});
+
+test("concurrent duplicate outcomes atomically claim once and failed claims roll back", async () => {
+  let records = 0;
+  let failFirst = false;
+  let releaseRecord;
+  const ledger = {
+    acceptedCount: () => 0,
+    starvation: () => 0,
+    performance: () => ({samples: 0, quality: null, ttvr_ms: null, cost_units: null}),
+    snapshot: async () => ({nodes: []}),
+    record: async () => {
+      records += 1;
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("ledger unavailable");
+      }
+      await new Promise((resolve) => { releaseRecord = resolve; });
+    }
+  };
+  const engine = createRoutingEngine({
+    clock,
+    ledger,
+    modelAdapters: {"claude-code": {discover: async () => [model("claude-code", "claude-balanced", "balanced", "2026-08-10")]}},
+    quotaAdapters: {"claude-code": {probe: async () => [available("claude-code")]}}
+  });
+  const first = await engine.resolve(task({invocation_id: "outcome-concurrent"}));
+  const signal = {kind: "route_outcome", route_decision_digest: first.route_decision_digest, accepted: true, material: true};
+  const concurrent = Promise.allSettled([engine.record(signal), engine.record(signal)]);
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseRecord();
+  const settled = await concurrent;
+  assert.equal(records, 1);
+  assert.deepEqual(settled.map(({status}) => status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(settled.find(({status}) => status === "rejected").reason.code, "route_outcome_duplicate");
+
+  const second = await engine.resolve(task({invocation_id: "outcome-retry"}));
+  const retrySignal = {...signal, route_decision_digest: second.route_decision_digest};
+  failFirst = true;
+  await assert.rejects(engine.record(retrySignal), /ledger unavailable/);
+  const retry = engine.record(retrySignal);
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseRecord();
+  assert.deepEqual(await retry, {recorded: true});
+});
+
+test("outcome starvation records bounded eligible models beyond public alternatives", async () => {
+  const ledger = createRoutingEvidenceLedger();
+  const entries = Array.from({length: 8}, (_, index) => model(
+    index % 2 === 0 ? "claude-code" : "grok-build",
+    `model-${index + 1}`,
+    "balanced",
+    `2026-08-${String(12 - index).padStart(2, "0")}`
+  ));
+  const engine = createRoutingEngine({
+    clock,
+    ledger,
+    modelAdapters: {
+      "claude-code": {discover: async () => entries.filter(({provider}) => provider === "claude-code")},
+      "grok-build": {discover: async () => entries.filter(({provider}) => provider === "grok-build")}
+    },
+    quotaAdapters: {
+      "claude-code": {probe: async () => [available("claude-code")]},
+      "grok-build": {probe: async () => [available("grok-build")]}
+    }
+  });
+  for (let index = 0; index < 10; index += 1) {
+    const plan = await engine.resolve(task({invocation_id: `hidden-${index}`}));
+    assert.equal(plan.alternatives.length, 5);
+    await engine.record({kind: "route_outcome", route_decision_digest: plan.route_decision_digest, accepted: true, material: true});
+  }
+  assert.equal(ledger.starvation("claude-code", "model-7", "implementation"), 10);
+  assert.equal(ledger.starvation("grok-build", "model-8", "implementation"), 10);
 });
 
 test("a model removed after selection is rejected before spawn with a visible replacement", async () => {

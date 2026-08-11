@@ -52,6 +52,7 @@ function normalizeModel(provider, input, observedAt) {
   const entitled = input?.entitled === true;
   const healthy = input?.healthy === true;
   const nativeProof = input?.native_proof === true;
+  const providerVersion = boundedText(input?.provider_version, 128);
   return Object.freeze({
     provider,
     discovery_id: discoveryId,
@@ -67,11 +68,11 @@ function normalizeModel(provider, input, observedAt) {
     entitled,
     healthy,
     native_proof: nativeProof,
-    provider_version: boundedText(input?.provider_version, 128),
+    provider_version: providerVersion,
     quota_bucket: boundedText(input?.quota_bucket, 128) ?? "default",
     source: boundedText(input?.source, 128) ?? "unknown",
     observed_at: timestamp(input?.observed_at) ?? observedAt,
-    selectable: state === "verified" && exactModel !== null && entitled && healthy && nativeProof
+    selectable: state === "verified" && exactModel !== null && providerVersion !== null && entitled && healthy && nativeProof
   });
 }
 

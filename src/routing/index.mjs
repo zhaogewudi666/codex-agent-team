@@ -83,6 +83,7 @@ export function createRoutingEngine({
   router = createTaskRouter({ledger, clock})
 } = {}) {
   const decisions = new Map();
+  const eligibleByDecision = new Map();
   const catalogs = new Map();
   const quotas = new Map();
   const consumedOverrides = new Map();
@@ -123,6 +124,13 @@ export function createRoutingEngine({
     const reserveOverride = selected?.reserve_override === true
       ? normalizedOverride(taskFacts.user_quota_override)
       : null;
+    const eligibleRoutes = routed.eligible.slice(0, 256).map((entry) => ({
+      provider: entry.provider,
+      model: entry.model,
+      quota_bucket: entry.quota_bucket,
+      quota_state: entry.quota_state
+    }));
+    const eligibleIds = eligibleRoutes.map(({provider, model}) => ({provider, model}));
     const decision = {
       decision_version: 1,
       invocation_id: invocationId,
@@ -136,6 +144,7 @@ export function createRoutingEngine({
       quota_reserve_override_digest: reserveOverride === null
         ? null
         : routingDigest("quota-reserve-override", reserveOverride),
+      eligible_digest: routingDigest("route-eligible", eligibleIds),
       selected: selected === null ? null : {
         provider: selected.provider,
         model: selected.model,
@@ -160,7 +169,12 @@ export function createRoutingEngine({
     };
     const routeDecisionDigest = routingDigest("route-decision", decision);
     decisions.set(routeDecisionDigest, decision);
-    if (decisions.size > 50) decisions.delete(decisions.keys().next().value);
+    eligibleByDecision.set(routeDecisionDigest, eligibleRoutes);
+    if (decisions.size > 50) {
+      const expired = decisions.keys().next().value;
+      decisions.delete(expired);
+      eligibleByDecision.delete(expired);
+    }
     latestPlan = {
       status: selected === null ? "unavailable" : "selected",
       selected: selected === null ? null : {...decision.selected},
@@ -177,7 +191,9 @@ export function createRoutingEngine({
   const nextRoute = async (decision = null) => {
     const quota = await quotaCatalog.snapshot();
     const currentCatalog = modelCatalog.snapshot();
-    const candidates = [decision?.selected, ...(decision?.alternatives ?? []), latestPlan?.selected, ...(latestPlan?.alternatives ?? [])]
+    const retainedDigest = decision === null ? latestPlan?.route_decision_digest : routingDigest("route-decision", decision);
+    const retainedEligible = retainedDigest ? eligibleByDecision.get(retainedDigest) ?? [] : [];
+    const candidates = [...retainedEligible, decision?.selected, ...(decision?.alternatives ?? []), latestPlan?.selected, ...(latestPlan?.alternatives ?? [])]
       .filter(Boolean);
     for (const candidate of candidates) {
       const model = currentCatalog?.entries?.find((entry) => entry.provider === candidate.provider
@@ -185,7 +201,7 @@ export function createRoutingEngine({
       if (!model?.selectable) continue;
       const availability = quota.entries.find((entry) => entry.provider === candidate.provider
         && entry.bucket === (candidate.quota_bucket ?? "default"));
-      if (availability?.state === "available") {
+      if (!availability || ["unknown", "available", "probing"].includes(availability.state)) {
         return {provider: candidate.provider, model: candidate.model};
       }
     }
@@ -253,7 +269,8 @@ export function createRoutingEngine({
     }
     const liveModel = modelCatalog.snapshot()?.entries?.find((entry) =>
       entry.provider === decision.selected.provider && entry.exact_model === decision.selected.model);
-    if (!liveModel?.selectable) {
+    if (!liveModel?.selectable || typeof liveModel.provider_version !== "string"
+      || liveModel.provider_version !== decision.selected.provider_version) {
       throw new RoutingError("The selected exact model is no longer verified and available.", {
         code: "model_unavailable",
         nextRoute: await nextRoute(decision)
@@ -261,13 +278,8 @@ export function createRoutingEngine({
     }
     const liveQuota = await quotaCatalog.snapshot();
     const availability = liveQuota.entries.find((entry) => entry.provider === decision.selected.provider
-      && entry.bucket === decision.selected.quota_bucket);
-    if (!availability || availability.state === "unknown") {
-      throw new RoutingError("The selected provider quota bucket has no current evidence.", {
-        code: "provider_quota_unknown",
-        nextRoute: await nextRoute(decision)
-      });
-    }
+      && entry.bucket === decision.selected.quota_bucket)
+      ?? {provider: decision.selected.provider, bucket: decision.selected.quota_bucket, state: "unknown"};
     if (availability?.state === "low") {
       const currentOverride = normalizedOverride(quotaReserveOverride);
       const overrideDigest = currentOverride === null
@@ -290,13 +302,23 @@ export function createRoutingEngine({
       consumedOverrides.set(consumptionKey, clock.now());
       while (consumedOverrides.size > 256) consumedOverrides.delete(consumedOverrides.keys().next().value);
     }
-    if (availability && ["exhausted", "cooldown", "probing"].includes(availability.state)) {
+    if (["exhausted", "cooldown"].includes(availability.state)) {
       throw new RoutingError("The selected provider quota is exhausted or cooling down.", {
         code: "provider_quota_exhausted",
         nextRoute: await nextRoute(decision)
       });
     }
-    return {admitted: true, legacy: false, phase, route_decision_digest: evidence.values.route_decision_digest};
+    return {
+      admitted: true,
+      legacy: false,
+      phase,
+      route_decision_digest: evidence.values.route_decision_digest,
+      expected_identity: {
+        provider: decision.selected.provider,
+        model: decision.selected.model,
+        provider_version: decision.selected.provider_version
+      }
+    };
   };
 
   const record = async (signal = {}) => {
@@ -317,23 +339,49 @@ export function createRoutingEngine({
           parameterKeys: ["route_decision_digest"]
         });
       }
-      await ledger.record({
-        kind: "route_outcome",
-        task_class: decision.task_class,
-        selected_provider: decision.selected.provider,
-        selected_model: decision.selected.model,
-        eligible: [decision.selected, ...decision.alternatives]
-          .slice(0, 32)
-          .map(({provider, model}) => ({provider, model})),
-        accepted: signal.accepted === true,
-        material: signal.material === true,
-        quality: signal.quality,
-        ttvr_ms: signal.ttvr_ms,
-        cost_units: signal.cost_units
-      });
-      recordedOutcomes.set(decisionDigest, clock.now());
-      while (recordedOutcomes.size > 256) recordedOutcomes.delete(recordedOutcomes.keys().next().value);
-      return {recorded: true};
+      if (recordedOutcomes.size >= 256) {
+        const completed = [...recordedOutcomes].find(([, entry]) => entry.state === "recorded");
+        if (!completed) {
+          throw new RoutingError("The bounded route outcome claim cache is fully in use.", {
+            code: "route_outcome_capacity",
+            kind: "capability",
+            parameterKeys: ["route_decision_digest"]
+          });
+        }
+        recordedOutcomes.delete(completed[0]);
+      }
+      const claim = Symbol("route-outcome-claim");
+      recordedOutcomes.set(decisionDigest, {state: "pending", claim});
+      try {
+        const eligible = eligibleByDecision.get(decisionDigest);
+        const eligibleIds = (Array.isArray(eligible) ? eligible : [])
+          .slice(0, 256)
+          .map(({provider, model}) => ({provider, model}));
+        if (routingDigest("route-eligible", eligibleIds) !== decision.eligible_digest) {
+          throw new RoutingError("The retained eligible route set no longer matches the frozen decision.", {
+            code: "route_eligible_tampered",
+            kind: "configuration",
+            parameterKeys: ["route_decision_digest"]
+          });
+        }
+        await ledger.record({
+          kind: "route_outcome",
+          task_class: decision.task_class,
+          selected_provider: decision.selected.provider,
+          selected_model: decision.selected.model,
+          eligible: eligibleIds,
+          accepted: signal.accepted === true,
+          material: signal.material === true,
+          quality: signal.quality,
+          ttvr_ms: signal.ttvr_ms,
+          cost_units: signal.cost_units
+        });
+        recordedOutcomes.set(decisionDigest, {state: "recorded", recorded_at: clock.now()});
+        return {recorded: true};
+      } catch (error) {
+        if (recordedOutcomes.get(decisionDigest)?.claim === claim) recordedOutcomes.delete(decisionDigest);
+        throw error;
+      }
     }
     if (signal.kind === "provider_availability" || signal.failure_reason) {
       if (!["quota_exhausted", "balance_exhausted", "rate_limited"].includes(signal.failure_reason)

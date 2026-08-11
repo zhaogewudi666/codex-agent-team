@@ -1457,6 +1457,22 @@ export function createGrokProvider(options = {}) {
     }
   }
 
+  function assertExpectedRouteIdentity(admission, {operation, model, observedProviderVersion}) {
+    if (admission?.legacy === true) return;
+    const expected = admission?.expected_identity;
+    if (expected?.provider === PROVIDER
+      && expected?.model === model
+      && typeof expected?.provider_version === "string"
+      && expected.provider_version === observedProviderVersion) return;
+    throw new GrokProviderError("The installed Grok identity does not match the frozen route decision.", {
+      kind: "stale_activation",
+      code: "route_provider_version_mismatch",
+      method: "spawn",
+      parameterKeys: ["packet.dispatch.route_decision_digest"],
+      remediation: "Resolve a fresh route against the exact installed Grok identity before starting a new task."
+    });
+  }
+
   async function reportAvailability(session, errorOrSnapshot) {
     const failureReason = errorOrSnapshot?.failure_reason ?? errorOrSnapshot?.error?.failure_reason;
     if (onAvailabilitySignal === null || typeof failureReason !== "string" || availabilityReported.has(session.id)) return;
@@ -1560,7 +1576,9 @@ export function createGrokProvider(options = {}) {
         remediation: `Request the exact configured model ${configuredModel}.`
       });
     }
-    if (requestedModel !== configuredModel) {
+    const privateCanary = request?.[NATIVE_CANARY_PERMIT] === privateNativeCanaryPermit;
+    const routed = inspectRouteEvidence(packet).complete;
+    if (requestedModel !== configuredModel && !privateCanary && !routed) {
       throw new GrokProviderError("Requested model does not match the configured Grok model; fallback is disabled.", {
         kind: "configuration",
         parameterKeys: ["model"],
@@ -1619,7 +1637,7 @@ export function createGrokProvider(options = {}) {
   }
 
   const provider = {
-    async health({native = false} = {}) {
+    async health({native = false, model } = {}) {
       let started = null;
       let fixture = null;
       const healthEvidence = {
@@ -1632,11 +1650,12 @@ export function createGrokProvider(options = {}) {
         const observed = await probeBinary(binary);
         providerVersion = clean(observed?.version || providerVersion, 500);
         healthEvidence.cli_probe = "passed";
+        const canaryModel = typeof model === "string" && model.trim().length > 0 ? model.trim() : configuredModel;
         const report = {
           healthy: true,
           provider: PROVIDER,
           provider_version: providerVersion,
-          model: configuredModel,
+          model: canaryModel,
           protocol: PROTOCOL,
           inherited_mcp_count: 0,
           injected_mcp_servers: [WORKER_REPO_MCP_NAME],
@@ -1658,7 +1677,7 @@ export function createGrokProvider(options = {}) {
             operation: "readonly",
             packet: buildNativeContinuationCanaryPacket({
               provider: PROVIDER,
-              model: configuredModel,
+              model: canaryModel,
               cwd: nativeCanaryCwd,
               timeoutSeconds: nativeTimeoutSeconds,
               firstMarker: NATIVE_CANARY_MARKER,
@@ -1678,7 +1697,7 @@ export function createGrokProvider(options = {}) {
           report.native_canary = snapshot;
           const exactAttestation = snapshot.attestation?.provider === PROVIDER
             && snapshot.attestation?.provider_version === report.provider_version
-            && snapshot.attestation?.model === configuredModel
+            && snapshot.attestation?.model === canaryModel
             && snapshot.attestation?.protocol === PROTOCOL
             && snapshot.attestation?.inherited_mcp_count === 0
             && typeof snapshot.attestation?.provider_version === "string"
@@ -1711,7 +1730,7 @@ export function createGrokProvider(options = {}) {
             const sameSession = snapshot.session_id === report.native_canary.session_id;
             const continuationIdentityExact = snapshot.attestation?.provider === PROVIDER
               && snapshot.attestation?.provider_version === report.provider_version
-              && snapshot.attestation?.model === configuredModel
+              && snapshot.attestation?.model === canaryModel
               && snapshot.attestation?.protocol === PROTOCOL
               && snapshot.attestation?.inherited_mcp_count === 0;
             if (snapshot.status === "running"
@@ -1726,7 +1745,7 @@ export function createGrokProvider(options = {}) {
               const finalIdentityExact = finalSnapshot.session_id === started.session_id
                 && finalSnapshot.attestation?.provider === PROVIDER
                 && finalSnapshot.attestation?.provider_version === report.provider_version
-                && finalSnapshot.attestation?.model === configuredModel
+                && finalSnapshot.attestation?.model === canaryModel
                 && finalSnapshot.attestation?.protocol === PROTOCOL
                 && finalSnapshot.attestation?.inherited_mcp_count === 0;
               const gracefullyClosed = finalSnapshot.status === "completed"
@@ -1790,7 +1809,7 @@ export function createGrokProvider(options = {}) {
     async spawn(request) {
       assertAdapterOpen();
       const validated = await validateSpawn(request || {});
-      await admitPacketRoute(request?.packet, {
+      const admission = await admitPacketRoute(request?.packet, {
         operation: validated.operation,
         method: "spawn",
         phase: "spawn",
@@ -1799,10 +1818,25 @@ export function createGrokProvider(options = {}) {
       assertAdapterOpen();
       try {
         const observed = await probeBinary(binary);
-        providerVersion = clean(observed?.version || providerVersion, 500);
+        const exactObservedVersion = typeof observed?.version === "string" && observed.version.trim().length > 0
+          ? clean(observed.version.trim(), 500)
+          : null;
+        if (exactObservedVersion === null) {
+          throw new GrokProviderError("The Grok identity probe did not return an exact version.", {
+            kind: "configuration",
+            code: "provider_version_unavailable",
+            method: "spawn"
+          });
+        }
+        providerVersion = exactObservedVersion;
       } catch (error) {
         throw typedError(error, {kind: "configuration", remediation: "Install and authenticate the exact official Grok CLI build."});
       }
+      assertExpectedRouteIdentity(admission, {
+        operation: validated.operation,
+        model: validated.model,
+        observedProviderVersion: providerVersion
+      });
       assertAdapterOpen();
       const id = randomId();
       const timeoutSeconds = Math.min(Math.max(Number(request.timeout_seconds || request.packet?.budget?.timeout_seconds || 600), 30), 1800);

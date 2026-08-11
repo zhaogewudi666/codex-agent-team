@@ -19,7 +19,7 @@ export function createRoutingEvidenceLedger({limit = 50} = {}) {
       const selectedModel = bounded(signal.selected_model);
       const eligible = (Array.isArray(signal.eligible) ? signal.eligible : [])
         .filter((entry) => bounded(entry?.provider) && bounded(entry?.model))
-        .slice(0, 32)
+        .slice(0, 256)
         .map((entry) => ({provider: bounded(entry.provider), model: bounded(entry.model)}));
       nodes.push(Object.freeze({
         task_class: taskClass,

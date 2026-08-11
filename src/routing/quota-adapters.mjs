@@ -66,7 +66,9 @@ export function createQuotaTelemetryAdapters({claudeTelemetry = null, grokTeleme
         const result = await claudeTelemetry(context);
         return (Array.isArray(result) ? result : [result])
           .slice(0, 128)
-          .map((event) => parseClaudeRateLimitEvent(event));
+          .map((event) => event?.provider === "claude-code"
+            ? normalizeQuotaEvidence(event, {now: Date.now()})
+            : parseClaudeRateLimitEvent(event));
       }
     });
   }
@@ -76,7 +78,9 @@ export function createQuotaTelemetryAdapters({claudeTelemetry = null, grokTeleme
         const result = await grokTelemetry(context);
         return (Array.isArray(result) ? result : [result])
           .slice(0, 128)
-          .map((entry) => parseGrokBillingResult(entry));
+          .map((entry) => entry?.provider === "grok-build"
+            ? normalizeQuotaEvidence(entry, {now: Date.now()})
+            : parseGrokBillingResult(entry));
       }
     });
   }

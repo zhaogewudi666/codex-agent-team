@@ -8,7 +8,8 @@ import {PassThrough} from "node:stream";
 import {fileURLToPath} from "node:url";
 import test from "node:test";
 
-import {createMcpServer, serveStdio} from "../../src/mcp/server.mjs";
+import {createMcpServer, createServerOwnedRoutingSuppliers, serveStdio} from "../../src/mcp/server.mjs";
+import {createModelDiscoveryAdapters} from "../../src/routing/model-catalog.mjs";
 
 const fakeProvider = (provider) => ({
   health: async () => ({provider, healthy: true}),
@@ -146,6 +147,103 @@ test("MCP records one bounded route outcome without starting or scheduling a pro
 
   assert.equal(response.result.isError ?? false, false);
   assert.deepEqual(calls, [{kind: "route_outcome", ...outcome}]);
+});
+
+test("MCP route outcome runtime rejects authority and content fields before recording", async () => {
+  const calls = [];
+  const routing = {
+    resolve: async () => ({}),
+    admit: async () => ({}),
+    snapshot: async () => ({}),
+    record: async (signal) => {
+      calls.push(signal);
+      return {recorded: true};
+    }
+  };
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok: fakeProvider("grok-build"),
+    routing,
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+
+  for (const extra of [{kind: "provider_availability"}, {prompt: "secret"}, {response: "secret"}]) {
+    const response = await server.handle({
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: {name: "agent_team_record_route_outcome", arguments: {
+        route_decision_digest: "a".repeat(64),
+        accepted: true,
+        material: true,
+        ...extra
+      }}
+    });
+    const payload = JSON.parse(response.result.content[0].text);
+    assert.equal(response.result.isError, true);
+    assert.equal(payload.error.code, "route_outcome_invalid");
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("server-owned native health proof freezes exact model identity while candidates alone stay unverified", async () => {
+  let now = Date.parse("2026-08-12T00:00:00.000Z");
+  const suppliers = createServerOwnedRoutingSuppliers({
+    clock: {now: () => now},
+    env: {CODEX_AGENT_TEAM_CLAUDE_MODEL: "claude-alias", CODEX_AGENT_TEAM_GROK_MODEL: "grok-next"},
+    grokModelsText: async () => "Available models:\n- grok-next\n- grok-later\n"
+  });
+  const adapters = createModelDiscoveryAdapters(suppliers.modelDiscovery);
+  const candidate = await adapters["claude-code"].discover({invocation_id: "before"});
+  assert.equal(candidate[0].status, "candidate");
+  assert.equal(candidate[0].native_proof, false);
+
+  assert.equal(suppliers.recordNativeHealth("claude-code", {
+    provider: "claude-code",
+    healthy: true,
+    provider_version: "2.1.220",
+    protocol: "claude-stream-json",
+    health_evidence: {native_canary: "passed", proven_operations: ["readonly"]},
+    native_canary: {attestation: {
+      provider: "claude-code",
+      provider_version: "2.1.220",
+      model: "claude-exact-20260812",
+      protocol: "claude-stream-json"
+    }}
+  }, {candidate: "claude-alias"}), true);
+  const proven = await adapters["claude-code"].discover({invocation_id: "after"});
+  assert.equal(proven[0].discovery_id, "claude-alias");
+  assert.equal(proven[0].exact_model, "claude-exact-20260812");
+  assert.equal(proven[0].provider_version, "2.1.220");
+  assert.equal(proven[0].native_proof, true);
+
+  now += 16 * 60_000;
+  const stale = await adapters["claude-code"].discover({invocation_id: "stale"});
+  assert.equal(stale[0].status, "candidate");
+  assert.equal(stale[0].native_proof, false);
+
+  const unconfigured = createServerOwnedRoutingSuppliers({
+    clock: {now: () => now},
+    env: {},
+    grokModelsText: async () => "- grok-discovered-only\n"
+  });
+  assert.equal(unconfigured.recordNativeHealth("grok-build", {
+    provider: "grok-build",
+    healthy: true,
+    provider_version: "1.2.3",
+    protocol: "acp",
+    health_evidence: {native_canary: "passed", proven_operations: ["readonly"]},
+    native_canary: {attestation: {
+      provider: "grok-build",
+      provider_version: "1.2.3",
+      model: "grok-discovered-only",
+      protocol: "acp"
+    }}
+  }), false, "an unconfigured generic health call cannot manufacture a routing candidate");
+  const unconfiguredModels = await createModelDiscoveryAdapters(unconfigured.modelDiscovery)["grok-build"]
+    .discover({invocation_id: "unconfigured"});
+  assert.equal(unconfiguredModels[0].status, "candidate");
+  assert.equal(unconfiguredModels[0].native_proof, false);
 });
 
 test("MCP repo tools forward only typed inputs to the repository command runner", async () => {
@@ -402,6 +500,60 @@ test("MCP health accepts claude_model only with native=true and forwards it only
     claude: [{native: true, model: "claude-exact-model"}],
     grok: [{native: true}]
   });
+});
+
+test("MCP health accepts an exact grok_model canary and publishes only its successful server-owned proof", async () => {
+  const calls = [];
+  const suppliers = createServerOwnedRoutingSuppliers({
+    clock: {now: () => Date.parse("2026-08-12T00:00:00.000Z")},
+    env: {},
+    grokModelsText: async () => "- grok-tier-frontier\n"
+  });
+  const grok = fakeProvider("grok-build");
+  grok.health = async (options) => {
+    calls.push(options);
+    return {
+      provider: "grok-build",
+      healthy: true,
+      provider_version: "1.2.3",
+      protocol: "acp-v1",
+      health_evidence: {native_canary: "passed", proven_operations: ["readonly", "x-search"]},
+      native_canary: {attestation: {
+        provider: "grok-build",
+        provider_version: "1.2.3",
+        model: options.model,
+        protocol: "acp-v1"
+      }}
+    };
+  };
+  const server = createMcpServer({
+    claude: fakeProvider("claude-code"),
+    grok,
+    routingEvidence: suppliers,
+    buildInfo: {version: "0.5.0", commit: "test", digest: "a".repeat(64)}
+  });
+
+  const rejected = await server.handle({
+    jsonrpc: "2.0",
+    id: 20,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {grok_model: "grok-tier-frontier"}}
+  });
+  const accepted = await server.handle({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: {name: "agent_team_health", arguments: {native: true, grok_model: " grok-tier-frontier "}}
+  });
+  const adapters = createModelDiscoveryAdapters(suppliers.modelDiscovery);
+  const discovered = await adapters["grok-build"].discover({invocation_id: "grok-proof"});
+
+  assert.equal(rejected.result.isError, true);
+  assert.equal(accepted.result.isError ?? false, false);
+  assert.deepEqual(calls, [{native: true, model: "grok-tier-frontier"}]);
+  assert.equal(discovered[0].exact_model, "grok-tier-frontier");
+  assert.equal(discovered[0].provider_version, "1.2.3");
+  assert.equal(discovered[0].native_proof, true);
 });
 
 test("MCP bounds oversized provider values as valid JSON", async () => {

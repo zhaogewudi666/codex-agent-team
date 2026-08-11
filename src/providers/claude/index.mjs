@@ -169,6 +169,24 @@ export function createClaudeProvider(options = {}) {
     }
   }
 
+  function assertExpectedRouteIdentity(admission, {operation, model, providerVersion: observedProviderVersion}) {
+    if (admission?.legacy === true) return;
+    const expected = admission?.expected_identity;
+    if (expected?.provider === PROVIDER_NAME
+      && expected?.model === model
+      && typeof expected?.provider_version === "string"
+      && expected.provider_version === observedProviderVersion) return;
+    throw providerError({
+      errorClass: "stale_activation",
+      operation,
+      method: "spawn",
+      providerErrorCode: "route_provider_version_mismatch",
+      safeParameterKeys: ["packet.dispatch.route_decision_digest"],
+      remediation: "Resolve a fresh route against the exact installed Claude Code identity before starting a new task.",
+      message: "The installed Claude Code identity does not match the frozen route decision."
+    });
+  }
+
   async function reportAvailability(session, snapshot) {
     const failureReason = snapshot?.error?.failure_reason;
     if (onAvailabilitySignal === null || typeof failureReason !== "string" || availabilityReported.has(session.id)) return;
@@ -571,8 +589,8 @@ export function createClaudeProvider(options = {}) {
     }
   }
 
-  async function ensureProviderVersion(operation) {
-    if (providerVersion !== null) {
+  async function ensureProviderVersion(operation, {fresh = false} = {}) {
+    if (providerVersion !== null && !fresh) {
       return providerVersion;
     }
 
@@ -611,14 +629,21 @@ export function createClaudeProvider(options = {}) {
       });
     }
     const plan = await planSpawn(request, { identity: rawIdentity });
-    await admitPacketRoute(plan.packet, {
+    const admission = await admitPacketRoute(plan.packet, {
       operation: plan.operation,
       method: "spawn",
       phase: "spawn",
       quotaReserveOverride: request?.quotaReserveOverride ?? request?.quota_reserve_override ?? null
     });
     const turnPolicy = resolveTurnPolicy(plan.packet);
-    const attestedProviderVersion = await ensureProviderVersion(plan.operation);
+    const attestedProviderVersion = await ensureProviderVersion(plan.operation, {
+      fresh: inspectRouteEvidence(plan.packet).complete
+    });
+    assertExpectedRouteIdentity(admission, {
+      operation: plan.operation,
+      model: plan.model,
+      providerVersion: attestedProviderVersion
+    });
     let observer = null;
     if (isWriteOperation(plan.operation)) {
       try {
