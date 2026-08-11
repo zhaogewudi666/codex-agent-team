@@ -132,17 +132,25 @@ test("production composition gates only exact configured providers and shares pr
   assert.notEqual(composition.wrapProvider("claude-code", raw), raw);
   assert.equal(composition.wrapProvider("grok-build", raw), raw);
 
-  let releaseFirst;
-  const firstBlocked = new Promise((resolve) => { releaseFirst = resolve; });
+  let active = 0;
+  let maximumActive = 0;
   const first = composition.withProviderProbe("claude-code", async () => {
     calls.push("model");
-    await firstBlocked;
+    active += 1;
+    maximumActive = Math.max(maximumActive, active);
+    await Promise.resolve();
+    active -= 1;
   });
-  const second = composition.withProviderProbe("claude-code", async () => { calls.push("quota"); });
-  await second;
-  releaseFirst();
-  await first;
+  const second = composition.withProviderProbe("claude-code", async () => {
+    calls.push("quota");
+    active += 1;
+    maximumActive = Math.max(maximumActive, active);
+    await Promise.resolve();
+    active -= 1;
+  });
+  await Promise.all([first, second]);
   assert.deepEqual(calls, ["inspect:claude-code", "model", "quota"]);
+  assert.equal(maximumActive, 1);
   assert.deepEqual(composition.configuredProviders, ["claude-code"]);
   assert.deepEqual(Object.keys(composition.updates).sort(), ["check", "plan", "status"]);
 });

@@ -171,14 +171,17 @@ export function createProductionUpdateComposition({
         group = {
           users: 0,
           release,
-          ready: coordinator.assertFreshIdentity(provider)
+          ready: coordinator.assertFreshIdentity(provider),
+          tail: null
         };
+        group.tail = group.ready;
         probeGroups.set(provider, group);
       }
       group.users += 1;
+      const operation = group.tail.then(() => callback());
+      group.tail = operation.catch(() => {});
       try {
-        await group.ready;
-        return await callback();
+        return await operation;
       } finally {
         group.users -= 1;
         if (group.users === 0 && probeGroups.get(provider) === group) {
