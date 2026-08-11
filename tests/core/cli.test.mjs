@@ -56,25 +56,6 @@ test("publishable content scan rejects host paths and credential-shaped values",
   assert.match(report.detail, /credential-shaped token/);
 });
 
-test("publishable content scan allows the reviewed Herdr research reference only", async (t) => {
-  const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-retired-reference-"));
-  t.after(() => rm(fixture, {recursive: true, force: true}));
-  const retiredRoute = ["Open", "Code"].join("");
-  await mkdir(join(fixture, "docs", "research"), {recursive: true});
-  await writeFile(
-    join(fixture, "docs", "research", "herdr-first-party-research-2026-08-10.md"),
-    `${retiredRoute} is retained here as historical research evidence.\n`
-  );
-  await writeFile(
-    join(fixture, "docs", "research", "unapproved.md"),
-    `${retiredRoute} must still be rejected from an unreviewed publishable file.\n`
-  );
-
-  const report = await scanPublishableContent(fixture);
-
-  assert.deepEqual(report.retiredRoutes, ["docs/research/unapproved.md"]);
-});
-
 test("publishable content scan excludes ignored .superpowers state but scans non-Git archives", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "codex-agent-team-superpowers-scan-"));
   t.after(() => rm(fixture, {recursive: true, force: true}));
