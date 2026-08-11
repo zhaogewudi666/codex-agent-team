@@ -261,6 +261,28 @@ function grokPacketV3(cwd) {
   return packet;
 }
 
+test("route admission rejects partial evidence before probing or starting Grok", async (t) => {
+  const repo = await fixture();
+  t.after(repo.cleanup);
+  const fake = fakeTransportFactory();
+  let binaryProbes = 0;
+  let admissions = 0;
+  const provider = createProvider(fake, {
+    probeBinary: async () => { binaryProbes += 1; return {version: "1.2.3"}; },
+    admitRoute: async () => { admissions += 1; }
+  });
+  const packet = grokPacketV3(repo.cwd);
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+
+  await assert.rejects(
+    provider.spawn({packet, operation: "readonly"}),
+    (error) => error.code === "route_evidence_incomplete"
+  );
+  assert.equal(admissions, 0);
+  assert.equal(binaryProbes, 0);
+  assert.deepEqual(fake.calls, []);
+});
+
 function collaborativeGrokPacket(cwd, operation = "readonly") {
   const packet = grokPacketV3(cwd);
   packet.task_id = `grok-collaborative-${operation}`;

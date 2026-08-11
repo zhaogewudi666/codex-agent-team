@@ -11,6 +11,7 @@ import {boundWorkerResult} from "../../contract/result.mjs";
 import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativeCanaryFixture} from "../../shared/native-canary.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
+import {inspectRouteEvidence} from "../../routing/index.mjs";
 import {acpRepoMcpServers, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
 
 const PROVIDER = "grok-build";
@@ -1408,14 +1409,70 @@ export function createGrokProvider(options = {}) {
   const nativeContinuationProofFactory = typeof options.nativeContinuationProof === "function"
     ? options.nativeContinuationProof
     : null;
+  const routeAdmission = typeof options.admitRoute === "function" ? options.admitRoute : null;
+  const onAvailabilitySignal = typeof options.onAvailabilitySignal === "function"
+    ? options.onAvailabilitySignal
+    : null;
   const privateNativeCanaryPermit = Object.freeze({provider: PROVIDER});
   const clock = options.clock || DEFAULT_CLOCK;
   const sessions = new Map();
   const released = new Set();
+  const availabilityReported = new Set();
   let providerVersion = options.providerVersion || "unknown";
   let provenNativeContinuation = null;
   let shutdownLatched = false;
   let shutdownPromise = null;
+
+  async function admitPacketRoute(packet, {operation, method, phase}) {
+    const evidence = inspectRouteEvidence(packet);
+    if (evidence.legacy) return {admitted: true, legacy: true};
+    if (!evidence.complete) {
+      throw new GrokProviderError("Route evidence is partially bound; all three digests are required.", {
+        kind: "configuration",
+        code: "route_evidence_incomplete",
+        method,
+        parameterKeys: evidence.missing.map((key) => `packet.dispatch.${key}`)
+      });
+    }
+    if (routeAdmission === null) {
+      throw new GrokProviderError("No live RoutingEngine can verify this route evidence.", {
+        kind: "configuration",
+        code: "route_evidence_unavailable",
+        method,
+        parameterKeys: ["packet.dispatch"]
+      });
+    }
+    try {
+      return await routeAdmission({packet, phase});
+    } catch (error) {
+      const failure = new GrokProviderError(error?.message || "The frozen route evidence could not be admitted.", {
+        kind: error?.kind === "configuration" ? "configuration" : "capability",
+        code: error?.code || "route_evidence_unavailable",
+        method,
+        parameterKeys: error?.parameterKeys || ["packet.dispatch"],
+        remediation: error?.remediation
+      });
+      if (error?.next_route && typeof error.next_route === "object") failure.next_route = structuredClone(error.next_route);
+      throw failure;
+    }
+  }
+
+  async function reportAvailability(session, errorOrSnapshot) {
+    const failureReason = errorOrSnapshot?.failure_reason ?? errorOrSnapshot?.error?.failure_reason;
+    if (onAvailabilitySignal === null || typeof failureReason !== "string" || availabilityReported.has(session.id)) return;
+    availabilityReported.add(session.id);
+    try {
+      await onAvailabilitySignal({
+        kind: "provider_availability",
+        provider: PROVIDER,
+        model: session.model,
+        failure_reason: failureReason,
+        route_decision_digest: session.routePacket?.dispatch?.route_decision_digest ?? null
+      });
+    } catch {
+      // Cache-only availability evidence never changes the failed provider session.
+    }
+  }
 
   function adapterShutdownError() {
     return new GrokProviderError("The Grok adapter is permanently shut down.", {
@@ -1733,6 +1790,7 @@ export function createGrokProvider(options = {}) {
     async spawn(request) {
       assertAdapterOpen();
       const validated = await validateSpawn(request || {});
+      await admitPacketRoute(request?.packet, {operation: validated.operation, method: "spawn", phase: "spawn"});
       assertAdapterOpen();
       try {
         const observed = await probeBinary(binary);
@@ -1794,6 +1852,7 @@ export function createGrokProvider(options = {}) {
         turnPolicy,
         packetDigest: request.packet ? computePacketDigest(request.packet) : null,
         continuation: request.packet?.budget?.continuation ?? "poll",
+        routePacket: request.packet ?? null,
         handoff: null,
         nativeSessionId: null,
         nativeContinuationProof: null,
@@ -1910,6 +1969,7 @@ export function createGrokProvider(options = {}) {
         return createSnapshot(session);
       } catch (error) {
         const primaryError = session?.error ?? error;
+        if (session) await reportAvailability(session, primaryError);
         sessions.delete(id);
         if (session) clearDeadlineTimer(session);
         if (session?.finalizationPromise) {
@@ -1930,6 +1990,7 @@ export function createGrokProvider(options = {}) {
           }
         }
         if (session) releaseSession(session);
+        if (session) availabilityReported.delete(session.id);
         throw shutdownLatched
           ? adapterShutdownError()
           : typedError(primaryError, {kind: "protocol", method: primaryError?.method || "initialize"});
@@ -1942,17 +2003,21 @@ export function createGrokProvider(options = {}) {
       const waitSeconds = request?.wait_seconds ?? request?.waitSeconds ?? 0;
       if (afterRevision === null || afterRevision === undefined) {
         await settleObservation(session);
-        return pollSnapshot(session);
+        const snapshot = pollSnapshot(session);
+        await reportAvailability(session, snapshot);
+        return snapshot;
       }
       const waited = await session.core.waitForChange(afterRevision, Number(waitSeconds) * 1000);
       await settleObservation(session);
       const incremental = session.core.eventsSince(afterRevision);
-      return pollSnapshot(session, {
+      const snapshot = pollSnapshot(session, {
         compact: !incremental.reset_required,
         pollOutcome: waited.outcome,
         events: incremental.events,
         resetRequired: incremental.reset_required
       });
+      await reportAvailability(session, snapshot);
+      return snapshot;
     },
 
     async send(request) {
@@ -1988,6 +2053,11 @@ export function createGrokProvider(options = {}) {
           parameterKeys: ["session_id"]
         });
       }
+      await admitPacketRoute(session.routePacket, {
+        operation: session.operation,
+        method: "send",
+        phase: "send"
+      });
       if (!startPromptTurn(session, message)) {
         await settleObservation(session);
         throw new GrokProviderError("The immutable Grok session deadline has elapsed.", {
@@ -2013,7 +2083,9 @@ export function createGrokProvider(options = {}) {
       setProviderStatus(session, "cancelled");
       beginFinalization(session);
       await settleObservation(session);
-      return createSnapshot(session);
+      const snapshot = createSnapshot(session);
+      await reportAvailability(session, snapshot);
+      return snapshot;
     },
 
     async close(request = null) {
@@ -2032,11 +2104,13 @@ export function createGrokProvider(options = {}) {
               }
               beginFinalization(session);
               await settleObservation(session);
+              await reportAvailability(session, createSnapshot(session));
               return session.finalizationError;
             } catch (error) {
               return typedError(error, {kind: "provider", method: "close"});
             } finally {
               releaseSession(session);
+              availabilityReported.delete(session.id);
               released.add(session.id);
             }
           }));
@@ -2068,8 +2142,10 @@ export function createGrokProvider(options = {}) {
       }
       await settleObservation(session);
       const snapshot = createSnapshot(session);
+      await reportAvailability(session, snapshot);
       releaseSession(session);
       sessions.delete(session.id);
+      availabilityReported.delete(session.id);
       released.add(session.id);
       return snapshot;
     },

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/model-catalog.schema.json",
+  "title": "Codex Agent Team model catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["catalog_version", "invocation_id", "generated_at", "host_model_state", "entries", "digest"],
+  "properties": {
+    "catalog_version": {"const": 1},
+    "invocation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "host_model_state": {"enum": ["unknown", "known"]},
+    "entries": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "discovery_id", "exact_model", "status", "tier", "released_at", "capabilities", "operations", "context_window", "entitled", "healthy", "native_proof", "provider_version", "quota_bucket", "source", "observed_at", "selectable"],
+        "properties": {
+          "provider": {"enum": ["codex-host", "claude-code", "grok-build"]},
+          "discovery_id": {"type": "string", "minLength": 1, "maxLength": 256},
+          "exact_model": {"type": ["string", "null"], "maxLength": 256},
+          "status": {"enum": ["candidate", "verified", "degraded", "deprecated", "unavailable"]},
+          "tier": {"enum": ["frontier", "balanced", "fast"]},
+          "released_at": {"type": ["string", "null"], "format": "date-time"},
+          "capabilities": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128}},
+          "operations": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128}},
+          "context_window": {"type": ["integer", "null"], "minimum": 1, "maximum": 10000000},
+          "entitled": {"type": "boolean"},
+          "healthy": {"type": "boolean"},
+          "native_proof": {"type": "boolean"},
+          "provider_version": {"type": ["string", "null"], "maxLength": 128},
+          "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
+          "source": {"type": "string", "minLength": 1, "maxLength": 128},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "selectable": {"type": "boolean"}
+        }
+      }
+    },
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/provider-availability.schema.json",
+  "title": "Codex Agent Team provider availability snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_version", "invocation_id", "observed_at", "entries", "digest"],
+  "properties": {
+    "snapshot_version": {"const": 1},
+    "invocation_id": {"type": ["string", "null"], "maxLength": 128},
+    "observed_at": {"type": ["string", "null"], "format": "date-time"},
+    "entries": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "bucket", "state", "revision"],
+        "properties": {
+          "provider": {"enum": ["claude-code", "grok-build", "codex-host", "unknown"]},
+          "bucket": {"type": "string", "minLength": 1, "maxLength": 128},
+          "state": {"enum": ["unknown", "available", "low", "exhausted", "cooldown", "probing"]},
+          "remaining_ratio": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "reset_at": {"type": ["number", "null"], "minimum": 0},
+          "next_probe_at": {"type": ["number", "null"], "minimum": 0},
+          "observed_at": {"type": ["number", "null"], "minimum": 0},
+          "source": {"type": ["string", "null"], "maxLength": 128},
+          "evidence_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "failures": {"type": "integer", "minimum": 0},
+          "revision": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

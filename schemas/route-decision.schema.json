@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/zhaogewudi666/codex-agent-team/schemas/route-decision.schema.json",
+  "title": "Codex Agent Team route decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision_version", "invocation_id", "task_class", "task_level", "operation", "quality_floor", "required_capabilities", "context_tokens", "selected", "alternatives", "rejection_metrics", "model_catalog_digest", "quota_snapshot_digest"],
+  "properties": {
+    "decision_version": {"const": 1},
+    "invocation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "task_class": {"type": "string", "minLength": 1, "maxLength": 128},
+    "task_level": {"type": "string", "minLength": 1, "maxLength": 16},
+    "operation": {"enum": ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+    "quality_floor": {"enum": ["fast", "balanced", "frontier"]},
+    "required_capabilities": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128}},
+    "context_tokens": {"type": "integer", "minimum": 0, "maximum": 10000000},
+    "selected": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["provider", "model", "tier", "provider_version", "quota_bucket", "quota_state", "reserve_override", "exploration"],
+      "properties": {
+        "provider": {"enum": ["claude-code", "grok-build"]},
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "tier": {"enum": ["frontier", "balanced", "fast"]},
+        "provider_version": {"type": ["string", "null"], "maxLength": 128},
+        "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
+        "quota_state": {"enum": ["unknown", "available", "low"]},
+        "reserve_override": {"type": "boolean"},
+        "exploration": {"type": "boolean"}
+      }
+    },
+    "alternatives": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "model", "quota_bucket", "quota_state"],
+        "properties": {
+          "provider": {"enum": ["claude-code", "grok-build"]},
+          "model": {"type": "string", "minLength": 1, "maxLength": 256},
+          "quota_bucket": {"type": "string", "minLength": 1, "maxLength": 128},
+          "quota_state": {"enum": ["unknown", "available", "low"]}
+        }
+      }
+    },
+    "rejection_metrics": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "model_catalog_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "quota_snapshot_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

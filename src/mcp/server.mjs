@@ -7,6 +7,7 @@ import {loadBuildInfo} from "../shared/build-info.mjs";
 import {buildWorkerPacket, CONTRACT_CAPABILITIES, inspectTaskPacket} from "../contract/index.mjs";
 import {summarizeMcpValue} from "../contract/result.mjs";
 import {defaultRepoCommandRunner} from "../repo-commands/index.mjs";
+import {createRoutingEngine} from "../routing/index.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_NAME = "codex-agent-team";
@@ -29,6 +30,78 @@ const sessionProperties = {session_id: {type: "string", minLength: 1}};
 const repoCwd = {cwd: {type: "string", minLength: 1, description: "Exact absolute canonical Git repository root."}};
 const boundedStrings = {type: "array", maxItems: 64, items: {type: "string", maxLength: 512}};
 const followupMessage = {type: "string", minLength: 1, maxLength: 16 * 1024};
+const providerNameSchema = {enum: ["claude-code", "grok-build"]};
+const modelEvidenceProperties = {
+  discovery_id: {type: "string", minLength: 1, maxLength: 256},
+  exact_model: {type: ["string", "null"], maxLength: 256},
+  status: {enum: ["candidate", "verified", "degraded", "deprecated", "unavailable"]},
+  tier: {enum: ["frontier", "balanced", "fast"]},
+  released_at: {type: ["string", "null"], maxLength: 64},
+  capabilities: {type: "array", maxItems: 32, items: {type: "string", maxLength: 128}},
+  operations: {type: "array", maxItems: 32, items: {type: "string", maxLength: 128}},
+  context_window: {type: ["integer", "null"], minimum: 1, maximum: 10000000},
+  entitled: {type: "boolean"},
+  healthy: {type: "boolean"},
+  native_proof: {type: "boolean"},
+  provider_version: {type: ["string", "null"], maxLength: 128},
+  quota_bucket: {type: "string", minLength: 1, maxLength: 128},
+  source: {type: "string", minLength: 1, maxLength: 128}
+};
+const taskFactsSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["invocation_id", "task_class", "operation", "quality_floor"],
+  properties: {
+    invocation_id: {type: "string", minLength: 1, maxLength: 128, description: "Stable top-level Team invocation id; never a per-lane packet task id."},
+    task_class: {type: "string", minLength: 1, maxLength: 128},
+    task_level: {enum: ["L0", "L1", "L2", "L3", "L4"]},
+    operation: {enum: ["readonly", "worker", "ask", "review", "challenge", "x-search"]},
+    quality_floor: {enum: ["fast", "balanced", "frontier"]},
+    required_capabilities: {type: "array", maxItems: 32, items: {type: "string", minLength: 1, maxLength: 128}},
+    context_tokens: {type: "integer", minimum: 0, maximum: 10000000},
+    material: {type: "boolean"},
+    host_model_evidence: {type: ["object", "null"], additionalProperties: false, properties: modelEvidenceProperties},
+    provider_model_evidence: {
+      type: "array",
+      maxItems: 256,
+      items: {type: "object", additionalProperties: false, required: ["provider"], properties: {provider: providerNameSchema, ...modelEvidenceProperties}}
+    },
+    quota_buckets: {
+      type: "array",
+      maxItems: 128,
+      items: {type: "object", additionalProperties: false, required: ["provider", "bucket"], properties: {provider: providerNameSchema, bucket: {type: "string", minLength: 1, maxLength: 128}}}
+    },
+    host_quota_evidence: {
+      type: "array",
+      maxItems: 128,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["provider", "bucket", "observed_at"],
+        properties: {
+          provider: providerNameSchema,
+          bucket: {type: "string", minLength: 1, maxLength: 128},
+          state: {enum: ["unknown", "available", "low", "exhausted", "cooldown", "probing"]},
+          remaining_ratio: {type: ["number", "null"], minimum: 0, maximum: 1},
+          reset_at: {type: ["string", "number", "null"]},
+          next_probe_at: {type: ["string", "number", "null"]},
+          observed_at: {type: ["string", "number"]},
+          source: {type: "string", maxLength: 128}
+        }
+      }
+    },
+    user_quota_override: {
+      type: "object",
+      additionalProperties: false,
+      required: ["provider", "bucket", "invocation_id"],
+      properties: {
+        provider: providerNameSchema,
+        bucket: {type: "string", minLength: 1, maxLength: 128},
+        invocation_id: {type: "string", minLength: 1, maxLength: 128}
+      }
+    }
+  }
+};
 
 export const TOOL_DEFINITIONS = [
   {name: "agent_team_health", description: "Report the exact active build and provider health.", inputSchema: inputSchema({
@@ -39,6 +112,9 @@ export const TOOL_DEFINITIONS = [
       description: "Exact Claude model for the native Claude canary only. Valid only with native=true; never becomes a routing default."
     }
   })},
+  {name: "agent_team_route", description: "Resolve one read-only bounded route decision from current evidence. It does not start providers, schedule work, or create an aggregate run.", inputSchema: inputSchema({
+    task_facts: taskFactsSchema
+  }, ["task_facts"])},
   {name: "agent_team_validate_packet", description: "Validate and digest a frozen task packet without starting a provider.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_readonly", description: "Start an isolated read-only Claude Code task.", inputSchema: inputSchema(taskProperties, ["packet"])},
   {name: "claude_spawn_worker", description: "Start Claude Code inside an explicitly confirmed linked worktree.", inputSchema: inputSchema(workerProperties, ["packet", "confirm_write_scope"])},
@@ -84,6 +160,14 @@ function sanitizeError(error) {
     : Array.isArray(payload.safe_parameter_keys)
       ? payload.safe_parameter_keys
       : [];
+  const nextRoute = error?.next_route
+    && typeof error.next_route.provider === "string"
+    && typeof error.next_route.model === "string"
+      ? {
+          provider: sanitizeText(error.next_route.provider).slice(0, 128),
+          model: sanitizeText(error.next_route.model).slice(0, 256)
+        }
+      : null;
   return {
     kind: sanitizeText(error?.kind || error?.class || payload.class || "provider"),
     message: sanitizeText(error?.message || payload.message || error || "Unknown provider failure"),
@@ -92,7 +176,8 @@ function sanitizeError(error) {
     parameter_keys: parameterKeys.map(sanitizeText).slice(0, 40),
     remediation: error?.remediation || payload.remediation
       ? sanitizeText(error?.remediation || payload.remediation)
-      : null
+      : null,
+    ...(nextRoute === null ? {} : {next_route: nextRoute})
   };
 }
 
@@ -131,6 +216,7 @@ function validateFollowupMessage(message) {
 const route = (name) => {
   if (typeof name === "string" && name.startsWith("repo.")) return {provider: null, method: "repo", operation: name};
   if (name === "agent_team_health") return {provider: null, method: "health", operation: "health"};
+  if (name === "agent_team_route") return {provider: null, method: "route", operation: "route"};
   if (name === "agent_team_validate_packet") return {provider: null, method: "validate", operation: "validate"};
   const provider = name.startsWith("claude_") ? "claude" : name.startsWith("grok_") ? "grok" : null;
   if (!provider) return null;
@@ -151,7 +237,7 @@ const route = (name) => {
   return entry ? {provider, method: entry[0], operation: entry[1]} : null;
 };
 
-export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner}) {
+export function createMcpServer({claude, grok, buildInfo, repoCommands = defaultRepoCommandRunner, routing = createRoutingEngine()}) {
   if (!claude || !grok || !buildInfo) throw new Error("claude, grok, and buildInfo are required");
   const providers = {claude, grok};
   let closePromise = null;
@@ -180,15 +266,21 @@ export function createMcpServer({claude, grok, buildInfo, repoCommands = default
         const claudeHealthOptions = claudeModel === null
           ? {native: true}
           : {native: true, model: claudeModel};
-        const [claudeHealth, grokHealth] = await Promise.all([
+        const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
           claude.health(claudeHealthOptions),
-          grok.health({native: true})
+          grok.health({native: true}),
+          routing.snapshot()
         ]);
-        return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
+        return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
       }
-      const [claudeHealth, grokHealth] = await Promise.all([claude.health(undefined), grok.health(undefined)]);
-      return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}};
+      const [claudeHealth, grokHealth, routingSnapshot] = await Promise.all([
+        claude.health(undefined),
+        grok.health(undefined),
+        routing.snapshot()
+      ]);
+      return {build: buildInfo, contract: CONTRACT_CAPABILITIES, providers: {claude: claudeHealth, grok: grokHealth}, routing: routingSnapshot};
     }
+    if (target.method === "route") return routing.resolve(args.task_facts);
     if (target.method === "validate") {
       return inspectTaskPacket(args.packet);
     }
@@ -311,10 +403,12 @@ export async function startDefaultServer() {
     import("../providers/grok/index.mjs")
   ]);
   const buildInfo = await loadBuildInfo(import.meta.url);
+  const routing = createRoutingEngine();
   const server = createMcpServer({
-    claude: createClaudeProvider({buildInfo}),
-    grok: createGrokProvider({buildInfo}),
-    buildInfo
+    claude: createClaudeProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),
+    grok: createGrokProvider({buildInfo, admitRoute: routing.admit, onAvailabilitySignal: routing.record}),
+    buildInfo,
+    routing
   });
   return serveStdio({server});
 }

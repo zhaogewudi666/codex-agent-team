@@ -1,0 +1,89 @@
+const TIER = Object.freeze({fast: 1, balanced: 2, frontier: 3});
+const EXTERNAL_PROVIDERS = new Set(["claude-code", "grok-build"]);
+
+const availabilityFor = (entries, model) => entries.find((entry) =>
+  entry.provider === model.provider && entry.bucket === (model.quota_bucket ?? "default"))
+  ?? entries.find((entry) => entry.provider === model.provider)
+  ?? {provider: model.provider, bucket: model.quota_bucket ?? "default", state: "unknown"};
+
+const releasedAt = (value) => {
+  const parsed = Date.parse(value ?? "");
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+export function createTaskRouter({ledger = null} = {}) {
+  return Object.freeze({
+    resolve(taskFacts, {models = [], availability = []} = {}) {
+      const required = new Set((Array.isArray(taskFacts?.required_capabilities) ? taskFacts.required_capabilities : []).slice(0, 32));
+      const qualityFloor = Object.hasOwn(TIER, taskFacts?.quality_floor) ? taskFacts.quality_floor : "balanced";
+      const minimumTier = TIER[qualityFloor];
+      const invocationId = typeof taskFacts?.invocation_id === "string" ? taskFacts.invocation_id : null;
+      const operation = typeof taskFacts?.operation === "string" ? taskFacts.operation : "readonly";
+      const contextTokens = Number.isFinite(Number(taskFacts?.context_tokens)) ? Number(taskFacts.context_tokens) : 0;
+      const eligible = [];
+      const rejections = [];
+
+      for (const entry of Array.isArray(models) ? models : []) {
+        if (!EXTERNAL_PROVIDERS.has(entry.provider)) continue;
+        let reason = null;
+        if (entry.status !== "verified" || !entry.exact_model || entry.native_proof !== true) reason = "model_unverified";
+        else if (entry.entitled !== true) reason = "model_unentitled";
+        else if (entry.healthy !== true) reason = "provider_unhealthy";
+        else if (!Array.isArray(entry.operations) || !entry.operations.includes(operation)) reason = "operation_unsupported";
+        else if ([...required].some((capability) => !entry.capabilities?.includes(capability))) reason = "capability_missing";
+        else if (!Number.isInteger(entry.context_window) || entry.context_window < contextTokens) reason = "context_window";
+        else if ((TIER[entry.tier] ?? 0) < minimumTier) reason = "quality_floor";
+        const quota = availabilityFor(availability, entry);
+        const override = taskFacts?.user_quota_override;
+        const currentOverride = quota.state === "low"
+          && override?.provider === entry.provider
+          && override?.bucket === quota.bucket
+          && override?.invocation_id === invocationId;
+        if (reason === null && quota.state === "low" && !currentOverride) reason = "provider_quota_reserved";
+        if (reason === null && (quota.state === "exhausted" || quota.state === "cooldown" || quota.state === "probing")) reason = "provider_quota_exhausted";
+        if (reason !== null) {
+          rejections.push({provider: entry.provider, model: entry.exact_model, reason});
+          continue;
+        }
+        eligible.push({
+          provider: entry.provider,
+          model: entry.exact_model,
+          tier: entry.tier,
+          released_at: entry.released_at,
+          provider_version: entry.provider_version,
+          quota_bucket: quota.bucket,
+          quota_state: quota.state,
+          reserve_override: currentOverride,
+          starvation: ledger?.starvation(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0,
+          accepted_count: ledger?.acceptedCount(entry.provider, entry.exact_model, taskFacts?.task_class ?? "unknown") ?? 0
+        });
+      }
+
+      const canExplore = operation !== "worker";
+      eligible.sort((left, right) => {
+        if (canExplore) {
+          const leftStarved = left.starvation >= 10 ? 1 : 0;
+          const rightStarved = right.starvation >= 10 ? 1 : 0;
+          if (leftStarved !== rightStarved) return rightStarved - leftStarved;
+        }
+        const leftFit = left.tier === qualityFloor ? 1 : 0;
+        const rightFit = right.tier === qualityFloor ? 1 : 0;
+        if (leftFit !== rightFit) return rightFit - leftFit;
+        const releaseDifference = releasedAt(right.released_at) - releasedAt(left.released_at);
+        if (releaseDifference !== 0) return releaseDifference;
+        return left.provider.localeCompare(right.provider) || left.model.localeCompare(right.model);
+      });
+
+      const selected = eligible[0] ? {
+        ...eligible[0],
+        exploration: canExplore && (eligible[0].starvation >= 10 || eligible[0].accepted_count === 0)
+      } : null;
+      return {
+        selected,
+        alternatives: eligible.slice(1, 6).map((entry) => ({...entry, exploration: false})),
+        eligible,
+        rejections
+      };
+    }
+  });
+}

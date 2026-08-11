@@ -78,6 +78,27 @@ test("spawn rejects an invalid request before launching any process", async () =
   assert.deepEqual(cli.launches, [], "request validation must happen before the CLI is launched");
 });
 
+test("route admission rejects partial evidence before probing or launching Claude", async () => {
+  const cli = new FakeClaudeCli();
+  let admissions = 0;
+  const provider = await createProviderUnderTest({
+    cli,
+    admitRoute: async () => { admissions += 1; }
+  });
+  const packet = buildTaskPacket({cwd: "/tmp", packetVersion: 3, profile: "collaborative"});
+  packet.dispatch.model_catalog_digest = "a".repeat(64);
+
+  const error = await rejectsWith(
+    provider.spawn({packet, operation: "readonly"}),
+    "configuration",
+    "partial route evidence"
+  );
+
+  assert.equal(error.payload.provider_error_code, "route_evidence_incomplete");
+  assert.equal(admissions, 0, "provider-local completeness validation must fail before delegated admission");
+  assert.deepEqual(cli.launches, []);
+});
+
 test("unknown provider-local session identifiers are rejected", async () => {
   const provider = await createProviderUnderTest({ cli: { launchProcess: forbiddenLauncher() } });
   for (const method of ["poll", "send", "cancel", "close"]) {

@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {createRoutingEngine} from "../../src/routing/index.mjs";
+import {createRoutingEvidenceLedger} from "../../src/routing/evidence-ledger.mjs";
+import {createTaskRouter} from "../../src/routing/task-router.mjs";
+import {assertMatchesSchema} from "../claude/helpers/schema-validator.mjs";
+
+const NOW = Date.parse("2026-08-11T00:00:00.000Z");
+const clock = {now: () => NOW};
+
+const model = (provider, exact_model, tier, released_at, overrides = {}) => ({
+  provider,
+  discovery_id: exact_model,
+  exact_model,
+  status: "verified",
+  tier,
+  released_at,
+  capabilities: ["code", "review"],
+  operations: ["readonly", "worker", "review"],
+  context_window: 128_000,
+  entitled: true,
+  healthy: true,
+  native_proof: true,
+  provider_version: "1.0.0",
+  quota_bucket: "weekly",
+  ...overrides
+});
+
+const available = (provider, state = "available", overrides = {}) => ({
+  provider,
+  bucket: "weekly",
+  state,
+  remaining_ratio: state === "available" ? 0.8 : null,
+  observed_at: NOW,
+  ...overrides
+});
+
+const task = (overrides = {}) => ({
+  invocation_id: "invoke-route",
+  task_class: "implementation",
+  task_level: "L2",
+  operation: "readonly",
+  required_capabilities: ["code"],
+  quality_floor: "balanced",
+  context_tokens: 64_000,
+  material: true,
+  ...overrides
+});
+
+test("hard capability, entitlement, health, context, operation, and quota gates run before tier ranking", () => {
+  const router = createTaskRouter({clock});
+  const models = [
+    model("claude-code", "claude-frontier", "frontier", "2026-08-10", {healthy: false}),
+    model("grok-build", "grok-balanced", "balanced", "2026-08-09"),
+    model("claude-code", "claude-fast", "fast", "2026-08-11"),
+    model("grok-build", "grok-small-context", "frontier", "2026-08-11", {context_window: 8_000}),
+    model("claude-code", "claude-review-only", "frontier", "2026-08-11", {operations: ["review"]})
+  ];
+  const result = router.resolve(task(), {
+    models,
+    availability: [available("claude-code"), available("grok-build")]
+  });
+
+  assert.equal(result.selected.model, "grok-balanced");
+  assert.deepEqual(new Set(result.rejections.map(({reason}) => reason)), new Set([
+    "provider_unhealthy",
+    "quality_floor",
+    "context_window",
+    "operation_unsupported"
+  ]));
+});
+
+test("newest suitable routes frontier, balanced, and fast work without permanent model ownership", () => {
+  const router = createTaskRouter({clock});
+  const models = [
+    model("claude-code", "claude-frontier-old", "frontier", "2026-08-01"),
+    model("grok-build", "grok-frontier-new", "frontier", "2026-08-10"),
+    model("claude-code", "claude-balanced-new", "balanced", "2026-08-09"),
+    model("grok-build", "grok-fast-new", "fast", "2026-08-11")
+  ];
+  const facts = {models, availability: [available("claude-code"), available("grok-build")]};
+
+  assert.equal(router.resolve(task({quality_floor: "frontier"}), facts).selected.model, "grok-frontier-new");
+  assert.equal(router.resolve(task({quality_floor: "balanced"}), facts).selected.model, "claude-balanced-new");
+  assert.equal(router.resolve(task({quality_floor: "fast"}), facts).selected.model, "grok-fast-new");
+});
+
+test("low reserve needs a current explicit override while exhausted and cooldown never route", () => {
+  const router = createTaskRouter({clock});
+  const models = [
+    model("claude-code", "claude-balanced", "balanced", "2026-08-09"),
+    model("grok-build", "grok-balanced", "balanced", "2026-08-08")
+  ];
+  const availability = [available("claude-code", "low"), available("grok-build", "exhausted")];
+
+  const blocked = router.resolve(task(), {models, availability});
+  const overridden = router.resolve(task({
+    user_quota_override: {provider: "claude-code", bucket: "weekly", invocation_id: "invoke-route"}
+  }), {models, availability});
+  const staleOverride = router.resolve(task({
+    user_quota_override: {provider: "claude-code", bucket: "weekly", invocation_id: "different"}
+  }), {models, availability});
+
+  assert.equal(blocked.selected, null);
+  assert.equal(overridden.selected.model, "claude-balanced");
+  assert.equal(overridden.selected.reserve_override, true);
+  assert.equal(staleOverride.selected, null);
+});
+
+test("ten-task starvation selects one suitable read-only exploration lane but never grants write ownership", async () => {
+  const ledger = createRoutingEvidenceLedger();
+  for (let index = 0; index < 10; index += 1) {
+    await ledger.record({
+      kind: "route_outcome",
+      task_class: "implementation",
+      selected_provider: "claude-code",
+      selected_model: "claude-balanced",
+      eligible: [
+        {provider: "claude-code", model: "claude-balanced"},
+        {provider: "grok-build", model: "grok-balanced"}
+      ],
+      accepted: true,
+      quality: 0.9,
+      ttvr_ms: 1000,
+      cost_units: 1
+    });
+  }
+  const router = createTaskRouter({clock, ledger});
+  const models = [
+    model("claude-code", "claude-balanced", "balanced", "2026-08-10"),
+    model("grok-build", "grok-balanced", "balanced", "2026-08-01")
+  ];
+  const facts = {models, availability: [available("claude-code"), available("grok-build")]};
+
+  const readonly = router.resolve(task(), facts);
+  const worker = router.resolve(task({operation: "worker"}), facts);
+
+  assert.equal(readonly.selected.provider, "grok-build");
+  assert.equal(readonly.selected.exploration, true);
+  assert.equal(worker.selected.provider, "claude-code");
+  assert.notEqual(worker.selected.exploration, true);
+});
+
+test("route admission binds exact digests, rejects partial or tampered packets, and exposes the next route", async () => {
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {
+      "claude-code": {discover: async () => [model("claude-code", "claude-balanced", "balanced", "2026-08-10")]},
+      "grok-build": {discover: async () => [model("grok-build", "grok-balanced", "balanced", "2026-08-09")]}
+    },
+    quotaAdapters: {
+      "claude-code": {probe: async () => [available("claude-code")]},
+      "grok-build": {probe: async () => [available("grok-build")]}
+    }
+  });
+  const plan = await engine.resolve(task());
+  await assertMatchesSchema("route-decision.schema.json", plan.decision, "route decision");
+  const packet = {
+    environment: {provider: plan.selected.provider, model: plan.selected.model, operation: "readonly"},
+    dispatch: {
+      model_catalog_digest: plan.model_catalog_digest,
+      quota_snapshot_digest: plan.quota_snapshot_digest,
+      route_decision_digest: plan.route_decision_digest
+    }
+  };
+
+  assert.equal((await engine.admit({packet})).admitted, true);
+  assert.equal((await engine.admit({packet: {environment: packet.environment, dispatch: {}}})).legacy, true);
+  await assert.rejects(
+    engine.admit({packet: {environment: packet.environment, dispatch: {model_catalog_digest: plan.model_catalog_digest}}}),
+    (error) => error.code === "route_evidence_incomplete"
+  );
+  await assert.rejects(
+    engine.admit({packet: {...packet, dispatch: {...packet.dispatch, route_decision_digest: "f".repeat(64)}}}),
+    (error) => error.code === "route_decision_unknown" && error.next_route?.model === "claude-balanced"
+  );
+});
+
+test("a post-spawn quota failure removes only future routes and never rewrites the failed route identity", async () => {
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {
+      "claude-code": {discover: async () => [model("claude-code", "claude-balanced", "balanced", "2026-08-10")]},
+      "grok-build": {discover: async () => [model("grok-build", "grok-balanced", "balanced", "2026-08-09")]}
+    },
+    quotaAdapters: {
+      "claude-code": {probe: async () => [available("claude-code")]},
+      "grok-build": {probe: async () => [available("grok-build")]}
+    }
+  });
+  const first = await engine.resolve(task({invocation_id: "failure-before"}));
+  await engine.record({
+    kind: "provider_availability",
+    provider: "claude-code",
+    bucket: "weekly",
+    failure_reason: "quota_exhausted",
+    observed_at: NOW
+  });
+  const next = await engine.resolve(task({invocation_id: "failure-before"}));
+
+  assert.equal(first.selected.model, "claude-balanced");
+  assert.equal(first.decision.selected.model, "claude-balanced");
+  assert.equal(next.selected.model, "grok-balanced");
+});
+
+test("a model removed after selection is rejected before spawn with a visible replacement", async () => {
+  let claudeModels = [model("claude-code", "claude-balanced", "balanced", "2026-08-10")];
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {
+      "claude-code": {discover: async () => claudeModels},
+      "grok-build": {discover: async () => [model("grok-build", "grok-balanced", "balanced", "2026-08-09")]}
+    },
+    quotaAdapters: {
+      "claude-code": {probe: async () => [available("claude-code")]},
+      "grok-build": {probe: async () => [available("grok-build")]}
+    }
+  });
+  const selected = await engine.resolve(task({invocation_id: "model-before"}));
+  const packet = {
+    environment: {provider: selected.selected.provider, model: selected.selected.model, operation: "readonly"},
+    dispatch: {
+      model_catalog_digest: selected.model_catalog_digest,
+      quota_snapshot_digest: selected.quota_snapshot_digest,
+      route_decision_digest: selected.route_decision_digest
+    }
+  };
+  claudeModels = [];
+  await engine.resolve(task({invocation_id: "model-after"}));
+
+  await assert.rejects(
+    engine.admit({packet}),
+    (error) => error.code === "model_unavailable" && error.next_route?.model === "grok-balanced"
+  );
+  assert.equal(packet.environment.model, "claude-balanced", "the failed packet identity remains immutable");
+});

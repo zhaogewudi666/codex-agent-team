@@ -32,6 +32,7 @@ import {buildNativeContinuationCanaryPacket, captureDirectoryDigest, createNativ
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
 import {computePacketDigest, resolvePacketRuntimeLimits, resolveTurnPolicy} from "../../contract/index.mjs";
 import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
+import {inspectRouteEvidence} from "../../routing/index.mjs";
 
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
@@ -115,15 +116,76 @@ export function createClaudeProvider(options = {}) {
     && typeof options.clock.clearTimeout === "function"
       ? options.clock
       : defaultClock;
+  const routeAdmission = typeof options.admitRoute === "function" ? options.admitRoute : null;
+  const onAvailabilitySignal = typeof options.onAvailabilitySignal === "function"
+    ? options.onAvailabilitySignal
+    : null;
 
   /** @type {Map<string, ClaudeSession>} */
   const sessions = new Map();
   /** Session identifiers whose retained state was released by close(). */
   const released = new Set();
+  const routePackets = new Map();
+  const availabilityReported = new Set();
   /** Set by the adapter-wide close() overload; it is never cleared. */
   let shuttingDown = false;
 
   let providerVersion = null;
+
+  const routeFailure = (error, operation, method) => {
+    const failure = providerError({
+      errorClass: error?.kind === "configuration" ? "configuration" : "capability",
+      operation,
+      method,
+      providerErrorCode: safeToken(error?.code) ?? "route_evidence_unavailable",
+      safeParameterKeys: Array.isArray(error?.parameterKeys) ? error.parameterKeys : ["packet.dispatch"],
+      remediation: typeof error?.remediation === "string" ? error.remediation : REMEDIATION.capability,
+      message: typeof error?.message === "string" ? error.message : "The frozen route evidence could not be admitted."
+    });
+    if (error?.next_route && typeof error.next_route === "object") failure.next_route = structuredClone(error.next_route);
+    return failure;
+  };
+
+  async function admitPacketRoute(packet, {operation, method, phase}) {
+    const evidence = inspectRouteEvidence(packet);
+    if (evidence.legacy) return {admitted: true, legacy: true};
+    if (!evidence.complete) {
+      throw routeFailure(Object.assign(new Error("Route evidence is partially bound; all three digests are required."), {
+        kind: "configuration",
+        code: "route_evidence_incomplete",
+        parameterKeys: evidence.missing.map((key) => `packet.dispatch.${key}`)
+      }), operation, method);
+    }
+    if (routeAdmission === null) {
+      throw routeFailure(Object.assign(new Error("No live RoutingEngine can verify this route evidence."), {
+        kind: "configuration",
+        code: "route_evidence_unavailable"
+      }), operation, method);
+    }
+    try {
+      return await routeAdmission({packet, phase});
+    } catch (error) {
+      throw routeFailure(error, operation, method);
+    }
+  }
+
+  async function reportAvailability(session, snapshot) {
+    const failureReason = snapshot?.error?.failure_reason;
+    if (onAvailabilitySignal === null || typeof failureReason !== "string" || availabilityReported.has(session.id)) return;
+    availabilityReported.add(session.id);
+    const packet = routePackets.get(session.id);
+    try {
+      await onAvailabilitySignal({
+        kind: "provider_availability",
+        provider: PROVIDER_NAME,
+        model: session.attestation.model,
+        failure_reason: failureReason,
+        route_decision_digest: packet?.dispatch?.route_decision_digest ?? null
+      });
+    } catch {
+      // Availability recording is cache-only evidence and cannot rewrite the failed session.
+    }
+  }
 
   const sessionError = ({ sessionId, method, errorClass, remediation, message }) =>
     providerError({
@@ -549,6 +611,7 @@ export function createClaudeProvider(options = {}) {
       });
     }
     const plan = await planSpawn(request, { identity: rawIdentity });
+    await admitPacketRoute(plan.packet, {operation: plan.operation, method: "spawn", phase: "spawn"});
     const turnPolicy = resolveTurnPolicy(plan.packet);
     const attestedProviderVersion = await ensureProviderVersion(plan.operation);
     let observer = null;
@@ -664,6 +727,7 @@ export function createClaudeProvider(options = {}) {
     });
 
     sessions.set(session.id, session);
+    routePackets.set(session.id, plan.packet);
 
     session.beginTurn(
       buildTaskBriefing(plan.packet, {
@@ -685,10 +749,12 @@ export function createClaudeProvider(options = {}) {
     const session = requireSession(request, "poll");
     const afterRevision = request?.after_revision ?? request?.afterRevision ?? null;
     const waitSeconds = request?.wait_seconds ?? request?.waitSeconds ?? 0;
-    return session.poll({
+    const snapshot = await session.poll({
       afterRevision,
       waitMs: Math.max(0, Math.min(Number(waitSeconds) || 0, 30)) * 1000
     });
+    await reportAvailability(session, snapshot);
+    return snapshot;
   }
 
   /**
@@ -782,6 +848,12 @@ export function createClaudeProvider(options = {}) {
       });
     }
 
+    await admitPacketRoute(routePackets.get(session.id), {
+      operation: session.operation,
+      method: "send",
+      phase: "send"
+    });
+
     if (!session.beginTurn(message)) return session.poll();
     return session.snapshot();
   }
@@ -789,7 +861,9 @@ export function createClaudeProvider(options = {}) {
   async function cancel(request) {
     const session = requireSession(request, "cancel");
     await session.cancel();
-    return session.snapshot();
+    const snapshot = session.snapshot();
+    await reportAvailability(session, snapshot);
+    return snapshot;
   }
 
   /**
@@ -801,8 +875,9 @@ export function createClaudeProvider(options = {}) {
       shuttingDown = true;
       let firstFailure = null;
       for (const session of [...sessions.values()]) {
-        try {
-          if (!session.terminal) await session.shutdown();
+          try {
+            if (!session.terminal) await session.shutdown();
+            await reportAvailability(session, session.snapshot());
         } catch (error) {
           firstFailure ??= error;
         } finally {
@@ -812,6 +887,8 @@ export function createClaudeProvider(options = {}) {
             firstFailure ??= error;
           }
           sessions.delete(session.id);
+          routePackets.delete(session.id);
+          availabilityReported.delete(session.id);
           released.add(session.id);
         }
       }
@@ -846,8 +923,11 @@ export function createClaudeProvider(options = {}) {
     }
     await session.poll();
     const snapshot = session.snapshot();
+    await reportAvailability(session, snapshot);
     session.release();
     sessions.delete(session.id);
+    routePackets.delete(session.id);
+    availabilityReported.delete(session.id);
     released.add(session.id);
     return snapshot;
   }

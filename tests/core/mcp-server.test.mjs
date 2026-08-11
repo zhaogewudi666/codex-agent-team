@@ -63,6 +63,7 @@ test("MCP surface contains only the approved tools", async () => {
   const response = await server.handle({jsonrpc: "2.0", id: 1, method: "tools/list", params: {}});
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
     "agent_team_health",
+    "agent_team_route",
     "agent_team_validate_packet",
     "claude_spawn_readonly",
     "claude_spawn_worker",
