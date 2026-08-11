@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import {createHash} from "node:crypto";
-import {chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, writeFile} from "node:fs/promises";
-import {basename, dirname, join, relative, resolve, sep} from "node:path";
+import {chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync} from "node:fs";
+import {lstat, readFile, readdir} from "node:fs/promises";
+import {dirname, join, relative, resolve, sep} from "node:path";
 import process from "node:process";
 import {fileURLToPath} from "node:url";
 
@@ -18,6 +19,7 @@ class FixtureMaterializationError extends Error {
     super(code);
     this.name = "FixtureMaterializationError";
     this.code = code;
+    this.stack = `${this.name}: ${code}`;
   }
 }
 
@@ -37,7 +39,12 @@ function assertFixture(condition, code) {
 async function listTemplateFiles(root, current = root, verifyBoundary) {
   const files = [];
   await verifyBoundary?.();
-  const entries = await readdir(current, {withFileTypes: true});
+  let entries;
+  try {
+    entries = await readdir(current, {withFileTypes: true});
+  } catch {
+    throw new FixtureMaterializationError("canonical_template_inventory_read_failed");
+  }
   await verifyBoundary?.();
   entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
   for (const entry of entries) {
@@ -74,9 +81,19 @@ async function validateFixture(pair, fixture, seenIds, fixturesUrl) {
   const sourceFiles = [];
   for (const file of fixture.fixture.files) {
     const source = join(templateRoot, ...file.path.split("/"));
-    const metadata = await lstat(source);
+    let metadata;
+    try {
+      metadata = await lstat(source);
+    } catch {
+      throw new FixtureMaterializationError("canonical_template_metadata_read_failed");
+    }
     assertFixture(metadata.isFile() && !metadata.isSymbolicLink(), "template_file_not_regular");
-    const bytes = await readFile(source);
+    let bytes;
+    try {
+      bytes = await readFile(source);
+    } catch {
+      throw new FixtureMaterializationError("canonical_template_read_failed");
+    }
     const fileDigest = sha256(bytes);
     assertFixture(file.bytes === bytes.length && file.sha256 === fileDigest, "template_file_digest_mismatch");
     templateBytes += bytes.length;
@@ -97,7 +114,12 @@ async function validateFixture(pair, fixture, seenIds, fixturesUrl) {
 }
 
 async function loadValidatedMatrix() {
-  const raw = await readFile(CASES_URL);
+  let raw;
+  try {
+    raw = await readFile(CASES_URL);
+  } catch {
+    throw new FixtureMaterializationError("canonical_cases_read_failed");
+  }
   assertFixture(sha256(raw) === EXPECTED_CANONICAL_CASES_DIGEST, "canonical_cases_digest_mismatch");
   let matrix;
   try {
@@ -115,122 +137,73 @@ async function loadValidatedMatrix() {
   return {matrix, casesDigest: sha256(raw), sources};
 }
 
-async function captureCallerTarget(target) {
-  assertFixture(typeof target === "string" && target.length > 0, "target_required");
-  const lookupParent = dirname(target);
-  const canonicalParent = await realpath(lookupParent);
-  const parentMetadata = await lstat(canonicalParent);
-  assertFixture(parentMetadata.isDirectory() && !parentMetadata.isSymbolicLink(), "target_parent_invalid");
-  const canonicalTarget = join(canonicalParent, basename(target));
-  let metadata;
-  try {
-    metadata = await lstat(canonicalTarget);
-  } catch (error) {
-    if (error?.code === "ENOENT") throw new FixtureMaterializationError("target_must_exist");
-    throw error;
-  }
-  assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink(), "target_must_be_real_directory");
-  assertFixture((await readdir(canonicalTarget)).length === 0, "target_must_be_empty");
-  return Object.freeze({
-    lookupParent,
-    canonicalParent,
-    canonicalTarget,
-    targetName: basename(canonicalTarget),
-    parentDev: parentMetadata.dev,
-    parentIno: parentMetadata.ino,
-    targetDev: metadata.dev,
-    targetIno: metadata.ino
-  });
-}
-
 function sameIdentity(metadata, dev, ino) {
   return metadata.dev === dev && metadata.ino === ino;
 }
 
-async function revalidateCallerTarget(identity) {
+function capturePrivateParent(parent) {
+  assertFixture(typeof parent === "string" && parent.length > 0, "private_parent_required");
+  assertFixture(typeof process.getuid === "function", "private_parent_identity_unsupported");
+  const requestedPath = resolve(parent);
+  let metadata;
   try {
-    if (await realpath(identity.lookupParent) !== identity.canonicalParent) throw new Error("parent_changed");
-    const parentMetadata = await lstat(identity.canonicalParent);
-    if (!parentMetadata.isDirectory() || parentMetadata.isSymbolicLink() || !sameIdentity(parentMetadata, identity.parentDev, identity.parentIno)) throw new Error("parent_changed");
-    const targetMetadata = await lstat(identity.canonicalTarget);
-    if (!targetMetadata.isDirectory() || targetMetadata.isSymbolicLink() || !sameIdentity(targetMetadata, identity.targetDev, identity.targetIno)) throw new Error("target_changed");
-    if ((await readdir(identity.canonicalTarget)).length !== 0) throw new Error("target_changed");
-  } catch {
-    throw new FixtureMaterializationError("target_identity_changed");
-  }
-}
-
-function assertNotAborted(signal) {
-  if (signal?.aborted) throw new FixtureMaterializationError("materialization_aborted");
-}
-
-async function secureOwnedDirectory(path) {
-  const metadata = await lstat(path);
-  assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink(), "staging_invalid");
-  const owned = Object.freeze({path, dev: metadata.dev, ino: metadata.ino});
-  await chmod(path, 0o700);
-  const secured = await lstat(path);
-  assertFixture(sameIdentity(secured, owned.dev, owned.ino) && (secured.mode & 0o777) === 0o700, "staging_invalid");
-  return owned;
-}
-
-async function verifyOwnedDirectory(owned) {
-  try {
-    const metadata = await lstat(owned.path);
-    assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink() && sameIdentity(metadata, owned.dev, owned.ino) && (metadata.mode & 0o777) === 0o700, "staging_identity_changed");
-  } catch {
-    throw new FixtureMaterializationError("staging_identity_changed");
-  }
-}
-
-async function verifyOwnedStaging(staging) {
-  await verifyOwnedDirectory(staging.run);
-  await verifyOwnedDirectory(staging.stage);
-}
-
-async function createOwnedStaging(identity) {
-  const runPath = await mkdtemp(join(identity.canonicalParent, `.${identity.targetName}.benchmark-run-`));
-  let run;
-  try {
-    run = await secureOwnedDirectory(runPath);
-    await verifyOwnedDirectory(run);
-    const stagePath = join(run.path, "stage");
-    await mkdir(stagePath, {mode: 0o700});
-    const stage = await secureOwnedDirectory(stagePath);
-    const staging = Object.freeze({run, stage});
-    await verifyOwnedStaging(staging);
-    return staging;
+    metadata = lstatSync(requestedPath);
   } catch (error) {
-    if (run) {
-      try {
-        await verifyOwnedDirectory(run);
-        await rm(run.path, {recursive: true, force: false});
-      } catch {
-        throw new FixtureMaterializationError("staging_identity_changed");
-      }
-    } else {
-      await rm(runPath, {recursive: true, force: true});
-    }
-    throw error;
+    if (error?.code === "ENOENT") throw new FixtureMaterializationError("private_parent_must_exist");
+    throw new FixtureMaterializationError("private_parent_inspection_failed");
+  }
+  assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink(), "private_parent_must_be_real_directory");
+  assertFixture(Number.isSafeInteger(metadata.dev) && Number.isSafeInteger(metadata.ino) && metadata.ino > 0 && Number.isSafeInteger(metadata.uid), "private_parent_identity_unsupported");
+  assertFixture(metadata.uid === process.getuid(), "private_parent_owner_invalid");
+  assertFixture((metadata.mode & 0o777) === 0o700, "private_parent_mode_invalid");
+  let path;
+  try {
+    path = realpathSync(requestedPath);
+  } catch {
+    throw new FixtureMaterializationError("private_parent_inspection_failed");
+  }
+  return Object.freeze({path, dev: metadata.dev, ino: metadata.ino, uid: metadata.uid});
+}
+
+function verifyPrivateParent(identity) {
+  try {
+    const metadata = lstatSync(identity.path);
+    assertFixture(realpathSync(identity.path) === identity.path, "private_parent_identity_changed");
+    assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink() && sameIdentity(metadata, identity.dev, identity.ino), "private_parent_identity_changed");
+    assertFixture(metadata.uid === identity.uid && metadata.uid === process.getuid() && (metadata.mode & 0o777) === 0o700, "private_parent_identity_changed");
+  } catch {
+    throw new FixtureMaterializationError("private_parent_identity_changed");
   }
 }
 
-async function cleanupOwnedStaging(staging) {
-  await verifyOwnedStaging(staging);
+function createOutputDirectory(parentIdentity) {
+  verifyPrivateParent(parentIdentity);
+  let outputPath;
   try {
-    await rm(staging.run.path, {recursive: true, force: false});
+    outputPath = mkdtempSync(join(parentIdentity.path, ".benchmark-fixtures-"));
   } catch {
-    throw new FixtureMaterializationError("staging_cleanup_failed");
+    throw new FixtureMaterializationError("materialization_child_create_failed");
+  }
+  verifyPrivateParent(parentIdentity);
+  try {
+    chmodSync(outputPath, 0o700);
+    const metadata = lstatSync(outputPath);
+    assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink(), "materialization_output_identity_changed");
+    assertFixture(metadata.uid === parentIdentity.uid && (metadata.mode & 0o777) === 0o700, "materialization_output_identity_changed");
+    assertFixture(Number.isSafeInteger(metadata.dev) && Number.isSafeInteger(metadata.ino) && metadata.ino > 0, "materialization_output_identity_changed");
+    return Object.freeze({path: outputPath, dev: metadata.dev, ino: metadata.ino, uid: metadata.uid});
+  } catch {
+    throw new FixtureMaterializationError("materialization_output_identity_changed");
   }
 }
 
-async function cleanupPublishedRun(staging) {
-  await verifyOwnedDirectory(staging.run);
-  assertFixture((await readdir(staging.run.path)).length === 0, "staging_cleanup_failed");
+function verifyOutputDirectory(identity) {
   try {
-    await rmdir(staging.run.path);
+    const metadata = lstatSync(identity.path);
+    assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink() && sameIdentity(metadata, identity.dev, identity.ino), "materialization_output_identity_changed");
+    assertFixture(metadata.uid === identity.uid && metadata.uid === process.getuid() && (metadata.mode & 0o777) === 0o700, "materialization_output_identity_changed");
   } catch {
-    throw new FixtureMaterializationError("staging_cleanup_failed");
+    throw new FixtureMaterializationError("materialization_output_identity_changed");
   }
 }
 
@@ -290,62 +263,100 @@ function outputPlan(state) {
     cases_digest: casesDigest,
     pairs
   };
-  outputs.push(Object.freeze({path: "materialization.json", bytes: Buffer.from(encodedJson(receipt))}));
   return {receipt, outputs: Object.freeze(outputs)};
 }
 
-async function writeStagedOutput(staging, outputs, signal) {
-  assertNotAborted(signal);
+function inventoryDigest(outputs) {
+  const inventory = outputs
+    .map((output) => ({path: output.path, bytes: output.bytes.length, sha256: sha256(output.bytes)}))
+    .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  return sha256(stableJson(inventory));
+}
+
+function listOutputFilesSync(root, current = root) {
+  const files = [];
+  const entries = readdirSync(current, {withFileTypes: true});
+  entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  for (const entry of entries) {
+    const path = join(current, entry.name);
+    assertFixture(!entry.isSymbolicLink(), "materialization_symlink_forbidden");
+    if (entry.isDirectory()) files.push(...listOutputFilesSync(root, path));
+    else {
+      assertFixture(entry.isFile(), "materialization_entry_not_regular_file");
+      files.push(relative(root, path).split(sep).join("/"));
+    }
+  }
+  return files;
+}
+
+function writePlannedOutputs(parentIdentity, outputIdentity, outputs) {
   for (const output of outputs) {
     assertFixture(SAFE_PATH.test(output.path), "output_path_invalid");
-    assertNotAborted(signal);
-    await verifyOwnedStaging(staging);
-    const destination = join(staging.stage.path, ...output.path.split("/"));
-    try {
-      await mkdir(dirname(destination), {recursive: true, mode: 0o700});
-    } catch {
-      throw new FixtureMaterializationError("staging_write_failed");
-    }
-    await verifyOwnedStaging(staging);
-    try {
-      await writeFile(destination, output.bytes, {flag: "wx", mode: 0o600});
-    } catch {
-      throw new FixtureMaterializationError("staging_write_failed");
-    }
-    assertNotAborted(signal);
-    await verifyOwnedStaging(staging);
+    verifyPrivateParent(parentIdentity);
+    verifyOutputDirectory(outputIdentity);
+    const destination = join(outputIdentity.path, ...output.path.split("/"));
+    mkdirSync(dirname(destination), {recursive: true, mode: 0o700});
+    verifyPrivateParent(parentIdentity);
+    verifyOutputDirectory(outputIdentity);
+    writeFileSync(destination, output.bytes, {flag: "wx", mode: 0o600});
+    verifyPrivateParent(parentIdentity);
+    verifyOutputDirectory(outputIdentity);
+    const written = readFileSync(destination);
+    assertFixture(written.equals(output.bytes) && sha256(written) === sha256(output.bytes), "materialization_bytes_mismatch");
   }
 }
 
-async function validateStagedOutput(staging, outputs, receipt) {
-  await verifyOwnedStaging(staging);
-  const verifyBoundary = () => verifyOwnedStaging(staging);
-  const actualPaths = await listTemplateFiles(staging.stage.path, staging.stage.path, verifyBoundary);
-  await verifyOwnedStaging(staging);
+function validateOutputInventory(parentIdentity, outputIdentity, outputs) {
+  if (parentIdentity) verifyPrivateParent(parentIdentity);
+  verifyOutputDirectory(outputIdentity);
+  const actualPaths = listOutputFilesSync(outputIdentity.path);
   const expectedPaths = outputs.map(({path}) => path).sort();
-  assertFixture(stableJson(actualPaths) === stableJson(expectedPaths), "staging_inventory_mismatch");
+  assertFixture(stableJson(actualPaths) === stableJson(expectedPaths), "materialization_inventory_mismatch");
   const expected = new Map(outputs.map((output) => [output.path, output.bytes]));
   for (const path of actualPaths) {
-    await verifyOwnedStaging(staging);
-    const bytes = await readFile(join(staging.stage.path, ...path.split("/")));
-    await verifyOwnedStaging(staging);
+    if (parentIdentity) verifyPrivateParent(parentIdentity);
+    verifyOutputDirectory(outputIdentity);
+    const bytes = readFileSync(join(outputIdentity.path, ...path.split("/")));
     const planned = expected.get(path);
-    assertFixture(bytes.equals(planned) && bytes.length === planned.length && sha256(bytes) === sha256(planned), "staging_bytes_mismatch");
+    assertFixture(bytes.equals(planned) && bytes.length === planned.length && sha256(bytes) === sha256(planned), "materialization_bytes_mismatch");
   }
-  let stagedReceipt;
-  try {
-    await verifyOwnedStaging(staging);
-    stagedReceipt = JSON.parse(await readFile(join(staging.stage.path, "materialization.json"), "utf8"));
-    await verifyOwnedStaging(staging);
-  } catch {
-    throw new FixtureMaterializationError("staging_receipt_invalid");
-  }
-  assertFixture(stableJson(stagedReceipt) === stableJson(receipt), "staging_receipt_mismatch");
+  if (parentIdentity) verifyPrivateParent(parentIdentity);
+  verifyOutputDirectory(outputIdentity);
+}
+
+function captureMaterializationDirectory(path) {
+  assertFixture(typeof path === "string" && path.length > 0, "materialization_incomplete");
+  assertFixture(typeof process.getuid === "function", "materialization_incomplete");
+  const requestedPath = resolve(path);
+  const metadata = lstatSync(requestedPath);
+  assertFixture(metadata.isDirectory() && !metadata.isSymbolicLink(), "materialization_incomplete");
+  assertFixture(Number.isSafeInteger(metadata.dev) && Number.isSafeInteger(metadata.ino) && metadata.ino > 0, "materialization_incomplete");
+  assertFixture(Number.isSafeInteger(metadata.uid) && metadata.uid === process.getuid() && (metadata.mode & 0o777) === 0o700, "materialization_incomplete");
+  const canonicalPath = realpathSync(requestedPath);
+  const canonicalMetadata = lstatSync(canonicalPath);
+  assertFixture(sameIdentity(canonicalMetadata, metadata.dev, metadata.ino), "materialization_incomplete");
+  return Object.freeze({path: canonicalPath, dev: metadata.dev, ino: metadata.ino, uid: metadata.uid});
+}
+
+function localMaterializationReceipt(path, receipt, materializationDigest, boundInventoryDigest) {
+  return Object.freeze({
+    output_path: path,
+    output_path_digest: sha256(path),
+    inventory_digest: boundInventoryDigest,
+    materialization_digest: materializationDigest,
+    materialization: receipt
+  });
 }
 
 export async function createBenchmarkFixturePlan(...overrides) {
   assertFixture(overrides.length === 0, "canonical_source_override_forbidden");
-  const state = await loadValidatedMatrix();
+  let state;
+  try {
+    state = await loadValidatedMatrix();
+  } catch (error) {
+    if (error instanceof FixtureMaterializationError) throw error;
+    throw new FixtureMaterializationError("canonical_source_validation_failed");
+  }
   const plan = Object.freeze({
     fixture_version: FIXTURE_VERSION,
     matrix_version: state.matrix.matrix_version,
@@ -356,38 +367,88 @@ export async function createBenchmarkFixturePlan(...overrides) {
   return plan;
 }
 
-export async function publishBenchmarkFixturePlan(plan, target, {signal} = {}) {
+export async function materializeBenchmarkFixturePlan(plan, parent, ...options) {
+  assertFixture(options.length === 0, "materialization_options_forbidden");
   const state = PLAN_STATES.get(plan);
   assertFixture(state, "fixture_plan_invalid");
-  const absoluteTarget = resolve(target);
-  const identity = await captureCallerTarget(absoluteTarget);
+  const parentIdentity = capturePrivateParent(parent);
   const output = outputPlan(state);
-  const staging = await createOwnedStaging(identity);
-  let published = false;
+  let outputIdentity;
   try {
-    await writeStagedOutput(staging, output.outputs, signal);
-    await validateStagedOutput(staging, output.outputs, output.receipt);
-    assertNotAborted(signal);
-    await verifyOwnedStaging(staging);
-    await revalidateCallerTarget(identity);
-    await verifyOwnedStaging(staging);
-    try {
-      await rename(staging.stage.path, identity.canonicalTarget);
-    } catch {
-      throw new FixtureMaterializationError("atomic_publish_failed");
-    }
-    published = true;
-    await cleanupPublishedRun(staging);
-    return output.receipt;
-  } finally {
-    if (!published) await cleanupOwnedStaging(staging);
+    outputIdentity = createOutputDirectory(parentIdentity);
+    writePlannedOutputs(parentIdentity, outputIdentity, output.outputs);
+    validateOutputInventory(parentIdentity, outputIdentity, output.outputs);
+    const receiptBytes = Buffer.from(encodedJson(output.receipt));
+    const receiptOutput = Object.freeze({path: "materialization.json", bytes: receiptBytes});
+    writePlannedOutputs(parentIdentity, outputIdentity, [receiptOutput]);
+    const completedInventory = [...output.outputs, receiptOutput];
+    validateOutputInventory(parentIdentity, outputIdentity, completedInventory);
+    const materializationDigest = sha256(receiptBytes);
+    const boundInventoryDigest = inventoryDigest(completedInventory);
+    const success = {
+      fixture_version: FIXTURE_VERSION,
+      cases_digest: output.receipt.cases_digest,
+      inventory_digest: boundInventoryDigest,
+      materialization_digest: materializationDigest
+    };
+    const successOutput = Object.freeze({path: "materialization.success.json", bytes: Buffer.from(encodedJson(success))});
+    const successDestination = join(outputIdentity.path, successOutput.path);
+    const localReceipt = localMaterializationReceipt(outputIdentity.path, output.receipt, materializationDigest, boundInventoryDigest);
+    validateOutputInventory(parentIdentity, outputIdentity, completedInventory);
+    writeFileSync(successDestination, successOutput.bytes, {flag: "wx", mode: 0o600});
+    return localReceipt;
+  } catch (error) {
+    if (error instanceof FixtureMaterializationError) throw error;
+    throw new FixtureMaterializationError(outputIdentity ? "materialization_write_failed" : "materialization_child_create_failed");
   }
 }
 
-export async function materializeBenchmarkFixtures(target, ...overrides) {
+export async function readCompletedBenchmarkFixturePlan(plan, path, ...options) {
+  assertFixture(options.length === 0, "materialization_options_forbidden");
+  const state = PLAN_STATES.get(plan);
+  assertFixture(state, "fixture_plan_invalid");
+  try {
+    const output = outputPlan(state);
+    const receiptOutput = Object.freeze({path: "materialization.json", bytes: Buffer.from(encodedJson(output.receipt))});
+    const completedInventory = [...output.outputs, receiptOutput];
+    const materializationDigest = sha256(receiptOutput.bytes);
+    const boundInventoryDigest = inventoryDigest(completedInventory);
+    const success = {
+      fixture_version: FIXTURE_VERSION,
+      cases_digest: output.receipt.cases_digest,
+      inventory_digest: boundInventoryDigest,
+      materialization_digest: materializationDigest
+    };
+    const successOutput = Object.freeze({path: "materialization.success.json", bytes: Buffer.from(encodedJson(success))});
+    const outputIdentity = captureMaterializationDirectory(path);
+    validateOutputInventory(null, outputIdentity, [...completedInventory, successOutput]);
+    const actualReceiptBytes = readFileSync(join(outputIdentity.path, receiptOutput.path));
+    const actualReceipt = JSON.parse(actualReceiptBytes.toString("utf8"));
+    const actualSuccess = JSON.parse(readFileSync(join(outputIdentity.path, successOutput.path), "utf8"));
+    const actualInventory = completedInventory.map((entry) => Object.freeze({
+      path: entry.path,
+      bytes: readFileSync(join(outputIdentity.path, ...entry.path.split("/")))
+    }));
+    assertFixture(stableJson(actualReceipt) === stableJson(output.receipt), "materialization_incomplete");
+    assertFixture(actualSuccess.materialization_digest === sha256(actualReceiptBytes), "materialization_incomplete");
+    assertFixture(actualSuccess.inventory_digest === inventoryDigest(actualInventory), "materialization_incomplete");
+    assertFixture(stableJson(actualSuccess) === stableJson(success), "materialization_incomplete");
+    return localMaterializationReceipt(outputIdentity.path, output.receipt, materializationDigest, boundInventoryDigest);
+  } catch {
+    throw new FixtureMaterializationError("materialization_incomplete");
+  }
+}
+
+export async function materializeBenchmarkFixtures(parent, ...overrides) {
   assertFixture(overrides.length === 0, "canonical_source_override_forbidden");
   const plan = await createBenchmarkFixturePlan();
-  return publishBenchmarkFixturePlan(plan, target);
+  return materializeBenchmarkFixturePlan(plan, parent);
+}
+
+export async function readCompletedBenchmarkFixtures(path, ...overrides) {
+  assertFixture(overrides.length === 0, "canonical_source_override_forbidden");
+  const plan = await createBenchmarkFixturePlan();
+  return readCompletedBenchmarkFixturePlan(plan, path);
 }
 
 export function createVerificationSlotAdmission(slotLimit = 1) {
@@ -490,7 +551,7 @@ export function createVerificationSlotAdmission(slotLimit = 1) {
 }
 
 async function main(argv) {
-  if (argv.length !== 1) throw new FixtureMaterializationError("usage_requires_one_empty_target");
+  if (argv.length !== 1) throw new FixtureMaterializationError("usage_requires_one_private_parent");
   const receipt = await materializeBenchmarkFixtures(argv[0]);
   process.stdout.write(encodedJson(receipt));
 }
