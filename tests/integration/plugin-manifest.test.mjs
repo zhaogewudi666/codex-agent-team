@@ -14,6 +14,11 @@ test("plugin manifest exposes the portable MCP and skill package", async () => {
   assert.equal(manifest.mcpServers, "./.mcp.json");
   assert.ok(Array.isArray(manifest.interface.defaultPrompt));
   assert.ok(manifest.interface.defaultPrompt.length <= 3);
+  const prompt = manifest.interface.defaultPrompt.join("\n");
+  assert.match(prompt, /Team mode/i);
+  assert.match(prompt, /dynamic route/i);
+  assert.match(prompt, /check-only/i);
+  assert.match(prompt, /Codex.{0,80}final verifier/is);
 });
 
 test("MCP registration uses only relative plugin-owned source", async () => {

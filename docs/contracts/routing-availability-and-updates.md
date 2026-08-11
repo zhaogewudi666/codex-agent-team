@@ -1,0 +1,54 @@
+# Routing, Availability, and Update Contract
+
+Routing is a bounded decision aid for Codex, not a scheduler. Codex remains the
+sole orchestrator and may veto any route or reject any result during acceptance.
+There is no silent fallback, provider daemon, task queue, or persistent route
+service.
+
+## Public tools
+
+- `agent_team_route` reads bounded task facts plus the current evidence snapshot
+  and returns ranked candidates, vetoes, exact identities, and a route digest.
+- `agent_team_record_route_outcome` records one bounded observed outcome for a
+  prior route decision. It does not dispatch, retry, integrate, or accept work.
+
+The tools never turn repository text into authority. Codex independently binds
+the chosen candidate into a packet and remains responsible for dispatch and
+acceptance.
+
+## Dynamic exact identity
+
+There is no permanent task-to-provider or task-to-model role. Each invocation
+discovers eligible candidates and freezes the selected dynamic exact provider/model identity,
+provider version, operation, catalog digest, quota
+snapshot digest, and route decision digest before spawn. A newly discovered
+model is eligible for writing only after entitlement, compatibility, and native
+capability proof; exploration is read-only.
+
+Quota evidence is conservative:
+
+- `available` is eligible for automatic routing.
+- `unknown` remains eligible with an explicit uncertainty penalty; missing
+  telemetry never fabricates exhaustion.
+- `low` leaves automatic routing. Only a current explicit user override may
+  spend the reserve.
+- `exhausted` and an active `cooldown` are ineligible before spawn.
+- reset evidence, official recovery, or one bounded successful probe re-admits
+  the exact bucket on the next invocation. Re-entry needs no daemon.
+
+A typed post-spawn quota failure updates future route evidence, but it never
+changes a live session into another provider. Any same-scope replacement is a
+fresh, visible Codex decision with its own packet and acceptance.
+
+## Check-only provider updates
+
+Provider updates expose only read-only `status`, `check`, and `plan` operations.
+`status` reports bounded retained evidence, `check` probes official installed and
+candidate identity without executing an updater, and `plan` derives a sanitized
+compatibility plan. Production activation is disabled.
+
+The plugin does not install, activate, replace, or roll back provider binaries,
+does not mutate global package managers, and does not restart Codex. An update
+plan is evidence for a later separately authorized implementation; it is not
+authority to execute it. Failure remains visible and preserves the last proven
+active identity.

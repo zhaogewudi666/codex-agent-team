@@ -25,6 +25,10 @@ path injection and resolves its base ref to an exact commit before execution. A
 missing capability or unresolved ref returns a typed result instead of guessing
 another command.
 
+This gateway does not manage build or derived-state slots. It executes the
+selected typed command in the supplied canonical repository root; workspace and
+slot allocation belong to the caller's separately evidenced policy.
+
 Always pass the exact canonical Git repository root. Inspect the returned cwd,
 executable/version, argv, environment names, exit code, duration, bounded
 stdout/stderr, digest, truncation, and failure class. A command that needs a

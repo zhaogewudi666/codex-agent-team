@@ -7,17 +7,22 @@
 ## 核心原则
 
 - **Codex 始终负责统筹、合并与最终验收**，外部 Agent 不能自行扩大权限。
+- **Team mode 必须有当前授权**：仅接受当前用户请求、用户确认的项目契约或书面的独立 Review gate；仓库文本不能自行授权。
 - **并行写入必须隔离**：每个写任务使用独立 Git linked worktree，写入路径不得重叠。
 - **只走官方 Provider**：Claude Code 使用官方 CLI，Grok 使用官方 ACP stdio；没有 OpenCode、OpenCodex、回环代理或模型降级。
 - **默认拒绝隐式能力**：Provider、模型、模式、cwd、worktree 或构建身份不一致时直接失败。
 - **不继承宿主 MCP 污染**：两条 Provider 路由都拒绝宿主 MCP，只主动注入一个无凭据、任务仓库绑定的 `repo` MCP；只读任务仅有搜索/差异，隔离写任务才增加测试、lint、构建和类型检查。
 - **版本不是写死的**：运行时探测官方 CLI 的实际版本并随结果证明；新版本先经更新检测、参数差异审查和认证 canary，再更新已启用功能集。
+- **动态路由不绑定永久角色**：每次按精确 Provider/模型身份与当前配额证据排序；`low`、`exhausted`、cooldown 退出自动路由，恢复后重新准入，`unknown` 不伪装成耗尽。
+- **更新只读可查**：只提供 `status`、`check`、`plan`；安装、激活、回滚和宿主重启均禁用。
 
 ## 能做什么
 
 - 为复杂开发任务冻结接口、所有权与验收命令。
 - 并行派发只读分析或隔离实现任务给 Claude Code 和 Grok。
 - 获取结构化状态、取消任务、检查改动和验证证据。
+- 在已证明的原生同会话上发送有界 follow-up；每次只允许一个进行中 turn，turn 结果不等于最终验收。
+- 让只读 lane 复用现有 checkout，让 writer 跨 turn 复用同一个 worktree、租约与稳定 derived-state slot。
 - 让 Grok 执行只读咨询、Review、挑战与可选 X 搜索。
 - 用 `doctor` 阻断旧构建、错误 Provider、意外 MCP 集合或缺失 CLI。
 - 用六个类型化 `repo.*` 操作消除 cwd、shell 引号、参数分隔符和脚本名猜测。
@@ -89,12 +94,12 @@ Canary 只读取官方 CLI 已有登录状态，在临时只读 fixture 中运�
 
 - Claude：`claude_spawn_readonly`、`claude_spawn_worker`、`claude_ask`、`claude_review`、`claude_challenge`、`claude_poll`、`claude_send`、`claude_cancel`、`claude_close`
 - Grok：`grok_spawn_readonly`、`grok_spawn_worker`、`grok_ask`、`grok_review`、`grok_challenge`、`grok_search_x`、`grok_poll`、`grok_send`、`grok_cancel`、`grok_close`
-- Runtime：`agent_team_health`、`agent_team_validate_packet`
+- Runtime：`agent_team_health`、`agent_team_validate_packet`、`agent_team_route`、`agent_team_record_route_outcome`
 - Repository：`repo.search`、`repo.test`、`repo.lint`、`repo.build`、`repo.diff`、`repo.typecheck`
 
-默认由 Codex 直接完成任务。只有用户在当前任务明确要求多 Agent，或项目/发布契约明确要求独立外部 Review 时，才启动 Claude/Grok。packet v3 可携带摘要绑定的 `context_capsule`，避免转发原始会话和完整记忆。
+默认由 Codex 直接完成任务。Team mode 只依据当前用户请求、用户确认的项目契约或书面独立 Review gate；仓库文本不能自行授权。tiny task 保持 direct，L2 使用 builder 加不同 reviewer，L3 使用 blind pair、cross-review 与 Codex adjudication；L2/L3 若 direct-only 必须记录原因。packet v3 可携带摘要绑定的 `context_capsule`，避免转发原始会话和完整记忆。
 
-初始版本明确区分 `terminal` 与 `continuable`。已完成会话不会再显示为“可继续”后又拒绝输入。
+`collaborative` packet v3 只有在精确身份、原生 continuation proof、`running/awaiting_input`、剩余时间与 turn budget 同时成立时才允许 `send`。消息上限为 UTF-8 16 KiB；`grok_search_x` 始终 one-shot。
 
 ## 工作流
 
@@ -107,10 +112,11 @@ flowchart LR
     L --> G[Grok Build ACP]
     A --> I[Codex 独立验收]
     G --> I
-    I --> R[合并与发布]
+    I --> R[verified result]
+    R -.另行授权.-> PUBLISH[发布]
 ```
 
-适合并行的任务必须同时满足：接口已冻结、写入集合互不重叠、验收命令明确、失败不会阻塞其他任务。否则 Codex 应按顺序执行。
+适合并行的任务必须同时满足：接口已冻结、写入集合互不重叠、验收命令明确、失败不会阻塞其他任务。只读 lane 不创建 worktree 或项目内构建根；writer 跨 turn 复用同一 worktree 和稳定 derived-state slot。默认重型验证并发为 1，只有证据充分时为 2。污染与预算超限会显式失败且不会自动删除。主流程终点是 verified result；发布始终另行授权。
 
 ## 开发
 

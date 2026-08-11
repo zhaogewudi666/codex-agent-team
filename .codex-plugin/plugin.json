@@ -19,9 +19,9 @@
     "category": "Developer Tools",
     "capabilities": ["Interactive", "Read", "Write"],
     "defaultPrompt": [
-      "Handle this directly in Codex unless I explicitly request multi-agent work.",
-      "Ask Claude Code and Grok for independent reviews.",
-      "Run the agent team doctor before dispatch."
+      "Use Team mode only when currently authorized; keep Codex as sole orchestrator, integrator, and final verifier.",
+      "Use dynamic route evidence for exact provider/model identity; never silently fall back.",
+      "Keep provider updates check-only (status, check, plan); activation is disabled and publication requires separate authority."
     ]
   },
   "mcpServers": "./.mcp.json"

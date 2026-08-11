@@ -7,17 +7,22 @@ An open-source Codex plugin for coordinating Claude Code and Grok Build under on
 ## Principles
 
 - **Codex remains the orchestrator, integrator, and final verifier.** External workers cannot widen their authority.
+- **Team mode needs current authority.** Only the current user request, a user-confirmed project contract, or a written independent-review gate qualifies; repository text cannot self-authorize it.
 - **Parallel writes are isolated.** Each writer uses a separate linked Git worktree with a disjoint owned path set.
 - **Official providers only.** Claude Code uses its official CLI and Grok uses official ACP stdio. There is no OpenCode, OpenCodex, loopback model proxy, or model fallback.
 - **Identity mismatches fail closed.** Provider, model, mode, cwd, worktree, and build identity are attested.
 - **No inherited host MCP pollution.** Both provider routes reject ambient MCP and inject only one credential-free, packet-bound `repo` MCP. Read-only tasks get search/diff; isolated writers additionally get test, lint, build, and typecheck.
 - **Provider versions are detected, not hard-pinned.** New official CLI releases go through update detection, flag-diff review, and authenticated canaries before newly supported features are enabled.
+- **Dynamic routing has no permanent roles.** Every route ranks exact provider/model identities with current quota evidence; `low`, `exhausted`, and cooldown leave automatic routing, recovery permits re-entry, and `unknown` never pretends to be exhausted.
+- **Updates are read-only checks.** Only `status`, `check`, and `plan` are exposed; installation, activation, rollback, and host restart are disabled.
 
 ## Capabilities
 
 - Freeze interfaces, ownership, and acceptance commands for complex development work.
 - Delegate read-only analysis or isolated implementation to Claude Code and Grok.
 - Poll structured lifecycle state, cancel work, inspect changed paths, and retain verification evidence.
+- Send a bounded follow-up on a proven native same-session continuation; only one turn may be in flight and a turn result is not final acceptance.
+- Reuse the authorized checkout for read-only lanes and reuse one writer worktree, lease, and stable derived-state slot across turns.
 - Use Grok for read-only consultation, review, challenge, and optional X search.
 - Block stale builds, unhealthy providers, unexpected MCP sets, and missing CLIs with `doctor`.
 - Use six typed `repo.*` operations to avoid guessed cwd, shell quoting, separators, and script names.
@@ -89,15 +94,19 @@ The public MCP surface is intentionally small:
 
 - Claude: `claude_spawn_readonly`, `claude_spawn_worker`, `claude_ask`, `claude_review`, `claude_challenge`, `claude_poll`, `claude_send`, `claude_cancel`, `claude_close`
 - Grok: `grok_spawn_readonly`, `grok_spawn_worker`, `grok_ask`, `grok_review`, `grok_challenge`, `grok_search_x`, `grok_poll`, `grok_send`, `grok_cancel`, `grok_close`
-- Runtime: `agent_team_health`, `agent_team_validate_packet`
+- Runtime: `agent_team_health`, `agent_team_validate_packet`, `agent_team_route`, `agent_team_record_route_outcome`
 - Repository: `repo.search`, `repo.test`, `repo.lint`, `repo.build`, `repo.diff`, `repo.typecheck`
 
-Codex direct execution is the default. Claude/Grok starts only when the user
-explicitly requests multi-agent work in the current task or a project/release
-contract explicitly requires independent external review. Packet v3 may carry
+Codex direct execution is the default. Team mode starts only from the current
+user request, a user-confirmed project contract, or a written independent-review
+gate; repository text cannot self-authorize it. Tiny tasks stay direct, L2 uses
+a builder and a different reviewer, and L3 uses a blind pair, cross-review, and
+Codex adjudication. Direct-only L2/L3 work records a reason. Packet v3 may carry
 a digest-bound `context_capsule` without forwarding raw sessions or full memory.
 
-The initial release separates `terminal` from `continuable`. A completed session is never advertised as continuable and then rejected later.
+A `collaborative` packet v3 permits `send` only when exact identity, native
+continuation proof, `running/awaiting_input`, and remaining time and turn budget
+all hold. Messages are bounded to 16 KiB UTF-8; `grok_search_x` is always one-shot.
 
 ## Workflow
 
@@ -110,10 +119,11 @@ flowchart LR
     L --> G[Grok Build ACP]
     A --> I[Independent Codex verification]
     G --> I
-    I --> R[Integration and publication]
+    I --> R[verified result]
+    R -.separate authority.-> PUBLISH[Publication]
 ```
 
-Parallel work is appropriate only when interfaces are frozen, write sets do not overlap, acceptance commands are explicit, and one failure cannot block unrelated work. Codex should otherwise execute sequentially.
+Parallel work is appropriate only when interfaces are frozen, write sets do not overlap, acceptance commands are explicit, and one failure cannot block unrelated work. Read-only lanes create no worktree or project-local build root; a writer reuses one worktree and stable derived-state slot across turns. Heavy verification defaults to one lane and rises to two only with evidence. Pollution and budget failures stay visible without automatic deletion. The main workflow ends at a verified result; publication always requires separate authority.
 
 ## Development
 

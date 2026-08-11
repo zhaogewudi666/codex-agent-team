@@ -16,8 +16,8 @@ substitute another provider or model.
 - `grok_ask`: independent answer or second opinion.
 - `grok_review`: bounded review of a plan, diff, or artifact.
 - `grok_challenge`: strongest counterarguments and hidden assumptions.
-- `grok_search_x`: native public X search plus deterministic status-ID timestamp
-  validation.
+- `grok_search_x`: one-shot native public X search plus deterministic status-ID
+  timestamp validation; it never uses continuation or `send`.
 
 Send only the minimum relevant context. Do not include credentials, unrelated
 history, private host inventory, or complete environment/configuration data.

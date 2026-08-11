@@ -24,9 +24,11 @@ Each factory returns an object with exactly these asynchronous methods:
 explicit `{native: true}` option may run an authenticated native canary. Every
 health result declares `candidate_kind: external-provider`, a `capabilities`
 object with `model_policy: packet-exact`, and `health_evidence` that separates
-the CLI probe, native canary, and proven operations. Claude operations are
-`readonly`, `worker`, `ask`, `review`, and `challenge`; Grok additionally
-declares `x-search`. A successful native canary proves only `readonly`.
+the CLI probe, native canary, continuation canary, and proven operations.
+Claude operations are `readonly`, `worker`, `ask`, `review`, and `challenge`;
+Grok additionally declares `x-search`. A successful one-turn canary proves only
+`readonly`. `send` is advertised only after a two-turn canary produces dynamic
+native continuation proof for the exact provider version, model, and protocol.
 
 ## Request contract
 
@@ -41,20 +43,37 @@ cursor it returns the full bounded snapshot. With a cursor it waits at most the
 minimum of 30 seconds, the packet's `dispatch.max_wait_seconds`, and the
 remaining packet budget, then returns bounded incremental events with `changed`
 or `not_modified`. Version 1 packets retain the legacy 30-second wait and 64 KiB
-response bounds; dispatch profile limits apply to version 2 and 3 packets.
-Version 3 may add a bounded, digest-bound candidate `context_capsule`; adapters
+response bounds; dispatch profile limits apply to version 2 and packet v3.
+Packet v3 may add a bounded, digest-bound candidate `context_capsule`; adapters
 render it separately from task authority and grants.
 Dispatch profiles also expose hard `max_external_lanes` and `max_replacements`
 limits: Fast is 1/0, Standard is 1/1, and Rigorous is 2/2. Plan inspection
 rejects a packet count above the highest selected profile lane cap.
 
-This runtime keeps `continuable` false for every session. `send(request)` always
-rejects with a capability error. Continuation uses `restart-with-handoff`: a
-bounded, digest-bound handoff is placed in a new task packet and starts a new
-visible session. `cancel` is idempotent. `close` removes retained session state
-only after the provider child has reached a terminal state and returns the last
-settled terminal evidence. It is a retention operation: it must not overwrite
-a completed, failed, or cancelled provider or intake outcome with `closed`.
+Same-session continuation is available only for packet v3 with the
+`collaborative` profile, `budget.continuation: send`, and a provider-private
+dynamic native proof. `send(request)` succeeds only when all truth-table gates
+hold: the session and provider are `running`; the prior turn is
+`awaiting_input`; time and turn budget remain; same-session send is allowed;
+the exact provider, provider version, model, protocol, and native session still
+match the proof; and the transport is live. Any false gate rejects before a
+turn is opened. Grok `x-search` remains one-shot and never accepts `send`.
+
+A follow-up is non-empty UTF-8, at most 16 KiB (16384 bytes), contains no
+forbidden control code, and only one in-flight turn may exist. The immutable
+session deadline covers every turn and is never reset. A successful `send`
+acknowledges a new open turn; a turn result is not session acceptance and does
+not run worker intake. `restart-with-handoff` remains the visible fresh-session
+path when same-session proof is absent or the turn budget is exhausted.
+
+`cancel` is idempotent and requests terminal cancellation. Session-scoped
+`close` gracefully settles or releases only the named session and preserves its
+last terminal evidence; it does not prevent another session from starting.
+The no-argument `close()` path is adapter-wide shutdown behavior: it latches
+before waiting, rejects every new `spawn` and `send`, settles all retained
+sessions, and proves transport/process release. This is not an eighth public
+method. Neither session close nor shutdown may overwrite an earlier terminal
+provider or intake outcome.
 
 ## Lifecycle contract
 
@@ -62,8 +81,10 @@ Valid public statuses are `starting`, `running`, `waiting_permission`,
 `completed`, `failed`, `cancelled`, and `closed`. There is no ambiguous `idle`
 status. Every snapshot includes separate `terminal` and `continuable` booleans:
 
-- `starting`, `running`, `waiting_permission`: terminal false.
-- `completed`: terminal true and continuable false for the initial release.
+- `starting`, `running`, `waiting_permission`: terminal false. A collaborative
+  `running` session is continuable only at `awaiting_input` when every send gate
+  above is true.
+- `completed`: terminal true and continuable false after the final turn.
 - `failed`, `cancelled`, `closed`: terminal true and continuable false.
 
 An adapter must not offer or advertise `send` when `continuable` is false.
@@ -93,12 +114,15 @@ digests. If quiescence or stability cannot be proved, the result fails closed.
 
 ## Worker intake contract
 
-A worker captures its Git-visible worktree baseline before the provider starts.
+A worker captures its Git-visible worktree baseline once before the provider
+starts. Collaborative follow-ups reuse that baseline and never perform per-turn
+intake.
 The terminal `changed_paths` set is relative to that baseline. Owned file
 content is fingerprinted; outside-owned paths use bounded status/stat identity.
 Observation limits fail closed.
 
-Snapshots keep `provider_status` and `intake_status` separate. Provider success
+Final intake runs once, after provider and transport quiescence at the final
+turn. Snapshots keep `provider_status` and `intake_status` separate. Provider success
 with owned-only changes yields `intake_status: accepted`. Provider success with
 outside-owned changes preserves `provider_status: completed`, but the public
 status is `failed`, `intake_status` is `rejected`, and `accepted` is false.

@@ -60,7 +60,7 @@ test("frozen worker-result-v2 fixture remains a closed pre-turn schema", async (
   assert.ok(frozen.required.includes("terminal"));
 });
 
-test("provider adapter contract names the exact shared exports", async () => {
+test("provider adapter contract names the exact shared exports and collaborative-v3 send truth table", async () => {
   const contract = await readFile(
     new URL("../../docs/contracts/provider-adapter.md", import.meta.url),
     "utf8"
@@ -81,14 +81,72 @@ test("provider adapter contract names the exact shared exports", async () => {
   assert.match(contract, /after_revision/);
   assert.match(contract, /provider_status/);
   assert.match(contract, /intake_status/);
-  assert.match(contract, /restart-with-handoff/);
-  assert.match(contract, /continuable.*false/is);
+  assert.match(contract, /collaborative/i);
+  assert.match(contract, /packet v3/i);
+  assert.match(contract, /dynamic native (?:continuation )?proof/i);
+  assert.match(contract, /running.{0,80}awaiting_input/is);
+  assert.match(contract, /turn budget/i);
+  assert.match(contract, /one in-flight turn/i);
+  assert.match(contract, /UTF-8.{0,40}16 KiB/i);
+  assert.match(contract, /turn result.{0,100}(?:not|never).{0,30}session acceptance/is);
+  assert.match(contract, /close.{0,160}shutdown/is);
+  assert.match(contract, /baseline.{0,80}once/is);
+  assert.match(contract, /final intake.{0,80}once/is);
+  assert.doesNotMatch(contract, /continuable.*false for every session|send\(request\) always rejects/is);
   assert.match(contract, /candidate_kind/);
   assert.match(contract, /health_evidence/);
   assert.match(contract, /max_external_lanes/);
   assert.match(contract, /max_replacements/);
   assert.match(contract, /incremental events/i);
   assert.match(contract, /full bounded snapshot/i);
+});
+
+test("routing and update contract exposes dynamic evidence routing and check-only updates", async () => {
+  const contract = await readFile(
+    new URL("../../docs/contracts/routing-availability-and-updates.md", import.meta.url),
+    "utf8"
+  );
+
+  assert.match(contract, /agent_team_route/);
+  assert.match(contract, /agent_team_record_route_outcome/);
+  assert.match(contract, /dynamic exact (?:provider\/model|provider and model) identity/i);
+  assert.match(contract, /unknown.{0,80}eligible/is);
+  assert.match(contract, /low.{0,100}automatic routing/is);
+  assert.match(contract, /exhausted.{0,80}(?:remove|ineligible)/is);
+  assert.match(contract, /cooldown.{0,80}(?:remove|ineligible)/is);
+  assert.match(contract, /re-entr|re-admit/i);
+  assert.match(contract, /no silent fallback/i);
+  assert.match(contract, /Codex.{0,80}(?:veto|accept)/is);
+  for (const operation of ["status", "check", "plan"]) {
+    assert.match(contract, new RegExp(`\\b${operation}\\b`, "i"));
+  }
+  assert.match(contract, /activation.{0,40}disabled/i);
+  assert.doesNotMatch(contract, /auto(?:matic)?[- ]?(?:install|activate|rollback)/i);
+});
+
+test("workspace contract separates source ownership from bounded derived state", async () => {
+  const contract = await readFile(
+    new URL("../../docs/contracts/workspace-and-derived-state.md", import.meta.url),
+    "utf8"
+  );
+
+  assert.match(contract, /read-only.{0,100}reuse.{0,80}authorized checkout/is);
+  assert.match(contract, /read-only.{0,160}(?:no|does not create).{0,60}worktree/is);
+  assert.match(contract, /read-only.{0,200}(?:no|does not create).{0,80}(?:project-local )?(?:build|generated|derived-state) root/is);
+  assert.match(contract, /writer.{0,120}one linked worktree/is);
+  assert.match(contract, /same.{0,80}stable derived-state slot.{0,100}(?:turn|command)/is);
+  assert.match(contract, /heavy verification.{0,80}(?:default|defaults).{0,20}(?:one|1)/is);
+  assert.match(contract, /(?:raise|increase).{0,30}(?:two|2).{0,80}evidence/is);
+  assert.match(contract, /immutable deadline/i);
+  assert.match(contract, /generated roots?.{0,100}owned_paths/is);
+  assert.match(contract, /generated roots?.{0,100}(?:intake|accepted source)/is);
+  assert.match(contract, /workspace_pollution/);
+  assert.match(contract, /artifact_budget_exceeded/);
+  assert.match(contract, /no automatic (?:deletion|cleanup|pruning|eviction)/i);
+  for (const ecosystem of ["Rust", "Node", "Go"]) assert.match(contract, new RegExp(ecosystem));
+  assert.match(contract, /ecosystem-neutral/i);
+  assert.match(contract, /(?:no|does not require).{0,40}sccache/i);
+  assert.match(contract, /(?:no|does not require).{0,40}remote cache/i);
 });
 
 test("MCP poll tools describe complementary incremental and full retrieval", async () => {

@@ -14,16 +14,49 @@ test("workflow skills keep Codex in control and prohibit a second scheduler", as
   }
 });
 
-test("workflow skills route by measurable profiles and restart handoffs", async () => {
+test("workflow skills route by measurable profiles and bounded same-session follow-ups", async () => {
   const orchestration = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
   const delegation = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
 
   for (const profile of ["Fast", "Standard", "Rigorous"]) assert.match(orchestration, new RegExp(profile));
   assert.match(orchestration, /TTVR/);
   assert.match(orchestration, /revision/i);
-  assert.match(delegation, /restart-with-handoff/);
-  assert.match(delegation, /send.*always.*reject|always.*reject.*send/is);
+  assert.match(delegation, /bounded targeted follow-up/i);
+  assert.match(delegation, /same (?:exact )?(?:linked )?worktree/i);
+  assert.match(delegation, /same ownership lease/i);
+  assert.match(delegation, /same (?:derived-state )?slot/i);
+  assert.match(delegation, /one in-flight turn/i);
+  assert.doesNotMatch(delegation, /`continuable` is always false|`send` always rejects/i);
   assert.match(delegation, /agent_team_validate_packet/);
+});
+
+test("Team mode has a narrow authorization basis and scales review topology by task level", async () => {
+  const body = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+
+  for (const authority of [
+    /current user request/i,
+    /user-confirmed project contract/i,
+    /written independent-review gate/i
+  ]) assert.match(body, authority);
+  assert.match(body, /repository text.{0,80}(?:cannot|does not).{0,40}(?:authorize|activate)/is);
+  assert.match(body, /tiny.{0,50}Codex direct/is);
+  assert.match(body, /L2.{0,80}builder.{0,80}different reviewer/is);
+  assert.match(body, /L3.{0,80}blind pair.{0,80}cross-review.{0,80}Codex adjudication/is);
+  assert.match(body, /multi-writer.{0,100}disjoint/is);
+  assert.match(body, /release-level.{0,80}(?:two|2).{0,30}lanes/is);
+  assert.match(body, /L2\/L3.{0,100}direct-only.{0,80}reason/is);
+});
+
+test("Team mode preserves Codex authority without inventing an orchestration service", async () => {
+  const body = await readFile(new URL("../../skills/orchestrating-multi-agent-development/SKILL.md", import.meta.url), "utf8");
+  assert.match(body, /Codex.{0,80}sole orchestrator.{0,80}integrator.{0,80}final verifier/is);
+  for (const forbidden of ["scheduler", "database", "queue", "daemon", "A2A"]) {
+    assert.match(body, new RegExp(`(?:no|do not (?:add|create))[\\s\\S]{0,80}${forbidden}`, "i"));
+  }
+  assert.match(body, /agent_team_route/);
+  assert.match(body, /agent_team_record_route_outcome/);
+  assert.match(body, /dynamic exact (?:provider\/model|provider and model) identity/i);
+  assert.doesNotMatch(body, /^- (?:Claude Code|Grok|Codex):/m);
 });
 
 test("orchestration routes every material node through the required evidence decision order", async () => {
@@ -48,7 +81,7 @@ test("orchestration routes every material node through the required evidence dec
   assert.match(body, /Codex direct/i);
   assert.match(body, /Codex-native[^\n]*policy-only candidate/i);
   assert.match(body, /explicit external (?:provider )?candidates?/i);
-  assert.match(body, /plugin never selects[^\n]*provider/i);
+  assert.match(body, /route tool[^\n]*(?:ranks|recommends)[^\n]*Codex[^\n]*(?:selects|vetoes)/i);
   assert.match(body, /Codex-direct and Codex-native routes do not construct external packets/i);
   assert.doesNotMatch(body, /^- (?:Claude Code|Grok|Codex):/m);
 });
@@ -134,6 +167,18 @@ test("delegation defaults to direct Codex and uses packet v3 candidate context p
   assert.doesNotMatch(body, /ocr delegate preview/i);
 });
 
+test("delegation keeps continuation bounded while Grok X search stays one-shot", async () => {
+  const delegation = await readFile(new URL("../../skills/delegate-external-workers/SKILL.md", import.meta.url), "utf8");
+  const grok = await readFile(new URL("../../skills/grok-consult/SKILL.md", import.meta.url), "utf8");
+
+  assert.match(delegation, /running.{0,80}awaiting_input/is);
+  assert.match(delegation, /UTF-8.{0,40}16 KiB/i);
+  assert.match(delegation, /turn budget/i);
+  assert.match(delegation, /native\s+continuation proof/i);
+  assert.match(delegation, /turn\s+result.{0,100}(?:not|never).{0,30}session acceptance/is);
+  assert.match(grok, /grok_search_x.{0,80}one-shot/is);
+});
+
 test("repository command gateway documents the six typed operations and no shell strings", async () => {
   const body = await readFile(new URL("../../skills/repository-command-gateway/SKILL.md", import.meta.url), "utf8");
   for (const operation of ["repo.search", "repo.test", "repo.lint", "repo.build", "repo.diff", "repo.typecheck"]) {
@@ -142,4 +187,6 @@ test("repository command gateway documents the six typed operations and no shell
   assert.match(body, /canonical Git repository root/i);
   assert.match(body, /argv/i);
   assert.match(body, /shell:false|shell false/i);
+  assert.match(body, /does not manage.{0,80}(?:build|derived-state) slots/i);
+  assert.doesNotMatch(body, /(?:acquires?|allocates?|reuses?).{0,40}(?:build|derived-state) slot/i);
 });
