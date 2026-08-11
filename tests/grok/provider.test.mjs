@@ -26,22 +26,27 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null, reportProcessExit = true} = {}) {
+function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, reportProcessExit = true, onRequest = null} = {}) {
   const calls = [];
+  const promptQueue = prompts ?? [prompt];
+  let promptIndex = 0;
   let updateHandler = () => {};
   const transport = {
     providerVersion: "1.2.3",
     async start(options) {
       calls.push(["start", options]);
     },
-    async request(method, params) {
-      calls.push([method, params]);
+    async request(method, params, timeoutMs) {
+      calls.push([method, params, timeoutMs]);
+      onRequest?.(method, params, timeoutMs);
       if (method === "initialize") return {authMethods: [{id: "cached_token"}]};
       if (method === "authenticate") return {};
       if (method === "session/new") return {sessionId: "native-session"};
       if (method === "session/prompt") {
         if (responseOnPrompt) updateHandler({sessionUpdate: "agent_message_chunk", content: {text: responseOnPrompt}});
-        return prompt.promise;
+        const nextPrompt = promptQueue[promptIndex++];
+        if (!nextPrompt) throw new Error("unexpected extra session/prompt");
+        return nextPrompt.promise;
       }
       throw new Error(`unexpected method: ${method}`);
     },
@@ -51,8 +56,8 @@ function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null, rep
     onUpdate(handler) {
       updateHandler = handler;
     },
-    async close() {
-      calls.push(["close"]);
+    async close(options) {
+      calls.push(["close", options]);
       if (reportProcessExit) transport.processExited = true;
     }
   };
@@ -60,9 +65,45 @@ function fakeTransportFactory({prompt = deferred(), responseOnPrompt = null, rep
   return {
     calls,
     prompt,
+    prompts: promptQueue,
     transport,
     emit(update) {
       updateHandler(update);
+    }
+  };
+}
+
+function manualClock(start = 0) {
+  let now = start;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => now,
+    setTimeout(callback, delay) {
+      const id = nextId++;
+      timers.set(id, {at: now + Math.max(0, Number(delay) || 0), callback});
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    elapse(milliseconds) {
+      now += milliseconds;
+    },
+    advance(milliseconds) {
+      now += milliseconds;
+      while (true) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= now)
+          .sort((left, right) => left[1].at - right[1].at || left[0] - right[0]);
+        if (due.length === 0) break;
+        const [id, timer] = due[0];
+        timers.delete(id);
+        timer.callback();
+      }
+    },
+    pending() {
+      return timers.size;
     }
   };
 }
@@ -207,6 +248,19 @@ function grokPacketV3(cwd) {
       .update(canonicalJson(body))
       .digest("hex")
   };
+  return packet;
+}
+
+function collaborativeGrokPacket(cwd, operation = "readonly") {
+  const packet = grokPacketV3(cwd);
+  packet.task_id = `grok-collaborative-${operation}`;
+  packet.mode = operation === "worker" ? "EXECUTE" : "SOLVE";
+  packet.environment.operation = operation;
+  packet.worker_grants.allow_file_edits = operation === "worker";
+  packet.repository.worktree = operation === "worker" ? cwd : null;
+  packet.ownership.owned_paths = operation === "worker" ? ["src/a.mjs"] : [];
+  packet.dispatch.profile = "collaborative";
+  packet.budget.continuation = "send";
   return packet;
 }
 
@@ -461,6 +515,276 @@ test("terminal sessions reject send, cancel is idempotent, and close removes sta
   assert.deepEqual(await provider.list(), {sessions: []});
 });
 
+test("collaborative Grok sends two isolated turns through one retained ACP session", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock();
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({prompts});
+  const provider = createProvider(fake, {clock});
+  const packet = collaborativeGrokPacket(await realpath(cwd));
+  packet.budget.timeout_seconds = 30;
+
+  const started = await provider.spawn({packet, operation: "readonly"});
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "turn-one token=first-secret"}});
+  prompts[0].resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const firstBoundary = await provider.poll({session_id: started.session_id});
+  assert.equal(firstBoundary.status, "running");
+  assert.equal(firstBoundary.provider_status, "running");
+  assert.equal(firstBoundary.terminal, false);
+  assert.equal(firstBoundary.continuable, true);
+  assert.equal(firstBoundary.response, "turn-one token=[REDACTED]");
+  assert.deepEqual(firstBoundary.turn, {
+    index: 1,
+    state: "awaiting_input",
+    request_sha256: firstBoundary.turn.request_sha256,
+    response_sha256: createHash("sha256").update("turn-one token=[REDACTED]").digest("hex"),
+    stop_reason: "end_turn",
+    turns_remaining: 11
+  });
+  assert.match(firstBoundary.turn.request_sha256, /^[0-9a-f]{64}$/);
+  assert.doesNotThrow(() => validateWorkerResult(packet, firstBoundary));
+  assert.equal(fake.calls.filter(([method]) => method === "initialize").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "session/new").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 0);
+
+  const sent = await provider.send({session_id: started.session_id, message: "Use the first result and continue."});
+  assert.equal(sent.turn.index, 2);
+  assert.equal(sent.turn.state, "open");
+  assert.equal(sent.response, "turn-one token=[REDACTED]");
+  await assert.rejects(
+    provider.send({session_id: started.session_id, message: "This must not race."}),
+    (error) => error.kind === "capability" && error.code === "turn_in_flight"
+  );
+  await assert.rejects(
+    provider.close({session_id: started.session_id}),
+    (error) => error.kind === "capability" && error.code === "session_busy"
+  );
+  const promptCalls = fake.calls.filter(([method]) => method === "session/prompt");
+  assert.equal(promptCalls.length, 2);
+  assert.deepEqual(promptCalls.map(([, params]) => params.sessionId), ["native-session", "native-session"]);
+  assert.equal(promptCalls[1][1].prompt[0].text, "Use the first result and continue.");
+
+  fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "turn-two"}});
+  prompts[1].resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondBoundary = await provider.poll({
+    session_id: started.session_id,
+    after_revision: firstBoundary.revision,
+    wait_seconds: 0
+  });
+  assert.equal(secondBoundary.status, "running");
+  assert.equal(secondBoundary.continuable, true);
+  assert.equal(secondBoundary.turn.index, 2);
+  assert.equal(secondBoundary.turn.state, "awaiting_input");
+  assert.equal(secondBoundary.turn.response_sha256, createHash("sha256").update("turn-two").digest("hex"));
+  assert.ok(secondBoundary.events.some((event) =>
+    event.kind === "turn_started"
+      && event.payload.index === 2
+      && event.payload.request_sha256 === sent.turn.request_sha256));
+  assert.ok(secondBoundary.events.some((event) =>
+    event.kind === "turn_output"
+      && event.payload.from_byte === 0
+      && event.payload.index === 2
+      && event.payload.text === "turn-two"));
+  assert.ok(secondBoundary.events.some((event) =>
+    event.kind === "turn_completed"
+      && event.payload.index === 2
+      && event.payload.response_sha256 === secondBoundary.turn.response_sha256
+      && event.payload.stop_reason === "end_turn"));
+  const retained = await provider.poll({session_id: started.session_id});
+  assert.equal(retained.response, "turn-two");
+
+  const closed = await provider.close({session_id: started.session_id});
+  assert.equal(closed.status, "completed");
+  assert.equal(closed.terminal, true);
+  assert.equal(closed.continuable, false);
+  assert.equal(closed.turn.state, "final");
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+  assert.deepEqual(fake.calls.find(([method]) => method === "close"), ["close", {graceful: true}]);
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 0);
+  assert.equal(clock.pending(), 0, "graceful close must disarm the immutable deadline");
+  clock.advance(30_000);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+  await assert.rejects(
+    provider.close({session_id: started.session_id}),
+    (error) => error.kind === "stale_activation"
+  );
+});
+
+test("collaborative Grok rejects invalid follow-up bytes before opening another turn", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  for (const message of ["   \n", "bad\u0000control"]) {
+    await assert.rejects(
+      provider.send({session_id: started.session_id, message}),
+      (error) => error.kind === "configuration" && error.code === "message_invalid"
+    );
+  }
+  await assert.rejects(
+    provider.send({session_id: started.session_id, message: "🙂".repeat(5_000)}),
+    (error) => error.kind === "configuration" && error.code === "message_too_large"
+  );
+  assert.equal(fake.calls.filter(([method]) => method === "session/prompt").length, 1);
+});
+
+test("collaborative Grok uses the remaining immutable deadline and times out while awaiting input", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock(1_000);
+  const prompts = [deferred(), deferred()];
+  const observerCalls = [];
+  const fake = fakeTransportFactory({
+    prompts,
+    onRequest(method) {
+      if (method === "session/new") clock.advance(7_000);
+    }
+  });
+  const provider = createProvider(fake, {
+    clock,
+    worktreeObserverFactory: observerDouble({changed: false, calls: observerCalls})
+  });
+  const packet = collaborativeGrokPacket(cwd, "worker");
+  packet.budget.timeout_seconds = 30;
+  const started = await provider.spawn({packet, operation: "worker", confirm_write_scope: true});
+  const promptCalls = () => fake.calls.filter(([method]) => method === "session/prompt");
+  assert.equal(promptCalls()[0][2], 23_000);
+
+  prompts[0].resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await provider.poll({session_id: started.session_id})).turn.state, "awaiting_input");
+
+  clock.advance(8_000);
+  await provider.send({session_id: started.session_id, message: "Continue within the original deadline."});
+  assert.equal(promptCalls()[1][2], 15_000);
+  prompts[1].resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await provider.poll({session_id: started.session_id})).turn.state, "awaiting_input");
+
+  clock.advance(15_000);
+  const failed = await provider.poll({session_id: started.session_id});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.provider_status, "failed");
+  assert.equal(failed.terminal, true);
+  assert.equal(failed.continuable, false);
+  assert.equal(failed.turn.state, "final");
+  assert.equal(failed.error.kind, "timeout");
+  assert.equal(failed.error.failure_reason, "budget_timeout");
+  assert.deepEqual(observerCalls, ["baseline", "final"]);
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+
+  const closed = await provider.close({session_id: started.session_id});
+  assert.equal(closed.status, "failed");
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+});
+
+test("an elapsed Grok deadline wins a simultaneous boundary close before its timer callback", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const clock = manualClock();
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {clock});
+  const packet = collaborativeGrokPacket(cwd);
+  packet.budget.timeout_seconds = 30;
+  const started = await provider.spawn({packet, operation: "readonly"});
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  clock.elapse(30_000);
+
+  const closed = await provider.close({session_id: started.session_id});
+  assert.equal(closed.status, "failed");
+  assert.equal(closed.error.failure_reason, "budget_timeout");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+  assert.deepEqual(fake.calls.find(([method]) => method === "close"), ["close", {graceful: false}]);
+});
+
+test("Grok permission updates are active-turn and native-session bound", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake);
+  const started = await provider.spawn({packet: collaborativeGrokPacket(cwd), operation: "readonly"});
+
+  fake.emit({sessionUpdate: "waiting_permission", sessionId: "native-session"});
+  assert.equal((await provider.poll({session_id: started.session_id})).status, "waiting_permission");
+  fake.emit({
+    sessionUpdate: "permission_allowed",
+    sessionId: "native-session",
+    toolCallId: "call-1",
+    reason: "packet_bound_allow_once"
+  });
+  const restored = await provider.poll({session_id: started.session_id});
+  assert.equal(restored.status, "running");
+  assert.equal(restored.provider_status, "running");
+  assert.equal(restored.turn.state, "open");
+
+  fake.emit({
+    sessionUpdate: "permission_allowed",
+    sessionId: "wrong-native-session",
+    toolCallId: "call-2",
+    reason: "packet_bound_allow_once"
+  });
+  const failed = await provider.poll({session_id: started.session_id});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.kind, "protocol");
+  assert.equal(failed.error.failure_reason, "protocol");
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+
+  const inactivePrompt = deferred();
+  const inactiveFake = fakeTransportFactory({prompt: inactivePrompt});
+  const inactiveProvider = createProvider(inactiveFake);
+  const inactiveStarted = await inactiveProvider.spawn({
+    packet: collaborativeGrokPacket(cwd),
+    operation: "readonly"
+  });
+  inactivePrompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await inactiveProvider.poll({session_id: inactiveStarted.session_id})).turn.state, "awaiting_input");
+  inactiveFake.emit({
+    sessionUpdate: "permission_allowed",
+    sessionId: "native-session",
+    toolCallId: "call-after-boundary",
+    reason: "packet_bound_allow_once"
+  });
+  const inactiveFailed = await inactiveProvider.poll({session_id: inactiveStarted.session_id});
+  assert.equal(inactiveFailed.status, "failed");
+  assert.equal(inactiveFailed.error.kind, "protocol");
+  assert.equal(inactiveFailed.error.code, "permission_inactive_turn");
+});
+
+test("provider-wide shutdown cancels an awaiting-input Grok session and finalizes once", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const observerCalls = [];
+  const fake = fakeTransportFactory();
+  const provider = createProvider(fake, {
+    worktreeObserverFactory: observerDouble({changed: false, calls: observerCalls})
+  });
+  const started = await provider.spawn({
+    packet: collaborativeGrokPacket(cwd, "worker"),
+    operation: "worker",
+    confirm_write_scope: true
+  });
+  fake.prompt.resolve({stopReason: "end_turn"});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await provider.poll({session_id: started.session_id})).turn.state, "awaiting_input");
+
+  assert.deepEqual(await provider.close(), {closed: true});
+  assert.deepEqual(await provider.list(), {sessions: []});
+  assert.deepEqual(observerCalls, ["baseline", "final"]);
+  assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
+  assert.equal(fake.calls.filter(([method]) => method === "close").length, 1);
+});
+
 test("closing an accepted worker preserves a contract-valid completed terminal snapshot", async (t) => {
   const {cwd, cleanup} = await fixture();
   t.after(cleanup);
@@ -576,7 +900,9 @@ test("provider-wide close cancels live children and removes retained state", asy
   t.after(cleanup);
   const fake = fakeTransportFactory();
   const provider = createProvider(fake);
-  await provider.spawn({operation: "readonly", task: "Inspect", cwd, model: "grok-4.5"});
+  const started = await provider.spawn({operation: "readonly", task: "Inspect", cwd, model: "grok-4.5"});
+  fake.emit({sessionUpdate: "waiting_permission"});
+  assert.equal((await provider.poll({session_id: started.session_id})).status, "waiting_permission");
   assert.deepEqual(await provider.close(), {closed: true});
   assert.deepEqual(await provider.list(), {sessions: []});
   assert.equal(fake.calls.filter(([method]) => method === "session/cancel").length, 1);
