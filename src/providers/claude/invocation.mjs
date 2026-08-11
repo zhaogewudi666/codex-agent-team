@@ -104,7 +104,12 @@ export function buildCliArguments({ model, allowedTools, agents, mcpConfig }) {
   ];
 }
 
-export function buildScopedAgents({ operation, model, allowedTools, packet, ownedPaths }) {
+/**
+ * The scoped subagent turn budget is packet-derived, never hard-coded: the
+ * one-shot profiles keep 8 and collaborative resolves 24. A larger budget
+ * never widens the tool set.
+ */
+export function buildScopedAgents({ operation, model, allowedTools, packet, ownedPaths, maxTurns = 8 }) {
   const isWrite = isWriteOperation(operation);
   const agentName = isWrite ? "bounded-worker" : "bounded-reader";
   const tools = [...new Set(allowedTools.map(baseToolName).filter((tool) => !SUBAGENT_TOOL_ALIASES.includes(tool)))];
@@ -130,7 +135,7 @@ export function buildScopedAgents({ operation, model, allowedTools, packet, owne
       model,
       permissionMode: "dontAsk",
       mcpServers: [WORKER_REPO_MCP_NAME],
-      maxTurns: 8
+      maxTurns
     }
   };
 }

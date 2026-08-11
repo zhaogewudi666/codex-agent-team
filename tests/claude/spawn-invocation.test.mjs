@@ -214,6 +214,30 @@ test("native subagents are explicit, packet-bound, empty-MCP, and non-nesting", 
   assert.ok(!agent.tools.includes("mcp__repo__build"));
 });
 
+test("scoped subagent maxTurns is derived from the packet turn policy", async (t) => {
+  const {cli: oneShot} = await spawnReadOnly(t);
+  const legacy = JSON.parse(flagValue(oneShot.argsOf(), "--agents"))["bounded-reader"];
+  assert.equal(legacy.maxTurns, 8, "one-shot profiles keep the established subagent budget");
+
+  const workspace = await createRepositoryFixture(t);
+  const cli = new FakeClaudeCli();
+  const provider = await createProviderUnderTest({cli});
+  const packet = buildTaskPacket({
+    cwd: workspace.main,
+    operation: "readonly",
+    packetVersion: 3,
+    profile: "collaborative",
+    continuation: "send"
+  });
+  await provider.spawn({packet, operation: "readonly"});
+  const collaborative = JSON.parse(flagValue(cli.argsOf(), "--agents"))["bounded-reader"];
+
+  assert.equal(collaborative.maxTurns, 24, "collaborative resolves the profile subagent budget");
+  assert.deepEqual(collaborative.tools, legacy.tools, "a larger turn budget never widens the tool set");
+  assert.deepEqual(collaborative.disallowedTools, legacy.disallowedTools);
+  assert.equal(collaborative.permissionMode, "dontAsk");
+});
+
 test("worker operations receive write tools scoped to the linked worktree", async (t) => {
   const { cli, workspace, snapshot } = await spawnWorker(t);
   const args = cli.argsOf();

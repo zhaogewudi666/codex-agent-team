@@ -1,13 +1,17 @@
 // Provider-local session state machine over the official stream-json protocol.
 //
-// Terminal state and continuation capability can never contradict each other:
-// a terminal snapshot is always non-continuable, and this release never
-// advertises continuation at all.
+// A provider result completes a turn, not necessarily the session. When the
+// frozen packet requests same-session send, the first result becomes a turn
+// boundary: the child, its stdin, and the immutable spawn-time deadline all
+// survive it, and the session only terminalizes on close, cancel, failure,
+// deadline expiry, adapter shutdown, or turn exhaustion. Terminal state and
+// continuation capability can never contradict each other.
 //
 // Asynchronous failures never reject after spawn has resolved. They are
 // recorded on the session and surface in the next snapshot as a terminal
 // failed status carrying the same sanitized payload.
 
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 
@@ -18,6 +22,17 @@ import {boundWorkerResult} from "../../contract/result.mjs";
 import {createHandoff} from "../../contract/handoff.mjs";
 import {createSessionCore, pollPayloadBytes} from "../../shared/session-core.mjs";
 import {resolveTerminalIntake} from "../../contract/index.mjs";
+import {FOLLOWUP_MESSAGE_BYTES_MAX} from "../../contract/constants.mjs";
+
+const ONE_SHOT_TURN_POLICY = Object.freeze({
+  continuation: "poll",
+  allow_same_session_send: false,
+  turns_max: 1,
+  claude_subagent_max_turns: 8,
+  followup_message_bytes_max: FOLLOWUP_MESSAGE_BYTES_MAX
+});
+
+const digestOf = (text) => createHash("sha256").update(Buffer.from(String(text ?? ""), "utf8")).digest("hex");
 
 const MAX_LINE_LENGTH = 1_048_576;
 const MAX_DIAGNOSTIC_LENGTH = 16_384;
@@ -75,15 +90,26 @@ export class ClaudeSession {
   #continuation;
   #responseLimitBytes;
   #handoff = null;
+  #turnPolicy;
+  #sendMode;
+  #turnIndex = 0;
+  #turnState = "open";
+  #turnRequestDigest = null;
+  #turnResponseDigest = null;
+  #turnStopReason = null;
+  #deadlineAt = Infinity;
+  #terminalizationOwner = null;
+  #concluding = false;
+  #nativeSessionId = null;
+  #identityAttested = false;
 
-  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, requiredMcpServerNames = [], killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024 }) {
+  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, requiredMcpServerNames = [], killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024, turnPolicy = null }) {
     this.id = id;
     this.operation = operation;
     this.attestation = Object.freeze({ ...attestation });
     this.status = STATUS.STARTING;
     this.providerStatus = STATUS.STARTING;
     this.terminal = false;
-    this.continuable = false;
     this.response = null;
     this.error = null;
     this.intakeStatus = operation === "worker" ? "pending" : "not_applicable";
@@ -125,9 +151,44 @@ export class ClaudeSession {
     this.#packetDigest = packetDigest;
     this.#continuation = continuation;
     this.#responseLimitBytes = Math.max(0, Number(responseLimitBytes) || 0);
+    this.#turnPolicy = Object.freeze({...ONE_SHOT_TURN_POLICY, ...(turnPolicy ?? {})});
+    this.#sendMode = this.#turnPolicy.allow_same_session_send === true;
     this.killGraceMs = killGraceMs;
     this.#attach();
     this.#armBudget(timeoutSeconds);
+  }
+
+  /** The frozen packet-derived turn policy; it never changes between turns. */
+  get turnPolicy() {
+    return this.#turnPolicy;
+  }
+
+  /** "open" while a turn is in flight, "awaiting_input" at a boundary. */
+  get turnState() {
+    return this.#turnState;
+  }
+
+  /**
+   * A turn boundary only accepts another turn while the exact native identity
+   * is attested and the same child still owns an open stdin.
+   */
+  get nativeContinuationProven() {
+    return this.#identityAttested && !this.#exitHandled && !this.#stdinClosed;
+  }
+
+  /**
+   * Session and provider status, turn state, static send eligibility, native
+   * proof, remaining turns, and remaining deadline must all hold at once.
+   */
+  get continuable() {
+    return !this.terminal
+      && this.#sendMode
+      && this.status === STATUS.RUNNING
+      && this.providerStatus === STATUS.RUNNING
+      && this.#turnState === "awaiting_input"
+      && this.nativeContinuationProven
+      && this.#turnsRemaining() >= 1
+      && this.#deadlineRemainingMs() > 0;
   }
 
   /** Immutable snapshot validating against schemas/worker-result.schema.json. */
@@ -151,6 +212,9 @@ export class ClaudeSession {
       overhead: this.#core.overhead,
       error: this.error ?? null
     };
+    if (this.#sendMode && this.#turnIndex >= 1) {
+      snapshot.turn = this.#turnSnapshot();
+    }
     if (!compact && typeof this.response === "string") {
       snapshot.response = this.response;
     }
@@ -164,11 +228,13 @@ export class ClaudeSession {
   }
 
   async poll({afterRevision = null, waitMs = 0} = {}) {
+    this.enforceDeadline();
     if (afterRevision === null || afterRevision === undefined) {
       await this.#settleObservation();
       return this.#pollSnapshot();
     }
     const waited = await this.#core.waitForChange(afterRevision, waitMs);
+    this.enforceDeadline();
     await this.#settleObservation();
     const incremental = this.#core.eventsSince(afterRevision);
     return this.#pollSnapshot({
@@ -185,9 +251,67 @@ export class ClaudeSession {
     return this.snapshot(options);
   }
 
-  /** Delivers a stream-json user turn to the provider child. */
-  sendUserMessage(text) {
-    this.#writeStdin(buildUserMessage(text));
+  /**
+   * Opens the next turn and delivers exactly one stream-json user message.
+   *
+   * Turn bookkeeping runs to completion before the write, so two concurrent
+   * callers can never both observe an idle boundary and both write.
+   */
+  beginTurn(text) {
+    const message = String(text ?? "");
+    this.#turnIndex += 1;
+    this.#turnState = "open";
+    this.#turnRequestDigest = digestOf(message);
+    this.#turnResponseDigest = null;
+    this.#turnStopReason = null;
+    if (this.#sendMode) {
+      this.#core.bump("turn_started", {
+        index: this.#turnIndex,
+        request_sha256: this.#turnRequestDigest,
+        turns_remaining: this.#turnsRemaining()
+      });
+    }
+    this.#writeStdin(buildUserMessage(message));
+  }
+
+  /**
+   * Terminalizes as budget_timeout when the immutable spawn-time deadline has
+   * passed. Awaiting input consumes the same deadline as active work.
+   *
+   * @returns {boolean} true when this call is the one that terminalized.
+   */
+  enforceDeadline() {
+    if (this.terminal || this.#concluding) return false;
+    if (Date.now() < this.#deadlineAt) return false;
+    if (!this.#claimTerminalization("deadline")) return false;
+    this.#failBudgetTimeout();
+    return true;
+  }
+
+  /**
+   * Concludes a session from an idle turn boundary: no further turn is
+   * accepted, the native transport is ended, bounded quiescence is awaited,
+   * and finalization runs exactly once.
+   */
+  async closeGracefully() {
+    if (this.terminal || this.enforceDeadline() || !this.#claimTerminalization("close")) {
+      await this.#settleObservation();
+      return;
+    }
+    this.#concluding = true;
+    this.#core.bump("session_concluding", {index: this.#turnIndex});
+    this.#clearBudgetTimer();
+    this.#endStdin();
+    let quiescent = await this.#waitForChildExit();
+    if (!quiescent) {
+      this.#stop({ kill: true });
+      quiescent = await this.#waitForChildExit();
+    }
+    this.#turnState = "final";
+    this.#setProviderStatus(STATUS.COMPLETED);
+    this.#stop({ kill: false });
+    this.#beginFinalObservation();
+    await this.#settleObservation();
   }
 
   /** Idempotent terminal cancellation. */
@@ -196,6 +320,7 @@ export class ClaudeSession {
       await this.#settleObservation();
       return;
     }
+    this.#turnState = "final";
     this.#setProviderStatus(STATUS.CANCELLED);
     this.#stop({ kill: true });
     this.#beginFinalObservation();
@@ -228,20 +353,65 @@ export class ClaudeSession {
     child.on?.("close", (code, signal) => this.#onExit(code, signal));
   }
 
+  /**
+   * The deadline is frozen at spawn. No turn, activity, permission, or
+   * boundary ever extends it, so it is stored as an absolute instant and the
+   * timer is only its wake-up.
+   */
   #armBudget(timeoutSeconds) {
     if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
       return;
     }
-    this.#timer = setTimeout(() => {
-      this.#fail({
-        errorClass: "timeout",
-        providerErrorCode: "budget_timeout",
-        safeParameterKeys: ["packet.budget.timeout_seconds"],
-        remediation: REMEDIATION.timeout,
-        message: "The provider run exceeded the declared time budget."
-      });
-    }, timeoutSeconds * 1000);
+    this.#deadlineAt = Date.now() + timeoutSeconds * 1000;
+    this.#timer = setTimeout(() => this.enforceDeadline(), timeoutSeconds * 1000);
     this.#timer.unref?.();
+  }
+
+  #deadlineRemainingMs() {
+    return this.#deadlineAt === Infinity ? Infinity : this.#deadlineAt - Date.now();
+  }
+
+  #clearBudgetTimer() {
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  /**
+   * Close and the absolute deadline share one terminalization gate, so the
+   * loser can never overwrite the winner or rerun finalization.
+   */
+  #claimTerminalization(owner) {
+    if (this.#terminalizationOwner !== null) return false;
+    this.#terminalizationOwner = owner;
+    return true;
+  }
+
+  #failBudgetTimeout() {
+    this.#fail({
+      errorClass: "timeout",
+      providerErrorCode: "budget_timeout",
+      safeParameterKeys: ["packet.budget.timeout_seconds"],
+      remediation: REMEDIATION.timeout,
+      message: "The provider run exceeded the declared time budget."
+    });
+  }
+
+  #turnsRemaining() {
+    if (this.terminal || this.#turnState === "final") return 0;
+    return Math.max(0, this.#turnPolicy.turns_max - this.#turnIndex);
+  }
+
+  #turnSnapshot() {
+    return {
+      index: this.#turnIndex,
+      state: this.#turnState,
+      request_sha256: this.#turnRequestDigest,
+      response_sha256: this.#turnState === "open" ? null : this.#turnResponseDigest,
+      stop_reason: this.#turnStopReason,
+      turns_remaining: this.#turnsRemaining()
+    };
   }
 
   #writeStdin(payload) {
@@ -308,29 +478,57 @@ export class ClaudeSession {
     if (this.terminal) {
       return false;
     }
+    const resumed = this.providerStatus === STATUS.WAITING_PERMISSION;
     const changed = this.providerStatus !== STATUS.RUNNING;
     this.#setProviderStatus(STATUS.RUNNING);
+    if (resumed && this.#sendMode) {
+      this.#core.bump("turn_resumed", {index: this.#turnIndex});
+    }
     return changed;
   }
 
   #fail(options) {
-    if (this.terminal) {
+    if (this.terminal || this.#concluding) {
       return;
     }
     this.error = buildErrorPayload({ operation: this.operation, method: "spawn", ...options });
+    this.#turnState = "final";
     this.#setProviderStatus(STATUS.FAILED);
     this.#stop({ kill: true });
     this.#beginFinalObservation();
   }
 
-  #complete(text) {
-    if (this.terminal) {
+  /**
+   * Completes the current turn. Only the final turn of a session also
+   * terminalizes it; every earlier turn stops at an idle boundary that keeps
+   * the child, stdin, and pending worker intake alive.
+   */
+  #completeTurn(text, stopReason) {
+    if (this.terminal || this.#concluding) {
       return;
     }
     this.response = redact(typeof text === "string" ? text : "");
     this.error = null;
     this.verificationEvidence.push({kind: "provider_result", method: "stream-json/result"});
+    this.#turnResponseDigest = digestOf(this.response);
+    this.#turnStopReason = stopReason;
     this.#core.bump("response", {available: true});
+
+    const remaining = this.#sendMode ? Math.max(0, this.#turnPolicy.turns_max - this.#turnIndex) : 0;
+    if (this.#sendMode) {
+      this.#turnState = remaining > 0 ? "awaiting_input" : "final";
+      this.#core.bump("turn_completed", {
+        index: this.#turnIndex,
+        response_sha256: this.#turnResponseDigest,
+        stop_reason: stopReason,
+        turns_remaining: remaining
+      });
+    }
+    if (remaining > 0) {
+      this.#running();
+      return;
+    }
+    this.#turnState = "final";
     this.#setProviderStatus(STATUS.COMPLETED);
     this.#stop({ kill: true });
     this.#beginFinalObservation();
@@ -341,7 +539,7 @@ export class ClaudeSession {
     this.providerStatus = status;
     if (this.intakeStatus !== "rejected") this.status = status;
     this.terminal = [STATUS.COMPLETED, STATUS.FAILED, STATUS.CANCELLED, STATUS.CLOSED].includes(status);
-    this.continuable = false;
+    if (this.terminal) this.#turnState = "final";
     this.#core.bump("status", {status});
     if (this.operation !== "worker" && status === STATUS.COMPLETED) {
       this.accepted = true;
@@ -657,6 +855,23 @@ export class ClaudeSession {
       return;
     }
 
+    // Every repeated init is re-attested against the first native identity, so
+    // a later turn can never be served by a silently rebound native session.
+    const reportedSessionId = typeof event.session_id === "string" ? event.session_id : null;
+    if (this.#nativeSessionId === null) {
+      this.#nativeSessionId = reportedSessionId;
+    } else if (reportedSessionId !== null && reportedSessionId !== this.#nativeSessionId) {
+      this.#fail({
+        errorClass: "protocol",
+        providerErrorCode: "session_identity_mismatch",
+        safeParameterKeys: ["packet.environment.provider"],
+        remediation: REMEDIATION.identity_mismatch,
+        message: "The CLI reported a different native session identity after the session was established."
+      });
+      return;
+    }
+
+    this.#identityAttested = true;
     this.#core.touchActivity({revisionAlreadyAdvanced: this.#running()});
   }
 
@@ -728,6 +943,7 @@ export class ClaudeSession {
     });
     if (!this.terminal) {
       this.#setProviderStatus(STATUS.WAITING_PERMISSION);
+      if (this.#sendMode) this.#core.bump("turn_waiting_permission", {index: this.#turnIndex});
     }
     this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
   }
@@ -774,7 +990,7 @@ export class ClaudeSession {
     const revisionBefore = this.#core.revision;
 
     if (!isError) {
-      this.#complete(typeof event.result === "string" ? event.result : "");
+      this.#completeTurn(typeof event.result === "string" ? event.result : "", subtype);
       this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
       return;
     }
@@ -822,15 +1038,23 @@ export class ClaudeSession {
     }
 
     this.#drain();
-
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-    }
+    this.#clearBudgetTimer();
 
     this.#core.touchActivity({revisionAlreadyAdvanced: false});
 
-    if (this.terminal) {
+    // A conclusion in progress owns the terminal outcome; the expected exit it
+    // requested must not be reported as an independent failure.
+    if (this.terminal || this.#concluding) {
+      return;
+    }
+
+    // An idle boundary exit was never requested, so a zero exit code is still
+    // a broken continuation rather than a completed session.
+    if (this.#sendMode && this.#turnState === "awaiting_input") {
+      this.#failProtocol(
+        "unexpected_idle_exit",
+        "The Claude Code CLI exited while the session was idle at a turn boundary."
+      );
       return;
     }
 

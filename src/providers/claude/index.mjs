@@ -29,7 +29,7 @@ import { planSpawn } from "./request.mjs";
 import { ClaudeSession } from "./session.mjs";
 import { createNativeCanaryFixture } from "../../shared/native-canary.mjs";
 import {createWorktreeObserver} from "../../shared/worktree-observer.mjs";
-import {computePacketDigest, resolvePacketRuntimeLimits} from "../../contract/index.mjs";
+import {computePacketDigest, resolvePacketRuntimeLimits, resolveTurnPolicy} from "../../contract/index.mjs";
 import {claudeRepoMcpConfig, WORKER_REPO_MCP_NAME} from "../../repo-commands/provider-config.mjs";
 
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
@@ -47,6 +47,22 @@ const ROUTE_CAPABILITIES = Object.freeze({
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * A C0 or C1 control code other than tab, line feed, and carriage return.
+ * The check is expressed over code points so the adapter source never has to
+ * carry a raw control character.
+ */
+const isControlCode = (code) =>
+  code !== 0x09 && code !== 0x0a && code !== 0x0d
+    && (code <= 0x1f || (code >= 0x80 && code <= 0x9f));
+
+const containsControlCode = (value) => {
+  for (const character of value) {
+    if (isControlCode(character.codePointAt(0))) return true;
+  }
+  return false;
+};
 
 /** Default launcher: the official binary, never through a shell. */
 const defaultLaunchProcess = async ({ command, args, cwd, env, stdio }) =>
@@ -84,6 +100,8 @@ export function createClaudeProvider(options = {}) {
   const sessions = new Map();
   /** Session identifiers whose retained state was released by close(). */
   const released = new Set();
+  /** Set by the adapter-wide close() overload; it is never cleared. */
+  let shuttingDown = false;
 
   let providerVersion = null;
 
@@ -393,7 +411,19 @@ export function createClaudeProvider(options = {}) {
   }
 
   async function spawn(request) {
+    if (shuttingDown) {
+      throw providerError({
+        errorClass: "capability",
+        operation: typeof request?.operation === "string" ? request.operation : null,
+        method: "spawn",
+        providerErrorCode: "adapter_shutdown",
+        safeParameterKeys: ["operation"],
+        remediation: REMEDIATION.adapter_shutdown,
+        message: "This provider adapter was shut down and no longer starts provider sessions."
+      });
+    }
     const plan = await planSpawn(request, { identity: rawIdentity });
+    const turnPolicy = resolveTurnPolicy(plan.packet);
     const attestedProviderVersion = await ensureProviderVersion(plan.operation);
     let observer = null;
     if (isWriteOperation(plan.operation)) {
@@ -428,6 +458,7 @@ export function createClaudeProvider(options = {}) {
       packet: plan.packet,
       ownedPaths: plan.ownedPaths
       ,requiredAgentName: isWriteOperation(plan.operation) ? "bounded-worker" : "bounded-reader"
+      ,maxTurns: turnPolicy.claude_subagent_max_turns
     });
     const args = buildCliArguments({
       model: plan.model,
@@ -501,12 +532,13 @@ export function createClaudeProvider(options = {}) {
       packetDigest: computePacketDigest(plan.packet),
       continuation: plan.packet.budget?.continuation ?? "poll",
       maxWaitSeconds: runtimeLimits.max_wait_seconds,
-      responseLimitBytes: runtimeLimits.response_bytes_max
+      responseLimitBytes: runtimeLimits.response_bytes_max,
+      turnPolicy
     });
 
     sessions.set(session.id, session);
 
-    session.sendUserMessage(
+    session.beginTurn(
       buildTaskBriefing(plan.packet, {
         operation: plan.operation,
         ownedPaths: plan.ownedPaths,
@@ -532,20 +564,88 @@ export function createClaudeProvider(options = {}) {
     });
   }
 
+  /**
+   * Delivers one further provider-native user turn.
+   *
+   * Validation order is fixed: resolve the session, reject a malformed or
+   * oversized follow-up, reject a terminal session, reject a packet that never
+   * requested send, reject an open turn, reject an unproven native
+   * continuation, and re-check the immutable deadline. Only then is the next
+   * turn opened, and the snapshot returns without waiting for the reply.
+   */
   async function send(request) {
     const session = requireSession(request, "send");
-    // This release never advertises continuation, so send is always refused
-    // rather than silently dropped: terminal state and continuation capability
-    // must never contradict each other.
-    throw providerError({
-      errorClass: "capability",
-      operation: session.operation,
-      method: "send",
-      providerErrorCode: session.terminal ? "terminal_session" : "not_continuable",
-      safeParameterKeys: ["sessionId", "message"],
-      remediation: REMEDIATION.not_continuable,
-      message: "This session does not advertise continuation."
-    });
+    const refuse = ({errorClass, providerErrorCode, remediation, message}) =>
+      providerError({
+        errorClass,
+        operation: session.operation,
+        method: "send",
+        providerErrorCode,
+        safeParameterKeys: ["sessionId", "message"],
+        remediation,
+        message
+      });
+
+    const message = typeof request?.message === "string" ? request.message : null;
+    if (message === null || message.trim().length === 0 || containsControlCode(message)) {
+      throw refuse({
+        errorClass: "configuration",
+        providerErrorCode: "message_invalid",
+        remediation: REMEDIATION.followup_message,
+        message: "The follow-up message is empty, blank, or carries a forbidden control code."
+      });
+    }
+    if (Buffer.byteLength(message, "utf8") > session.turnPolicy.followup_message_bytes_max) {
+      throw refuse({
+        errorClass: "configuration",
+        providerErrorCode: "message_too_large",
+        remediation: REMEDIATION.followup_too_large,
+        message: "The follow-up message exceeds the bounded in-session input limit."
+      });
+    }
+    if (session.terminal) {
+      throw refuse({
+        errorClass: "capability",
+        providerErrorCode: "terminal_session",
+        remediation: REMEDIATION.not_continuable,
+        message: "A terminal session cannot accept another turn."
+      });
+    }
+    if (!session.turnPolicy.allow_same_session_send) {
+      throw refuse({
+        errorClass: "capability",
+        providerErrorCode: "continuation_not_requested",
+        remediation: REMEDIATION.continuation_not_requested,
+        message: "The frozen task packet did not request same-session continuation."
+      });
+    }
+    if (session.turnState !== "awaiting_input") {
+      throw refuse({
+        errorClass: "capability",
+        providerErrorCode: "turn_in_flight",
+        remediation: REMEDIATION.turn_in_flight,
+        message: "A turn is already active in this session."
+      });
+    }
+    if (!session.nativeContinuationProven) {
+      throw refuse({
+        errorClass: "capability",
+        providerErrorCode: "continuation_unavailable",
+        remediation: REMEDIATION.continuation_unavailable,
+        message: "This session has no proven native continuation capability."
+      });
+    }
+    if (session.enforceDeadline()) {
+      throw refuse({
+        errorClass: "capability",
+        providerErrorCode: "terminal_session",
+        remediation: REMEDIATION.not_continuable,
+        message: "The immutable session deadline expired before this turn could start."
+      });
+    }
+
+    session.beginTurn(message);
+    return session.snapshot();
   }
 
   async function cancel(request) {
@@ -554,27 +654,53 @@ export function createClaudeProvider(options = {}) {
     return session.snapshot();
   }
 
+  /**
+   * close() is the adapter-wide shutdown path; close({session_id}) releases one
+   * session and may gracefully conclude it from an idle turn boundary.
+   */
   async function close(request = null) {
     if (request === null) {
+      shuttingDown = true;
+      let firstFailure = null;
       for (const session of sessions.values()) {
-        if (!session.terminal) await session.cancel();
-        session.release();
-        released.add(session.id);
+        try {
+          if (!session.terminal) await session.cancel();
+          session.release();
+        } catch (error) {
+          firstFailure ??= error;
+        } finally {
+          released.add(session.id);
+        }
       }
       sessions.clear();
+      if (firstFailure !== null) throw firstFailure;
       return {closed: true};
     }
     const session = requireSession(request, "close");
     if (!session.terminal) {
-      throw providerError({
-        errorClass: "capability",
-        operation: session.operation,
-        method: "close",
-        providerErrorCode: null,
-        safeParameterKeys: ["sessionId"],
-        remediation: REMEDIATION.close_not_terminal,
-        message: "Retained state may only be released after the provider child reaches a terminal state."
-      });
+      if (!session.turnPolicy.allow_same_session_send) {
+        throw providerError({
+          errorClass: "capability",
+          operation: session.operation,
+          method: "close",
+          providerErrorCode: null,
+          safeParameterKeys: ["sessionId"],
+          remediation: REMEDIATION.close_not_terminal,
+          message: "Retained state may only be released after the provider child reaches a terminal state."
+        });
+      }
+      if (session.turnState !== "awaiting_input") {
+        throw providerError({
+          errorClass: "capability",
+          operation: session.operation,
+          method: "close",
+          providerErrorCode: "session_busy",
+          safeParameterKeys: ["sessionId"],
+          remediation: REMEDIATION.session_busy,
+          message: "A graceful close was requested while the session was still working."
+        });
+      }
+      await session.closeGracefully();
     }
     await session.poll();
     const snapshot = session.snapshot();

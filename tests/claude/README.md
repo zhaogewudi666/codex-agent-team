@@ -55,12 +55,23 @@ Asynchronous failures do not reject after `spawn` has resolved: they surface in
 the next snapshot as `status: "failed"` with the same sanitized payload in
 `snapshot.error`, so terminal state stays observable.
 
+## Same-session continuation (`continuation.test.mjs`)
+
+A packet-v3 `collaborative` packet whose `budget.continuation` is `send` makes a
+provider result a turn boundary instead of a session result. Those snapshots
+carry `turn` (`index`, `state`, `request_sha256`, `response_sha256`,
+`stop_reason`, `turns_remaining`); one-shot packets carry no `turn` object and
+keep their existing behaviour exactly. The turn-boundary refusals are
+`turn_in_flight`, `continuation_not_requested`, `continuation_unavailable`,
+`terminal_session`, `session_busy`, `message_invalid`, and `message_too_large`.
+
 ## Class mapping pinned by these tests
 
 | Situation | Class |
 | --- | --- |
 | Missing/invalid request field, unusable identity, foreign provider packet, relative or missing path | `configuration` |
-| Unsupported operation, `send` while non-continuable, `close` before terminal | `capability` |
+| Unsupported operation, `send` outside a valid turn boundary, `close` before terminal or during active work, `spawn` after adapter shutdown | `capability` |
+| Empty, control-code, or oversized follow-up message | `configuration` |
 | Invalid or missing credentials reported by the CLI | `authentication` |
 | Malformed stream-json, identity mismatch reported by the CLI | `protocol` |
 | Permission request outside the allowlist | `permission` |
