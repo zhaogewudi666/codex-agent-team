@@ -27,6 +27,7 @@ const ALLOWED_RETIRED_REFERENCE_FILES = new Set([
   "AGENTS.md",
   "README.md",
   "README.en.md",
+  "docs/research/herdr-first-party-research-2026-08-10.md",
   "scripts/validate-plugin.mjs",
   "tests/claude/README.md",
   "tests/claude/health.test.mjs",
