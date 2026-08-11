@@ -387,7 +387,7 @@ export function validatePlan(packets) {
 
 function effectivePlanLaneCap(packets) {
   const selectedCaps = packets
-    .filter((packet) => packet?.packet_version === 2)
+    .filter((packet) => packet?.packet_version >= 2)
     .map((packet) => DISPATCH_PROFILES[packet?.dispatch?.profile]?.max_external_lanes)
     .filter(Number.isInteger);
   return selectedCaps.length > 0 ? Math.max(...selectedCaps) : null;

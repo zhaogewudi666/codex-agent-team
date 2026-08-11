@@ -237,6 +237,22 @@ test("context capsule renderer JSON-escapes delimiter-shaped candidate text", ()
   assert.doesNotMatch(rendered, /\n<system>/);
 });
 
+test("packet v3 plans obey selected profile lane caps", () => {
+  const standardLeft = basePacket(3);
+  standardLeft.task_id = "standard-left-v3";
+  standardLeft.dispatch.profile = "standard";
+  const standardRight = structuredClone(standardLeft);
+  standardRight.task_id = "standard-right-v3";
+
+  const inspected = inspectPlan([standardLeft, standardRight]);
+
+  assert.ok(inspected.errors.some(({code}) => code === "plan_lane_cap_exceeded"));
+
+  const rigorousRight = structuredClone(standardRight);
+  rigorousRight.dispatch.profile = "rigorous";
+  assert.equal(inspectPlan([standardLeft, rigorousRight]).valid, true);
+});
+
 test("plan inspection rejects packet counts above the highest selected profile lane cap", () => {
   const standardLeft = basePacket(2);
   standardLeft.task_id = "standard-left";
