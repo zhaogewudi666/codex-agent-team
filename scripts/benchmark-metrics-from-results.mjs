@@ -33,6 +33,7 @@ const SENSITIVE_VALUE_PATTERNS = [
   /\b[A-Za-z0-9.-]{1,253}\.(?:local|internal|lan)(?::\d+|\/|$)/i
 ];
 const GENERIC_TOKEN = /^(?=.{32,128}$)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]+$/;
+const FAILURE_TERMINAL_STATES = new Set(["failed", "cancelled", "timed_out", "protocol_failed"]);
 const CREDENTIAL_ASSIGNMENT = /\b([A-Za-z][A-Za-z0-9_-]{1,80})\s*[:=]\s*[^\s,;]+/g;
 const CREDENTIAL_NAME_SUFFIXES = [
   "PASSWORD",
@@ -225,7 +226,7 @@ function semanticErrors(input) {
       const stoppedCase = CASE_BY_ID.get(pairId);
       const stoppedFactsDigest = isObject(stop.stopped_frozen_facts) ? digest(canonicalJson(stop.stopped_frozen_facts)) : null;
       if (pairId !== stop.stopped_at_pair || stop.failed_receipt.arm !== armName) errors.push("$.stop_state.failed_arm: does not identify failed receipt");
-      if (!["failed", "cancelled", "timed_out", "protocol_failed"].includes(stop.failed_receipt.terminal_state) || stop.failed_receipt.accepted) errors.push("$.stop_state.failed_receipt: must be an actually failed or stopped arm");
+      if (!FAILURE_TERMINAL_STATES.has(stop.failed_receipt.terminal_state) || stop.failed_receipt.accepted) errors.push("$.stop_state.failed_receipt: must be an actually failed or stopped arm");
       if (!stoppedCase || stop.stopped_case_digest !== digest(canonicalJson(stoppedCase))) errors.push("$.stop_state.stopped_case_digest: does not bind frozen stopped case");
       if (stop.stopped_frozen_facts_digest !== stoppedFactsDigest) errors.push("$.stop_state.stopped_frozen_facts_digest: does not bind stopped facts");
       if (stop.failed_receipt.frozen_facts_digest !== stop.stopped_frozen_facts_digest) errors.push("$.stop_state.failed_receipt.frozen_facts_digest: differs from stopped facts");
@@ -256,7 +257,9 @@ function semanticErrors(input) {
           if (completedPair) errors.push("$.stop_state: failed frozen first arm cannot have a completed matched pair");
         } else if (armName === secondArmName) {
           if (!completedPair) errors.push("$.stop_state: failed frozen second arm requires retained terminal first arm and complete matched pair");
-          if (!completedPair?.arms?.[firstArmName]) errors.push("$.stop_state: frozen first arm receipt is not retained");
+          const retainedFirst = completedPair?.arms?.[firstArmName];
+          if (!retainedFirst) errors.push("$.stop_state: frozen first arm receipt is not retained");
+          else if (FAILURE_TERMINAL_STATES.has(retainedFirst.terminal_state)) errors.push("$.stop_state: retained frozen first arm failed, so frozen second arm must be unrun");
         }
       }
       for (const unrun of stop.unrun_arms) {

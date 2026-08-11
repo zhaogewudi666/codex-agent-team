@@ -596,6 +596,23 @@ test("AB and BA stops close the frozen arm order without hiding either terminal 
   }
 });
 
+test("AB and BA cannot declare only the second failure when the retained first arm also failed", async () => {
+  for (const pairIndex of [0, 2]) {
+    const input = await makeInput();
+    const stoppedPair = input.pairs[pairIndex];
+    const firstArm = stoppedPair.arm_order[0];
+    const secondArm = stoppedPair.arm_order[1];
+    failReceipt(stoppedPair.arms[firstArm]);
+    failReceipt(stoppedPair.arms[secondArm], "protocol_failed");
+    input.pairs = input.pairs.slice(0, pairIndex + 1);
+    bindStop(input, stoppedPair, secondArm, []);
+    assert.match(
+      (await validateBenchmarkInput(input)).join("\n"),
+      /first.*failed|first.*successful|first.*non-failure|arm.order/i
+    );
+  }
+});
+
 test("defect release gate binds exact seven-day dates and actual accepted denominators", async () => {
   const input = await makeInput();
   input.defect_observation = {
