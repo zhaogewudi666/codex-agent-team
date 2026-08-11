@@ -2,6 +2,9 @@
 // falling back to another provider, model, or binary.
 
 import assert from "node:assert/strict";
+import {mkdtemp, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import test from "node:test";
 
 import { FakeClaudeCli, flagValue, hasFlag, streamEvents, toolNames } from "./helpers/fake-claude-cli.mjs";
@@ -31,8 +34,15 @@ async function waitForTurn(child, count) {
   assert.equal(child.stdinLines.length, count, `expected ${count} delivered native turns`);
 }
 
-function scriptTwoTurnCanary(cli, {secondFails = false} = {}) {
+function scriptTwoTurnCanary(cli, {secondFails = false, exitOnFinish = true, onFinish = null} = {}) {
   cli.onLaunch(async (child, launch) => {
+    if (!exitOnFinish) {
+      child.kill = (signal = "SIGTERM") => {
+        child.killed = true;
+        child.signals.push(signal);
+        return true;
+      };
+    }
     const init = () => streamEvents.init({
       model: flagValue(launch.args, "--model"),
       cwd: launch.cwd,
@@ -47,7 +57,11 @@ function scriptTwoTurnCanary(cli, {secondFails = false} = {}) {
     await child.emitEvent(secondFails
       ? streamEvents.resultError({message: "continuation failed"})
       : streamEvents.resultSuccess({result: SECOND_MARKER}));
-    child.stdin.on("finish", () => { void child.exit(0); });
+    if (exitOnFinish) {
+      child.stdin.on("finish", () => {
+        void Promise.resolve(onFinish?.()).then(() => child.exit(0));
+      });
+    }
   });
 }
 
@@ -152,6 +166,10 @@ test("native health runs a bounded authenticated canary with the exact model and
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
   assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
   assert.equal(health.continuation_canary.response, SECOND_MARKER);
+  assert.equal(health.continuation_canary.status, "completed");
+  assert.equal(health.continuation_canary.provider_status, "completed");
+  assert.equal(health.continuation_canary.terminal, true);
+  assert.equal(health.continuation_canary.error, null);
   assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
   assert.deepEqual(health.continuation_proof, {
     provider: "claude-code",
@@ -168,6 +186,58 @@ test("native health runs a bounded authenticated canary with the exact model and
   });
   assert.equal(cli.launches.length, 2);
   assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("Claude native health withholds send when graceful close cannot prove process quiescence", async () => {
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.220");
+  scriptTwoTurnCanary(cli, {exitOnFinish: false});
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeModel: CLAUDE_MODEL,
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    killGraceMs: 1
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+  assert.equal(health.continuation_canary.status, "failed");
+  assert.equal(health.continuation_canary.terminal, true);
+  assert.ok(health.continuation_canary.error);
+});
+
+test("Claude native health rechecks the read-only directory after graceful close", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "claude-native-close-digest-"));
+  t.after(() => rm(cwd, {recursive: true, force: true}));
+  const cli = new FakeClaudeCli();
+  cli.scriptVersion("2.1.220");
+  scriptTwoTurnCanary(cli, {
+    onFinish: () => writeFile(join(cwd, "late-mutation.txt"), "changed during close")
+  });
+  const provider = await createProviderUnderTest({
+    cli,
+    nativeModel: CLAUDE_MODEL,
+    nativeCanaryCwd: cwd,
+    nativeTimeoutSeconds: 30,
+    killGraceMs: 1
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.equal(health.continuation_canary.status, "completed");
+  assert.equal(health.continuation_canary.error, null);
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+  assert.equal(health.continuation_error.provider_error_code, "native_canary_mutated_fixture");
 });
 
 test("native health accepts a per-call model without mutating provider defaults", async () => {

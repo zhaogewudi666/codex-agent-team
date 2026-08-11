@@ -1620,6 +1620,7 @@ export function createGrokProvider(options = {}) {
           }
           report.native_canary = snapshot;
           const exactAttestation = snapshot.attestation?.provider === PROVIDER
+            && snapshot.attestation?.provider_version === report.provider_version
             && snapshot.attestation?.model === configuredModel
             && snapshot.attestation?.protocol === PROTOCOL
             && snapshot.attestation?.inherited_mcp_count === 0
@@ -1651,19 +1652,47 @@ export function createGrokProvider(options = {}) {
             report.continuation_canary = snapshot;
             const unchanged = await canaryUnchanged();
             const sameSession = snapshot.session_id === report.native_canary.session_id;
+            const continuationIdentityExact = snapshot.attestation?.provider === PROVIDER
+              && snapshot.attestation?.provider_version === report.provider_version
+              && snapshot.attestation?.model === configuredModel
+              && snapshot.attestation?.protocol === PROTOCOL
+              && snapshot.attestation?.inherited_mcp_count === 0;
             if (snapshot.status === "running"
               && snapshot.turn?.state === "awaiting_input"
               && snapshot.response.trim() === NATIVE_CONTINUATION_MARKER
               && sameSession
-              && unchanged) {
-              await provider.close({session_id: started.session_id});
+              && unchanged
+              && continuationIdentityExact) {
+              const finalSnapshot = await provider.close({session_id: started.session_id});
+              report.continuation_canary = finalSnapshot;
+              const unchangedAfterClose = await canaryUnchanged();
+              const finalIdentityExact = finalSnapshot.session_id === started.session_id
+                && finalSnapshot.attestation?.provider === PROVIDER
+                && finalSnapshot.attestation?.provider_version === report.provider_version
+                && finalSnapshot.attestation?.model === configuredModel
+                && finalSnapshot.attestation?.protocol === PROTOCOL
+                && finalSnapshot.attestation?.inherited_mcp_count === 0;
+              const gracefullyClosed = finalSnapshot.status === "completed"
+                && finalSnapshot.provider_status === "completed"
+                && finalSnapshot.terminal === true
+                && finalSnapshot.continuable === false
+                && finalSnapshot.error === null
+                && finalSnapshot.turn?.state === "final"
+                && finalSnapshot.response.trim() === NATIVE_CONTINUATION_MARKER;
+              if (!gracefullyClosed || !finalIdentityExact || !unchangedAfterClose) {
+                report.continuation_error = finalSnapshot.error?.message
+                  ?? (unchangedAfterClose
+                    ? "Native Grok continuation close did not prove process quiescence."
+                    : "Native Grok continuation canary modified its read-only fixture during close.");
+                return report;
+              }
               healthEvidence.continuation_canary = "passed";
               report.capabilities = routeCapabilities(true);
               provenNativeContinuation = Object.freeze({
                 provider: PROVIDER,
-                provider_version: snapshot.attestation.provider_version,
-                model: snapshot.attestation.model,
-                protocol: snapshot.attestation.protocol,
+                provider_version: finalSnapshot.attestation.provider_version,
+                model: finalSnapshot.attestation.model,
+                protocol: finalSnapshot.attestation.protocol,
                 same_session_send: true
               });
               report.continuation_proof = provenNativeContinuation;

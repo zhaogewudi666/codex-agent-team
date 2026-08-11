@@ -387,7 +387,8 @@ test("MCP bounds oversized provider values as valid JSON", async () => {
 test("a maximum legal collaborative snapshot round-trips through the MCP wrapper intact", async () => {
   const grok = fakeProvider("grok-build");
   const responseText = "x".repeat(64 * 1024);
-  grok.poll = async () => ({
+  const eventText = "e".repeat(64 * 1024);
+  const snapshot = {
     session_id: "maximum",
     status: "running",
     revision: 99,
@@ -408,8 +409,11 @@ test("a maximum legal collaborative snapshot round-trips through the MCP wrapper
       stop_reason: "end_turn",
       turns_remaining: 11
     },
-    events: [{revision: 99, kind: "turn_completed", payload: {index: 1}}]
-  });
+    reset_required: true,
+    events: [{revision: 99, kind: "turn_output", payload: {index: 1, text: eventText}}]
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot, null, 2)) > 128 * 1024, "fixture must exercise the real MCP overflow path");
+  grok.poll = async () => snapshot;
   const server = createMcpServer({
     claude: fakeProvider("claude-code"),
     grok,
@@ -427,8 +431,16 @@ test("a maximum legal collaborative snapshot round-trips through the MCP wrapper
   assert.ok(Buffer.byteLength(publicText) < 128 * 1024);
   assert.equal(payload.truncated ?? false, false);
   assert.equal(payload.response, responseText);
+  assert.equal(payload.session_id, "maximum");
+  assert.equal(payload.revision, 99);
+  assert.equal(payload.status, "running");
   assert.equal(payload.turn.state, "awaiting_input");
-  assert.equal(payload.events[0].kind, "turn_completed");
+  assert.equal(payload.turn.request_sha256, "b".repeat(64));
+  assert.equal(payload.turn.response_sha256, "a".repeat(64));
+  assert.equal(payload.events.length, 0);
+  assert.equal(payload.events_summary.truncated, true);
+  assert.equal(payload.events_summary.observed_count, 1);
+  assert.match(payload.events_summary.sha256, /^[0-9a-f]{64}$/);
 });
 
 test("MCP routes typed operations without changing provider identity", async () => {

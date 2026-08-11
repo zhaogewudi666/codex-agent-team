@@ -78,6 +78,30 @@ export function boundWorkerResult(input, options = {}) {
 export function summarizeMcpValue(value, limit = RESULT_LIMITS.mcp_text_bytes) {
   const serialized = Buffer.from(JSON.stringify(value, null, 2));
   if (serialized.length <= limit) return value;
+
+  // A reset-required collaborative poll may legitimately contain both the
+  // maximum 64 KiB retained response and a nearly full 64 KiB incremental
+  // event ring. Preserve the authoritative session snapshot and shed only the
+  // replayable event payload before considering an opaque truncation stub.
+  if (value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.events) && value.events.length > 0) {
+    const reduced = structuredClone(value);
+    const eventBytes = Buffer.from(JSON.stringify(reduced.events));
+    reduced.events = [];
+    reduced.events_summary = {
+      observed_count: value.events.length,
+      returned_count: 0,
+      total_bytes: eventBytes.length,
+      truncated: true,
+      sha256: sha256(eventBytes)
+    };
+    reduced.mcp_wrapper_summary = {
+      total_bytes: serialized.length,
+      sha256: sha256(serialized),
+      shed_fields: ["events"]
+    };
+    const reducedBytes = Buffer.from(JSON.stringify(reduced, null, 2));
+    if (reducedBytes.length <= limit) return reduced;
+  }
   return {
     truncated: true,
     total_bytes: serialized.length,

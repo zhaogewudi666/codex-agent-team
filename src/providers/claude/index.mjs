@@ -415,11 +415,17 @@ export function createClaudeProvider(options = {}) {
         result.continuation_canary = snapshot;
         const unchanged = await canaryUnchanged();
         const sameSession = snapshot.session_id === result.native_canary.session_id;
+        const exactContinuationAttestation = snapshot.attestation?.provider === PROVIDER_NAME
+          && snapshot.attestation?.provider_version === providerVersion
+          && snapshot.attestation?.model === canaryModel
+          && snapshot.attestation?.protocol === PROTOCOL
+          && snapshot.attestation?.inherited_mcp_count === 0;
         if (snapshot.status !== "running"
           || snapshot.turn?.state !== "awaiting_input"
           || snapshot.response?.trim() !== NATIVE_CONTINUATION_MARKER
           || !sameSession
-          || !unchanged) {
+          || !unchanged
+          || !exactContinuationAttestation) {
           result.continuation_error = snapshot.error ?? buildErrorPayload({
             errorClass: unchanged ? "provider" : "path_boundary",
             operation: "readonly",
@@ -431,14 +437,41 @@ export function createClaudeProvider(options = {}) {
           });
           return result;
         }
-        await close({session_id: started.session_id});
+        const finalSnapshot = await close({session_id: started.session_id});
+        result.continuation_canary = finalSnapshot;
+        const unchangedAfterClose = await canaryUnchanged();
+        const finalIdentityExact = finalSnapshot.session_id === started.session_id
+          && finalSnapshot.attestation?.provider === PROVIDER_NAME
+          && finalSnapshot.attestation?.provider_version === providerVersion
+          && finalSnapshot.attestation?.model === canaryModel
+          && finalSnapshot.attestation?.protocol === PROTOCOL
+          && finalSnapshot.attestation?.inherited_mcp_count === 0;
+        const gracefullyClosed = finalSnapshot.status === "completed"
+          && finalSnapshot.provider_status === "completed"
+          && finalSnapshot.terminal === true
+          && finalSnapshot.continuable === false
+          && finalSnapshot.error === null
+          && finalSnapshot.turn?.state === "final"
+          && finalSnapshot.response?.trim() === NATIVE_CONTINUATION_MARKER;
+        if (!gracefullyClosed || !finalIdentityExact || !unchangedAfterClose) {
+          result.continuation_error = finalSnapshot.error ?? buildErrorPayload({
+            errorClass: unchangedAfterClose ? "provider" : "path_boundary",
+            operation: "readonly",
+            method: "health",
+            providerErrorCode: unchangedAfterClose ? "native_continuation_close_unproved" : "native_canary_mutated_fixture",
+            safeParameterKeys: ["nativeModel", "nativeCanaryCwd"],
+            remediation: "Do not advertise send until the exact native canary closes gracefully, proves process quiescence, and leaves its directory unchanged.",
+            message: "The native Claude Code continuation canary did not close with proven quiescence."
+          });
+          return result;
+        }
         result.health_evidence.continuation_canary = "passed";
         result.capabilities = routeCapabilities(true);
         result.continuation_proof = Object.freeze({
           provider: PROVIDER_NAME,
-          provider_version: snapshot.attestation.provider_version,
-          model: snapshot.attestation.model,
-          protocol: snapshot.attestation.protocol,
+          provider_version: finalSnapshot.attestation.provider_version,
+          model: finalSnapshot.attestation.model,
+          protocol: finalSnapshot.attestation.protocol,
           same_session_send: true
         });
       } catch (error) {

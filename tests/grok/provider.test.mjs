@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {EventEmitter} from "node:events";
-import {mkdir, mkdtemp, realpath, rm, symlink} from "node:fs/promises";
+import {mkdir, mkdtemp, realpath, rm, symlink, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {PassThrough} from "node:stream";
@@ -26,7 +26,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, responsesOnPrompt = null, reportProcessExit = true, onStart = null, onRequest = null} = {}) {
+function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPrompt = null, responsesOnPrompt = null, reportProcessExit = true, onStart = null, onRequest = null, onClose = null} = {}) {
   const calls = [];
   const promptQueue = prompts ?? [prompt];
   let promptIndex = 0;
@@ -60,6 +60,7 @@ function fakeTransportFactory({prompt = deferred(), prompts = null, responseOnPr
     },
     async close(options) {
       calls.push(["close", options]);
+      await onClose?.(options);
       if (reportProcessExit) transport.processExited = true;
     }
   };
@@ -335,6 +336,10 @@ test("native health performs a bounded ACP canary with the same exact identity",
   assert.equal(health.native_canary.attestation.inherited_mcp_count, 0);
   assert.equal(health.continuation_canary.session_id, health.native_canary.session_id);
   assert.equal(health.continuation_canary.response, "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK");
+  assert.equal(health.continuation_canary.status, "completed");
+  assert.equal(health.continuation_canary.provider_status, "completed");
+  assert.equal(health.continuation_canary.terminal, true);
+  assert.equal(health.continuation_canary.error, null);
   assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff", "send"]);
   assert.deepEqual(health.continuation_proof, {
     provider: "grok-build",
@@ -355,6 +360,90 @@ test("native health performs a bounded ACP canary with the same exact identity",
     ["native-session", "native-session"]
   );
   assert.deepEqual(await provider.list(), {sessions: []});
+});
+
+test("Grok native health withholds send when graceful close cannot prove process quiescence", async () => {
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  fake.transport.close = async (options) => {
+    fake.calls.push(["close", options]);
+    // Deliberately leave processExited false.
+  };
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+  assert.ok(health.continuation_canary, JSON.stringify(health));
+  assert.equal(health.continuation_canary.status, "failed");
+  assert.equal(health.continuation_canary.terminal, true);
+  assert.ok(health.continuation_canary.error);
+});
+
+test("Grok native health rechecks the read-only directory after graceful close", async (t) => {
+  const {cwd, cleanup} = await fixture();
+  t.after(cleanup);
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"],
+    onClose: () => writeFile(join(cwd, "late-mutation.txt"), "changed during close")
+  });
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: cwd,
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.healthy, true);
+  assert.equal(health.health_evidence.native_canary, "passed");
+  assert.equal(health.health_evidence.continuation_canary, "failed");
+  assert.equal(health.continuation_canary.status, "completed");
+  assert.equal(health.continuation_canary.error, null);
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
+  assert.match(health.continuation_error, /modified|fixture|directory/i);
+});
+
+test("Grok native health rejects a transport identity that conflicts with the binary probe", async () => {
+  const prompts = [deferred(), deferred()];
+  const fake = fakeTransportFactory({
+    prompts,
+    responsesOnPrompt: ["CODEX_AGENT_TEAM_GROK_OK", "CODEX_AGENT_TEAM_GROK_CONTINUATION_OK"]
+  });
+  fake.transport.providerVersion = "9.9.9";
+  prompts[0].resolve({stopReason: "end_turn"});
+  prompts[1].resolve({stopReason: "end_turn"});
+  const provider = createProvider(fake, {
+    nativeCanaryCwd: process.cwd(),
+    nativeTimeoutSeconds: 30,
+    nativeContinuationProof: null
+  });
+
+  const health = await provider.health({native: true});
+
+  assert.equal(health.provider_version, "1.2.3");
+  assert.equal(health.healthy, false);
+  assert.equal(health.health_evidence.native_canary, "failed");
+  assert.deepEqual(health.capabilities.continuations, ["poll", "restart-with-handoff"]);
+  assert.equal(Object.hasOwn(health, "continuation_proof"), false);
 });
 
 test("a successful private Grok canary admits the same exact runtime identity without packet proof", async (t) => {
@@ -647,10 +736,12 @@ test("collaborative Grok sends two isolated turns through one retained ACP sessi
   assert.equal(fake.calls.filter(([method]) => method === "session/new").length, 1);
   assert.equal(fake.calls.filter(([method]) => method === "close").length, 0);
 
-  const sent = await provider.send({session_id: started.session_id, message: "Use the first result and continue."});
+  const followUp = "Use the first result and continue. 继续。";
+  const sent = await provider.send({session_id: started.session_id, message: followUp});
   assert.equal(sent.turn.index, 2);
   assert.equal(sent.turn.state, "open");
   assert.equal(sent.response, "turn-one token=[REDACTED]");
+  assert.equal(sent.turn.request_sha256, createHash("sha256").update(Buffer.from(followUp, "utf8")).digest("hex"));
   await assert.rejects(
     provider.send({session_id: started.session_id, message: "This must not race."}),
     (error) => error.kind === "capability" && error.code === "turn_in_flight"
@@ -662,7 +753,7 @@ test("collaborative Grok sends two isolated turns through one retained ACP sessi
   const promptCalls = fake.calls.filter(([method]) => method === "session/prompt");
   assert.equal(promptCalls.length, 2);
   assert.deepEqual(promptCalls.map(([, params]) => params.sessionId), ["native-session", "native-session"]);
-  assert.equal(promptCalls[1][1].prompt[0].text, "Use the first result and continue.");
+  assert.equal(promptCalls[1][1].prompt[0].text, followUp);
 
   fake.emit({sessionUpdate: "agent_message_chunk", content: {text: "turn-two"}});
   prompts[1].resolve({stopReason: "end_turn"});
