@@ -175,6 +175,30 @@ async function makeInput() {
   };
 }
 
+function failReceipt(arm, terminalState = "failed") {
+  arm.terminal_state = terminalState;
+  arm.accepted = false;
+  arm.acceptance.passed = false;
+  arm.acceptance.commands_passed = Math.max(0, arm.acceptance.commands_total - 1);
+  return arm;
+}
+
+function bindStop(input, stoppedPair, failedArmName, unrunArms = []) {
+  const failedReceipt = structuredClone(stoppedPair.arms[failedArmName]);
+  input.stop_state = {
+    triggered: true,
+    reason: "protocol_failure",
+    stopped_at_pair: stoppedPair.pair_id,
+    stopped_case_digest: stoppedPair.case_digest,
+    stopped_frozen_facts: structuredClone(stoppedPair.frozen_facts),
+    stopped_frozen_facts_digest: stoppedPair.frozen_facts_digest,
+    failed_arm: `${stoppedPair.pair_id}:${failedArmName}`,
+    failed_receipt: failedReceipt,
+    failure_receipt_digest: digest(stableJson(failedReceipt)),
+    unrun_arms: unrunArms
+  };
+}
+
 test("the frozen minimum matrix is balanced and satisfies the nine-pair sample", async () => {
   const matrix = JSON.parse(await readFile(matrixUrl, "utf8"));
   assert.equal(matrix.pairs.length, 9);
@@ -250,6 +274,12 @@ test("the executable schema rejects unknown and sensitive fields and bounds rece
     "API_KEY=prohibited-assignment-value",
     "OPENAI_API_KEY=prohibited-prefixed-assignment",
     "AWS_SECRET_ACCESS_KEY=prohibited-cloud-assignment",
+    "OAUTH_CLIENT_SECRET=prohibited-client-assignment",
+    "HTTP_COOKIE=prohibited-cookie-assignment",
+    "SESSION=prohibited-session-assignment",
+    "AUTHORIZATION=prohibited-authorization-assignment",
+    "ACCESS_TOKEN=prohibited-access-assignment",
+    "GITHUB_REFRESH_TOKEN=prohibited-refresh-assignment",
     ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
     "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=="
   ]) {
@@ -271,6 +301,18 @@ test("the executable schema rejects unknown and sensitive fields and bounds rece
   oversized.pairs[0].arms.A.build_identity = "x".repeat(70_000);
   assert.match((await validateBenchmarkInput(oversized)).join("\n"), /maxLength|receipt.*bytes/i);
   assert.ok(MAX_INPUT_BYTES <= 1_048_576);
+});
+
+test("non-sensitive KEY=value metadata remains valid and can still reach quality go", async () => {
+  const input = await makeInput();
+  const safeBuild = "QUALITY_FLOOR=frontier";
+  input.build.build_identity = safeBuild;
+  for (const pair of input.pairs) {
+    pair.arms.A.build_identity = safeBuild;
+    pair.arms.B.build_identity = safeBuild;
+  }
+  assert.deepEqual(await validateBenchmarkInput(input), []);
+  assert.equal(summarizeBenchmark(input).quality_go, true);
 });
 
 test("CLI never emits a summary or raw credential assignment for sensitive input", async (t) => {
@@ -518,6 +560,39 @@ test("first-pair and later stop receipts bind case, facts, command, artifact, an
       if (input.stop_state.failed_receipt) input.stop_state.failure_receipt_digest = digest(stableJson(input.stop_state.failed_receipt));
       assert.notDeepEqual(await validateBenchmarkInput(input), []);
     }
+  }
+});
+
+test("AB and BA stops close the frozen arm order without hiding either terminal arm", async () => {
+  for (const pairIndex of [0, 2]) {
+    const source = await makeInput();
+    const stoppedPair = structuredClone(source.pairs[pairIndex]);
+    const firstArm = stoppedPair.arm_order[0];
+    const secondArm = stoppedPair.arm_order[1];
+
+    failReceipt(stoppedPair.arms[firstArm]);
+    source.pairs = source.pairs.slice(0, pairIndex);
+    bindStop(source, stoppedPair, firstArm, [`${stoppedPair.pair_id}:${secondArm}`]);
+    assert.deepEqual(await validateBenchmarkInput(source), []);
+
+    const hiddenSecond = structuredClone(source);
+    hiddenSecond.stop_state.unrun_arms = [];
+    assert.match((await validateBenchmarkInput(hiddenSecond)).join("\n"), /second|unrun|order/i);
+
+    const ranAfterFirstFailure = structuredClone(source);
+    ranAfterFirstFailure.pairs.push(stoppedPair);
+    assert.match((await validateBenchmarkInput(ranAfterFirstFailure)).join("\n"), /first|completed|stop|order/i);
+
+    const secondFailureInput = await makeInput();
+    const completeStoppedPair = secondFailureInput.pairs[pairIndex];
+    failReceipt(completeStoppedPair.arms[secondArm]);
+    secondFailureInput.pairs = secondFailureInput.pairs.slice(0, pairIndex + 1);
+    bindStop(secondFailureInput, completeStoppedPair, secondArm, []);
+    assert.deepEqual(await validateBenchmarkInput(secondFailureInput), []);
+
+    const hiddenFirst = structuredClone(secondFailureInput);
+    hiddenFirst.pairs = hiddenFirst.pairs.slice(0, pairIndex);
+    assert.match((await validateBenchmarkInput(hiddenFirst)).join("\n"), /first|completed|terminal|order/i);
   }
 });
 

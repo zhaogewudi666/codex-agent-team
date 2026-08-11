@@ -25,7 +25,6 @@ const SENSITIVE_VALUE_PATTERNS = [
   /\bBearer\s+\S+/i,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   /\b(?:sk|xai)-[A-Za-z0-9._-]{16,}\b|\b(?:ghp|github_pat)_[A-Za-z0-9_]{16,}\b|\bAKIA[A-Z0-9]{16}\b/,
-  /\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|api[_-]?key|access[_-]?key|secret(?:[_-]?access)?[_-]?key|token|private[_-]?key|database[_-]?url|connection[_-]?string|auth(?:orization)?)\s*[:=]\s*[^\s,;]+/i,
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
   /\bMII[A-Za-z0-9+/]{40,}={0,2}(?:\r?\n|$)/,
   /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
@@ -34,6 +33,39 @@ const SENSITIVE_VALUE_PATTERNS = [
   /\b[A-Za-z0-9.-]{1,253}\.(?:local|internal|lan)(?::\d+|\/|$)/i
 ];
 const GENERIC_TOKEN = /^(?=.{32,128}$)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]+$/;
+const CREDENTIAL_ASSIGNMENT = /\b([A-Za-z][A-Za-z0-9_-]{1,80})\s*[:=]\s*[^\s,;]+/g;
+const CREDENTIAL_NAME_SUFFIXES = [
+  "PASSWORD",
+  "PASSWORD_HASH",
+  "PASSWD",
+  "PWD",
+  "CLIENT_SECRET",
+  "CLIENTSECRET",
+  "COOKIE",
+  "COOKIE_HEADER",
+  "SESSION",
+  "SESSION_ID",
+  "SESSIONID",
+  "SESSION_TOKEN",
+  "AUTH",
+  "AUTHORIZATION",
+  "AUTHORIZATION_HEADER",
+  "API_KEY",
+  "APIKEY",
+  "ACCESS_KEY",
+  "SECRET_KEY",
+  "SECRET_ACCESS_KEY",
+  "TOKEN",
+  "ACCESS_TOKEN",
+  "ACCESSTOKEN",
+  "REFRESH_TOKEN",
+  "REFRESHTOKEN",
+  "ID_TOKEN",
+  "BEARER_TOKEN",
+  "PRIVATE_KEY",
+  "DATABASE_URL",
+  "CONNECTION_STRING"
+];
 
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const byteLength = (value) => Buffer.byteLength(JSON.stringify(value) ?? "");
@@ -45,6 +77,14 @@ const canonicalize = (value) => Array.isArray(value)
 const canonicalJson = (value) => JSON.stringify(canonicalize(value));
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const CASE_BY_ID = new Map(CASES.pairs.map((entry) => [entry.pair_id, entry]));
+
+function containsCredentialAssignment(value) {
+  for (const match of value.matchAll(CREDENTIAL_ASSIGNMENT)) {
+    const name = match[1].replaceAll("-", "_").toUpperCase();
+    if (CREDENTIAL_NAME_SUFFIXES.some((suffix) => name === suffix || name.endsWith(`_${suffix}`))) return true;
+  }
+  return false;
+}
 
 function resolveRef(root, reference) {
   if (!reference.startsWith("#/")) throw new Error(`unsupported schema reference: ${reference}`);
@@ -101,7 +141,7 @@ function collectSensitiveErrors(value, path = "$") {
   const errors = [];
   if (typeof value === "string") {
     const tokenLike = GENERIC_TOKEN.test(value) && !/^[a-f0-9]{64}$/.test(value);
-    if (tokenLike || SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value))) errors.push(`${path}: contains forbidden sensitive value shape`);
+    if (tokenLike || containsCredentialAssignment(value) || SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value))) errors.push(`${path}: contains forbidden sensitive value shape`);
     return errors;
   }
   if (Array.isArray(value)) {
@@ -207,7 +247,18 @@ function semanticErrors(input) {
       if (!CASE_BY_ID.has(pairId)) errors.push("$.stop_state.stopped_at_pair: not present in frozen cases fixture");
       if (new Set(stop.unrun_arms).size !== stop.unrun_arms.length) errors.push("$.stop_state.unrun_arms: duplicate unrun arm");
       if (stop.unrun_arms.includes(stop.failed_arm)) errors.push("$.stop_state.unrun_arms: failed arm cannot also be unrun");
-      if (stoppedCase && stop.unrun_arms.includes(`${pairId}:${stoppedCase.arm_order[1]}`) && armName !== stoppedCase.arm_order[0]) errors.push("$.stop_state.failed_arm: unrun second arm requires failure in frozen first arm");
+      if (stoppedCase) {
+        const firstArmName = stoppedCase.arm_order[0];
+        const secondArmName = stoppedCase.arm_order[1];
+        const secondArmId = `${pairId}:${secondArmName}`;
+        if (armName === firstArmName) {
+          if (!stop.unrun_arms.includes(secondArmId)) errors.push("$.stop_state.unrun_arms: failed frozen first arm requires frozen second arm to remain unrun");
+          if (completedPair) errors.push("$.stop_state: failed frozen first arm cannot have a completed matched pair");
+        } else if (armName === secondArmName) {
+          if (!completedPair) errors.push("$.stop_state: failed frozen second arm requires retained terminal first arm and complete matched pair");
+          if (!completedPair?.arms?.[firstArmName]) errors.push("$.stop_state: frozen first arm receipt is not retained");
+        }
+      }
       for (const unrun of stop.unrun_arms) {
         const [unrunPair] = unrun.split(":");
         if (input.pairs?.some((pair) => pair.pair_id === unrunPair)) errors.push("$.stop_state.unrun_arms: completed pair cannot be unrun");
