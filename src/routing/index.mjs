@@ -201,7 +201,7 @@ export function createRoutingEngine({
       if (!model?.selectable) continue;
       const availability = quota.entries.find((entry) => entry.provider === candidate.provider
         && entry.bucket === (candidate.quota_bucket ?? "default"));
-      if (!availability || ["unknown", "available", "probing"].includes(availability.state)) {
+      if (!availability || ["unknown", "available"].includes(availability.state)) {
         return {provider: candidate.provider, model: candidate.model};
       }
     }
@@ -305,6 +305,12 @@ export function createRoutingEngine({
     if (["exhausted", "cooldown"].includes(availability.state)) {
       throw new RoutingError("The selected provider quota is exhausted or cooling down.", {
         code: "provider_quota_exhausted",
+        nextRoute: await nextRoute(decision)
+      });
+    }
+    if (availability.state === "probing") {
+      throw new RoutingError("The selected provider quota bucket is reserved for an internal recovery probe.", {
+        code: "provider_quota_probing",
         nextRoute: await nextRoute(decision)
       });
     }

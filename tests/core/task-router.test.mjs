@@ -163,6 +163,20 @@ test("missing exact bucket telemetry normalizes to eligible unknown without subs
   assert.equal(result.selected.quota_state, "unknown");
 });
 
+test("probing quota is internal recovery state and cannot route ordinary readonly or worker tasks", () => {
+  const router = createTaskRouter({clock});
+  const models = [model("claude-code", "claude-probing", "balanced", "2026-08-09")];
+  const facts = {models, availability: [available("claude-code", "probing")]};
+
+  const readonly = router.resolve(task({operation: "readonly"}), facts);
+  const worker = router.resolve(task({operation: "worker"}), facts);
+
+  assert.equal(readonly.selected, null);
+  assert.equal(readonly.rejections[0].reason, "provider_quota_probing");
+  assert.equal(worker.selected, null);
+  assert.equal(worker.rejections[0].reason, "provider_quota_probing");
+});
+
 test("ten-task starvation selects one suitable read-only exploration lane but never grants write ownership", async () => {
   const ledger = createRoutingEvidenceLedger();
   for (let index = 0; index < 10; index += 1) {
@@ -363,6 +377,42 @@ test("a post-spawn quota failure removes only future routes and never rewrites t
   assert.equal(first.selected.model, "claude-balanced");
   assert.equal(first.decision.selected.model, "claude-balanced");
   assert.equal(next.selected.model, "grok-balanced");
+});
+
+test("route admission rejects a bucket that entered probing after resolution", async () => {
+  const engine = createRoutingEngine({
+    clock,
+    modelAdapters: {
+      "claude-code": {discover: async () => [model("claude-code", "claude-balanced", "balanced", "2026-08-10")]}
+    },
+    quotaAdapters: {
+      "claude-code": {probe: async () => [available("claude-code")]}
+    }
+  });
+  const plan = await engine.resolve(task({invocation_id: "probing-admission"}));
+  const packet = {
+    task_id: "packet-route",
+    task_level: "L2",
+    objective: "Implement the bounded routing task.",
+    environment: {provider: "claude-code", model: "claude-balanced", operation: "readonly"},
+    dispatch: {
+      model_catalog_digest: plan.model_catalog_digest,
+      quota_snapshot_digest: plan.quota_snapshot_digest,
+      route_decision_digest: plan.route_decision_digest
+    }
+  };
+  await engine.record({
+    kind: "provider_availability",
+    provider: "claude-code",
+    bucket: "weekly",
+    state: "probing",
+    observed_at: NOW
+  });
+
+  await assert.rejects(
+    engine.admit({packet, phase: "spawn"}),
+    (error) => error.code === "provider_quota_probing" && error.next_route === null
+  );
 });
 
 test("route outcomes derive model identity from one retained decision and record only once", async () => {
