@@ -165,8 +165,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+        "slot_limit": 1,
+        "slot_digest": "9228b081f979c825ef48292f2ff0402cc828bf559c3bbb862f5b8a439a803ad4"
       }
     },
     "pair-02": {
@@ -249,8 +249,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+        "slot_limit": 1,
+        "slot_digest": "9228b081f979c825ef48292f2ff0402cc828bf559c3bbb862f5b8a439a803ad4"
       }
     },
     "pair-03": {
@@ -333,8 +333,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+        "slot_limit": 1,
+        "slot_digest": "9228b081f979c825ef48292f2ff0402cc828bf559c3bbb862f5b8a439a803ad4"
       }
     },
     "pair-04": {
@@ -411,8 +411,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "dc305a6aa898e6d13d70887df9e24e600a014e20199c596ee4e26c087778dad0"
+        "slot_limit": 1,
+        "slot_digest": "9228b081f979c825ef48292f2ff0402cc828bf559c3bbb862f5b8a439a803ad4"
       }
     },
     "pair-05": {
@@ -486,8 +486,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+        "slot_limit": 1,
+        "slot_digest": "9fbce565f899192cd037ce9dd1a95e6f03e86c4a1a70909dede78f894396581a"
       }
     },
     "pair-06": {
@@ -561,8 +561,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+        "slot_limit": 1,
+        "slot_digest": "9fbce565f899192cd037ce9dd1a95e6f03e86c4a1a70909dede78f894396581a"
       }
     },
     "pair-07": {
@@ -636,8 +636,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+        "slot_limit": 1,
+        "slot_digest": "9fbce565f899192cd037ce9dd1a95e6f03e86c4a1a70909dede78f894396581a"
       }
     },
     "pair-08": {
@@ -711,8 +711,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+        "slot_limit": 1,
+        "slot_digest": "9fbce565f899192cd037ce9dd1a95e6f03e86c4a1a70909dede78f894396581a"
       }
     },
     "pair-09": {
@@ -786,8 +786,8 @@
         "allowed_generated_roots": []
       },
       "verification": {
-        "slot_limit": 2,
-        "slot_digest": "9ff45376a38fb17fdafd5d47e8da125e38620e018efb76fa5e2376d546dd1832"
+        "slot_limit": 1,
+        "slot_digest": "9fbce565f899192cd037ce9dd1a95e6f03e86c4a1a70909dede78f894396581a"
       }
     }
   }

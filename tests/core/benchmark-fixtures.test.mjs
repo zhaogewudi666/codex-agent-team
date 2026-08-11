@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {existsSync, lstatSync, readdirSync, renameSync, symlinkSync, writeFileSync} from "node:fs";
+import {existsSync, lstatSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync} from "node:fs";
 import {cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {basename, join, relative, sep} from "node:path";
@@ -90,8 +90,8 @@ test("the frozen nine-case matrix binds executable repository fixtures without c
     assert.ok(fixture.scoring.criteria.every((criterion) => typeof criterion === "string" && criterion.length > 20));
     assert.equal(fixture.artifacts.noise_floor_bytes, 4096);
     assert.equal(fixture.artifacts.budget_bytes, 1048576);
-    assert.equal(fixture.verification.slot_limit, 2);
-    assert.equal(fixture.verification.slot_digest, digest(stableJson({slot_limit: 2, acceptance: fixture.acceptance})));
+    assert.equal(fixture.verification.slot_limit, 1);
+    assert.equal(fixture.verification.slot_digest, digest(stableJson({slot_limit: 1, acceptance: fixture.acceptance})));
     if (entry.mode === "readonly") {
       assert.deepEqual(fixture.scope.owned, []);
       assert.equal(fixture.acceptance.argv[2], "../submission.json");
@@ -200,20 +200,20 @@ export function renderTaskList(items) {
 test("a validated fixture plan publishes the retained source bytes even if its source changes", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-team-benchmark-plan-"));
   t.after(() => rm(root, {recursive: true, force: true}));
-  const copiedFixtures = join(root, "benchmark");
+  const copiedFixtures = join(root, "tests", "fixtures", "benchmark");
+  const copiedScript = join(root, "scripts", "materialize-benchmark-fixtures.mjs");
   const target = join(root, "target");
+  await mkdir(join(root, "scripts"), {recursive: true});
   await cp(fileURLToPath(fixturesUrl), copiedFixtures, {recursive: true});
+  await cp(fileURLToPath(materializerUrl), copiedScript);
   await mkdir(target);
 
-  const module = await import(materializerUrl);
+  const module = await import(`${pathToFileURL(copiedScript).href}?private-test-copy=1`);
   assert.equal(typeof module.createBenchmarkFixturePlan, "function");
   assert.equal(typeof module.publishBenchmarkFixturePlan, "function");
   const source = join(copiedFixtures, "templates", "pair-01", "repo", "README.md");
   const expectedBytes = await readFile(source);
-  const plan = await module.createBenchmarkFixturePlan({
-    casesUrl: pathToFileURL(join(copiedFixtures, "cases.json")),
-    fixturesUrl: pathToFileURL(`${copiedFixtures}${sep}`)
-  });
+  const plan = await module.createBenchmarkFixturePlan();
   assert.equal(Object.isFrozen(plan), true);
   await writeFile(source, "mutated after validation\n");
 
@@ -221,6 +221,43 @@ test("a validated fixture plan publishes the retained source bytes even if its s
   assert.deepEqual(await readFile(join(target, "pair-01", "repo", "README.md")), expectedBytes);
   const task = JSON.parse(await readFile(join(target, "pair-01", "task.json"), "utf8"));
   assert.equal(task.base_template_digest, digest(stableJson(JSON.parse(await readFile(join(copiedFixtures, "cases.json"), "utf8")).fixtures["pair-01"].fixture.files)));
+});
+
+test("production exports reject source overrides and internally consistent modified cases", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-benchmark-canonical-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const copiedFixtures = join(root, "tests", "fixtures", "benchmark");
+  const copiedScript = join(root, "scripts", "materialize-benchmark-fixtures.mjs");
+  const target = join(root, "target");
+  await mkdir(join(root, "scripts"), {recursive: true});
+  await cp(fileURLToPath(fixturesUrl), copiedFixtures, {recursive: true});
+  await cp(fileURLToPath(materializerUrl), copiedScript);
+  await mkdir(target);
+  const casesPath = join(copiedFixtures, "cases.json");
+  const cases = JSON.parse(await readFile(casesPath, "utf8"));
+  cases.fixtures["pair-01"].objective = `${cases.fixtures["pair-01"].objective} Modified.`;
+  cases.fixtures["pair-01"].objective_digest = digest(cases.fixtures["pair-01"].objective);
+  await writeFile(casesPath, `${JSON.stringify(cases, null, 2)}\n`);
+  const override = {
+    casesUrl: pathToFileURL(casesPath),
+    fixturesUrl: pathToFileURL(`${copiedFixtures}${sep}`)
+  };
+  const module = await import(materializerUrl);
+
+  await assert.rejects(
+    module.createBenchmarkFixturePlan(override),
+    (error) => error?.code === "canonical_source_override_forbidden"
+  );
+  await assert.rejects(
+    module.materializeBenchmarkFixtures(target, override),
+    (error) => error?.code === "canonical_source_override_forbidden"
+  );
+  const modifiedModule = await import(`${pathToFileURL(copiedScript).href}?modified-cases=1`);
+  await assert.rejects(
+    modifiedModule.createBenchmarkFixturePlan(),
+    (error) => error?.code === "canonical_cases_digest_mismatch"
+  );
+  assert.deepEqual(await readdir(target), []);
 });
 
 test("a mid-write cancellation leaves the caller target empty and removes only owned staging", async (t) => {
@@ -254,9 +291,9 @@ test("an injected mid-write filesystem failure is sanitized and leaves no partia
   const signal = {
     get aborted() {
       checks += 1;
-      if (!injected && checks === 8) {
-        const stagingName = readdirSync(root).find((name) => name.startsWith(`.${basename(target)}.benchmark-stage-`));
-        const collision = join(root, stagingName, "pair-02", "repo", "api-contract.json");
+      const runName = readdirSync(root).find((name) => name.startsWith(`.${basename(target)}.benchmark-run-`));
+      if (!injected && runName && existsSync(join(root, runName, "stage", "pair-02", "repo", "acceptance.mjs"))) {
+        const collision = join(root, runName, "stage", "pair-02", "repo", "api-contract.json");
         writeFileSync(collision, "injected collision\n", {flag: "wx"});
         injected = true;
       }
@@ -273,6 +310,42 @@ test("an injected mid-write filesystem failure is sanitized and leaves no partia
   assert.deepEqual(await readdir(root), ["target"]);
 });
 
+test("a stage-root inode swap stops before writing the replacement and leaves owned quarantine visible", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agent-team-benchmark-stage-swap-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const target = join(root, "target");
+  await mkdir(target);
+  const module = await import(materializerUrl);
+  const plan = await module.createBenchmarkFixturePlan();
+  let swapped = false;
+  let runName;
+  const signal = {
+    get aborted() {
+      runName ??= readdirSync(root).find((name) => name.startsWith(`.${basename(target)}.benchmark-run-`));
+      if (!swapped && runName) {
+        const stage = join(root, runName, "stage");
+        if (existsSync(join(stage, "pair-01", "repo", "README.md"))) {
+          renameSync(stage, join(root, runName, "owned-stage-quarantine"));
+          mkdirSync(stage, {mode: 0o700});
+          writeFileSync(join(stage, "replacement-marker.txt"), "replacement must not be touched\n");
+          swapped = true;
+        }
+      }
+      return false;
+    }
+  };
+
+  await assert.rejects(
+    module.publishBenchmarkFixturePlan(plan, target, {signal}),
+    (error) => error?.code === "staging_identity_changed" && error.message === "staging_identity_changed"
+  );
+  assert.equal(swapped, true);
+  assert.deepEqual(await readdir(target), []);
+  assert.deepEqual(await readdir(join(root, runName, "stage")), ["replacement-marker.txt"]);
+  assert.equal(existsSync(join(root, runName, "owned-stage-quarantine", "pair-01", "repo", "README.md")), true);
+  assert.deepEqual((await readdir(join(root, runName))).sort(), ["owned-stage-quarantine", "stage"]);
+});
+
 test("target replacement before publish is rejected without following the inserted symlink", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-team-benchmark-replace-"));
   t.after(() => rm(root, {recursive: true, force: true}));
@@ -287,9 +360,9 @@ test("target replacement before publish is rejected without following the insert
   let stagingMode = null;
   const signal = {
     get aborted() {
-      const stagingName = readdirSync(root).find((name) => name.startsWith(`.${basename(target)}.benchmark-stage-`));
-      if (!replaced && stagingName && existsSync(join(root, stagingName, "materialization.json"))) {
-        stagingMode = lstatSync(join(root, stagingName)).mode & 0o777;
+      const runName = readdirSync(root).find((name) => name.startsWith(`.${basename(target)}.benchmark-run-`));
+      if (!replaced && runName && existsSync(join(root, runName, "stage", "materialization.json"))) {
+        stagingMode = lstatSync(join(root, runName, "stage")).mode & 0o777;
         renameSync(target, original);
         symlinkSync(decoy, target, process.platform === "win32" ? "junction" : "dir");
         replaced = true;
@@ -307,7 +380,7 @@ test("target replacement before publish is rejected without following the insert
   assert.equal(lstatSync(target).isSymbolicLink(), true);
   assert.equal(await readFile(join(decoy, "marker.txt"), "utf8"), "must remain untouched\n");
   assert.deepEqual(await readdir(original), []);
-  assert.equal((await readdir(root)).some((name) => name.includes("benchmark-stage-")), false);
+  assert.equal((await readdir(root)).some((name) => name.includes("benchmark-run-")), false);
 });
 
 test("concurrent materializers publish exactly one complete tree and leave no staging directories", async (t) => {
@@ -322,7 +395,7 @@ test("concurrent materializers publish exactly one complete tree and leave no st
   ]);
   assert.equal([first, second].filter(({status}) => status === "fulfilled").length, 1);
   assert.equal([first, second].filter(({status}) => status === "rejected").length, 1);
-  assert.equal((await readdir(root)).some((name) => name.includes("benchmark-stage-")), false);
+  assert.equal((await readdir(root)).some((name) => name.includes("benchmark-run-")), false);
   const receipt = JSON.parse(await readFile(join(target, "materialization.json"), "utf8"));
   assert.equal(receipt.pairs.length, 9);
   assert.equal((await snapshotTree(target)).filter(({path}) => /pair-[0-9]{2}\/task\.json$/.test(path)).length, 9);
@@ -363,6 +436,81 @@ test("the materializer refuses non-empty, missing, and symbolic-link targets wit
 test("the package exposes one explicit fixture-materialization command", async () => {
   const packageJson = JSON.parse(await readFile(packageUrl, "utf8"));
   assert.equal(packageJson.scripts["benchmark:fixtures"], "node scripts/materialize-benchmark-fixtures.mjs");
+});
+
+test("single-slot admission serializes heavy work, charges queue wait to an immutable deadline, and always accepts", async () => {
+  const module = await import(materializerUrl);
+  assert.equal(typeof module.createVerificationSlotAdmission, "function");
+  assert.throws(
+    () => module.createVerificationSlotAdmission(2),
+    (error) => error?.code === "verification_slot_limit_invalid"
+  );
+  const admission = module.createVerificationSlotAdmission(1);
+  let active = 0;
+  let observed = 0;
+  let releaseFirst;
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => { markFirstStarted = resolve; });
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const accepted = [];
+  const heavy = (id, gate) => async (context) => {
+    active += 1;
+    observed = Math.max(observed, active);
+    if (id === "first") markFirstStarted();
+    try {
+      if (gate) await gate;
+      return id;
+    } finally {
+      active -= 1;
+    }
+  };
+  const accept = (id) => async (context) => {
+    accepted.push({id, deadline_ms: context.deadline_ms, heavy_state: context.heavy_state});
+    return `${id}-accepted`;
+  };
+
+  const first = admission.run({deadline_ms: Date.now() + 5_000, heavy: heavy("first", firstGate), acceptance: accept("first")});
+  await firstStarted;
+  const secondRequestedAt = Date.now();
+  const secondDeadline = secondRequestedAt + 5_000;
+  let secondContext;
+  const second = admission.run({
+    deadline_ms: secondDeadline,
+    heavy: async (context) => {
+      secondContext = context;
+      return heavy("second")(context);
+    },
+    acceptance: accept("second")
+  });
+  let expiredHeavyRan = false;
+  let firstReleased = false;
+  let expiredAcceptedBeforeRelease = false;
+  const expiredDeadline = Date.now() + 15;
+  const expiredPromise = admission.run({
+    deadline_ms: expiredDeadline,
+    heavy: async () => { expiredHeavyRan = true; },
+    acceptance: async (context) => {
+      expiredAcceptedBeforeRelease = !firstReleased;
+      return accept("expired")(context);
+    }
+  });
+  setTimeout(() => {
+    firstReleased = true;
+    releaseFirst();
+  }, 35);
+  const expired = await expiredPromise;
+  const [, secondReceipt] = await Promise.all([first, second]);
+
+  assert.equal(observed, 1);
+  assert.equal(secondReceipt.deadline_ms, secondDeadline);
+  assert.equal(secondContext.deadline_ms, secondDeadline);
+  assert.ok(secondReceipt.waited_ms >= 25);
+  assert.ok(secondContext.remaining_ms <= secondDeadline - secondRequestedAt - 25);
+  assert.deepEqual(accepted.map(({id}) => id), ["expired", "first", "second"]);
+  assert.equal(expiredHeavyRan, false);
+  assert.equal(expiredAcceptedBeforeRelease, true);
+  assert.equal(expired.deadline_ms, expiredDeadline);
+  assert.equal(expired.heavy_state, "deadline_expired");
 });
 
 test("readonly cases accept bounded evidence submissions while writer bases remain failing tasks", async (t) => {
