@@ -10,6 +10,7 @@
 
 import { spawn as spawnChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import {performance} from "node:perf_hooks";
 
 import {
   DEFAULT_CLI_PATH,
@@ -47,6 +48,11 @@ const ROUTE_CAPABILITIES = Object.freeze({
 });
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const defaultClock = Object.freeze({
+  now: () => performance.now(),
+  setTimeout: (callback, delay) => setTimeout(callback, delay),
+  clearTimeout: (timer) => clearTimeout(timer)
+});
 
 /**
  * A C0 or C1 control code other than tab, line feed, and carriage return.
@@ -95,6 +101,12 @@ export function createClaudeProvider(options = {}) {
   const worktreeObserverFactory = typeof options.worktreeObserverFactory === "function"
     ? options.worktreeObserverFactory
     : createWorktreeObserver;
+  const clock = options.clock
+    && typeof options.clock.now === "function"
+    && typeof options.clock.setTimeout === "function"
+    && typeof options.clock.clearTimeout === "function"
+      ? options.clock
+      : defaultClock;
 
   /** @type {Map<string, ClaudeSession>} */
   const sessions = new Map();
@@ -227,7 +239,7 @@ export function createClaudeProvider(options = {}) {
         }
         settled = true;
         if (timer !== null) {
-          clearTimeout(timer);
+          clock.clearTimeout(timer);
         }
         resolveOutcome(value);
       };
@@ -243,7 +255,7 @@ export function createClaudeProvider(options = {}) {
       child.on?.("exit", (code) => finish({ kind: "exit", code, stdout }));
       child.on?.("close", (code) => finish({ kind: "exit", code, stdout }));
 
-      timer = setTimeout(() => {
+      timer = clock.setTimeout(() => {
         try {
           child.kill?.("SIGKILL");
         } catch {
@@ -322,10 +334,10 @@ export function createClaudeProvider(options = {}) {
         operation: "readonly",
         packet: buildNativeCanaryPacket({cwd: nativeCanaryCwd, model: canaryModel, timeoutSeconds: nativeTimeoutSeconds})
       });
-      const deadline = Date.now() + nativeTimeoutSeconds * 1000;
+      const deadline = clock.now() + nativeTimeoutSeconds * 1000;
       let snapshot = started;
-      while (!snapshot.terminal && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
+      while (!snapshot.terminal && clock.now() < deadline) {
+        await new Promise((resolve) => clock.setTimeout(resolve, 25));
         snapshot = await poll({session_id: started.session_id});
       }
       if (!snapshot.terminal) {
@@ -533,7 +545,8 @@ export function createClaudeProvider(options = {}) {
       continuation: plan.packet.budget?.continuation ?? "poll",
       maxWaitSeconds: runtimeLimits.max_wait_seconds,
       responseLimitBytes: runtimeLimits.response_bytes_max,
-      turnPolicy
+      turnPolicy,
+      clock
     });
 
     sessions.set(session.id, session);
@@ -574,6 +587,17 @@ export function createClaudeProvider(options = {}) {
    * turn opened, and the snapshot returns without waiting for the reply.
    */
   async function send(request) {
+    if (shuttingDown) {
+      throw providerError({
+        errorClass: "capability",
+        operation: null,
+        method: "send",
+        providerErrorCode: "adapter_shutdown",
+        safeParameterKeys: ["sessionId"],
+        remediation: REMEDIATION.adapter_shutdown,
+        message: "This provider adapter is shutting down and accepts no further turns."
+      });
+    }
     const session = requireSession(request, "send");
     const refuse = ({errorClass, providerErrorCode, remediation, message}) =>
       providerError({
@@ -644,7 +668,7 @@ export function createClaudeProvider(options = {}) {
       });
     }
 
-    session.beginTurn(message);
+    if (!session.beginTurn(message)) return session.poll();
     return session.snapshot();
   }
 
@@ -662,17 +686,21 @@ export function createClaudeProvider(options = {}) {
     if (request === null) {
       shuttingDown = true;
       let firstFailure = null;
-      for (const session of sessions.values()) {
+      for (const session of [...sessions.values()]) {
         try {
-          if (!session.terminal) await session.cancel();
-          session.release();
+          if (!session.terminal) await session.shutdown();
         } catch (error) {
           firstFailure ??= error;
         } finally {
+          try {
+            session.release();
+          } catch (error) {
+            firstFailure ??= error;
+          }
+          sessions.delete(session.id);
           released.add(session.id);
         }
       }
-      sessions.clear();
       if (firstFailure !== null) throw firstFailure;
       return {closed: true};
     }

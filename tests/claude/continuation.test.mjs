@@ -66,14 +66,34 @@ function exitOnStdinEnd(child) {
   return child;
 }
 
-/** Freezes the clock past the immutable spawn-time deadline. */
-function expireDeadline(t) {
-  const realNow = Date.now;
-  const frozen = realNow() + 10 * 60 * 1000;
-  Date.now = () => frozen;
-  t.after(() => {
-    Date.now = realNow;
-  });
+function createManualClock() {
+  let now = 0;
+  let sequence = 0;
+  const timers = new Map();
+  const clock = {
+    now: () => now,
+    setTimeout(callback, delay) {
+      sequence += 1;
+      const handle = {id: sequence, unref() {}};
+      timers.set(handle, {callback, due: now + Math.max(0, Number(delay) || 0), sequence});
+      return handle;
+    },
+    clearTimeout(handle) {
+      timers.delete(handle);
+    },
+    advance(milliseconds) {
+      now += milliseconds;
+      while (true) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.due <= now)
+          .sort((left, right) => left[1].due - right[1].due || left[1].sequence - right[1].sequence)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        due[1].callback();
+      }
+    }
+  };
+  return clock;
 }
 
 const startCollaborative = (t, options = {}) =>
@@ -295,9 +315,10 @@ test("exhausting the turn budget terminalizes the session exactly once", async (
 
 test("idle awaiting-input reaches the immutable deadline and finalizes once", async (t) => {
   const calls = [];
+  const clock = createManualClock();
   const {provider, spawned, child, packet} = await startCollaborative(t, {
     operation: "worker",
-    providerOptions: {worktreeObserverFactory: observerDouble(calls)}
+    providerOptions: {worktreeObserverFactory: observerDouble(calls), clock}
   });
   await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
 
@@ -306,7 +327,7 @@ test("idle awaiting-input reaches the immutable deadline and finalizes once", as
   assert.equal(boundary.accepted, false);
   assert.deepEqual(calls, ["baseline"]);
 
-  expireDeadline(t);
+  clock.advance(COLLABORATIVE.timeoutSeconds * 1000);
   const expired = await provider.poll({session_id: spawned.session_id});
   assert.equal(expired.status, "failed");
   assert.equal(expired.terminal, true);
@@ -395,14 +416,15 @@ test("close during active work is refused without cancelling the session", async
 
 test("the immutable deadline wins when it expires before close is accepted", async (t) => {
   const calls = [];
+  const clock = createManualClock();
   const {provider, spawned, child, packet} = await startCollaborative(t, {
     operation: "worker",
-    providerOptions: {worktreeObserverFactory: observerDouble(calls)}
+    providerOptions: {worktreeObserverFactory: observerDouble(calls), clock}
   });
   await child.emitEvent(streamEvents.resultSuccess({result: "implemented"}));
   await provider.poll({session_id: spawned.session_id});
 
-  expireDeadline(t);
+  clock.advance(COLLABORATIVE.timeoutSeconds * 1000);
   const closed = await provider.close({session_id: spawned.session_id});
 
   assert.equal(closed.status, "failed", "budget_timeout wins the terminalization race");
@@ -428,7 +450,12 @@ test("adapter-wide shutdown cancels every retained non-terminal session", async 
 
   const [starting, waitingPermission, awaitingInput] = started;
   for (const entry of [waitingPermission, awaitingInput]) {
-    await entry.child.emitEvent(streamEvents.init({model: CLAUDE_MODEL, cwd: workspace.main, agents: ["bounded-reader"]}));
+    await entry.child.emitEvent(streamEvents.init({
+      model: CLAUDE_MODEL,
+      cwd: workspace.main,
+      tools: toolNames(entry.child.launch.args, "--tools"),
+      agents: ["bounded-reader"]
+    }));
   }
   const allowedTool = (toolNames(cli.argsOf(), "--allowedTools")[0] ?? "Read").replace(/\(.*$/, "");
   await waitingPermission.child.emitEvent(streamEvents.permissionRequest({
@@ -441,7 +468,14 @@ test("adapter-wide shutdown cancels every retained non-terminal session", async 
   assert.equal((await provider.poll({session_id: waitingPermission.snapshot.session_id})).status, "waiting_permission");
   assert.equal((await provider.poll({session_id: awaitingInput.snapshot.session_id})).continuable, true);
 
-  assert.deepEqual(await provider.close(), {closed: true});
+  const shutdown = provider.close();
+  const duringShutdown = await rejectsWith(
+    provider.send({session_id: awaitingInput.snapshot.session_id, message: "must not enter a closing adapter"}),
+    "capability",
+    "send after adapter-wide close begins"
+  );
+  assert.equal(duringShutdown.payload.provider_error_code, "adapter_shutdown");
+  assert.deepEqual(await shutdown, {closed: true});
 
   for (const entry of started) {
     assert.equal(entry.child.killed, true, "shutdown stops every retained child");
@@ -506,7 +540,7 @@ test("malformed stream-json on a later turn terminalizes the whole session", asy
 });
 
 test("a later init event is re-attested against the first native identity", async (t) => {
-  const {provider, spawned, child, workspace} = await startCollaborative(t);
+  const {provider, spawned, child, workspace, cli} = await startCollaborative(t);
   await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
   await provider.send({session_id: spawned.session_id, message: "second"});
 
@@ -514,6 +548,7 @@ test("a later init event is re-attested against the first native identity", asyn
     sessionId: "claude-session-2",
     model: CLAUDE_MODEL,
     cwd: workspace.main,
+    tools: toolNames(cli.argsOf(), "--tools"),
     agents: ["bounded-reader"]
   }));
   await flush();
@@ -525,13 +560,14 @@ test("a later init event is re-attested against the first native identity", asyn
 });
 
 test("a matching later init event keeps the collaborative session usable", async (t) => {
-  const {provider, spawned, child, workspace} = await startCollaborative(t);
+  const {provider, spawned, child, workspace, cli} = await startCollaborative(t);
   await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
   await provider.send({session_id: spawned.session_id, message: "second"});
 
   await child.emitEvent(streamEvents.init({
     model: CLAUDE_MODEL,
     cwd: workspace.main,
+    tools: toolNames(cli.argsOf(), "--tools"),
     agents: ["bounded-reader"]
   }));
   await child.emitEvent(streamEvents.resultSuccess({result: "answer two"}));
@@ -541,4 +577,113 @@ test("a matching later init event keeps the collaborative session usable", async
   assert.equal(boundary.continuable, true);
   assert.equal(boundary.turn.index, 2);
   assert.equal(boundary.response, "answer two");
+});
+
+test("close owns the terminal outcome when cancel arrives after graceful close starts", async (t) => {
+  const {provider, spawned, child} = await startCollaborative(t);
+  exitOnStdinEnd(child);
+  await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+
+  const closing = provider.close({session_id: spawned.session_id});
+  const cancelling = provider.cancel({session_id: spawned.session_id});
+  const [closed, cancelled] = await Promise.all([closing, cancelling]);
+
+  assert.equal(closed.status, "completed");
+  assert.equal(cancelled.status, "completed", "the losing cancel observes the close winner");
+  assert.equal(cancelled.accepted, true);
+});
+
+test("close owns the terminal outcome when adapter shutdown arrives second", async (t) => {
+  const {provider, spawned, child} = await startCollaborative(t);
+  exitOnStdinEnd(child);
+  await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+
+  const closing = provider.close({session_id: spawned.session_id});
+  const shutdown = provider.close();
+  const [closed, adapterClosed] = await Promise.all([closing, shutdown]);
+
+  assert.equal(closed.status, "completed");
+  assert.equal(closed.accepted, true, "the losing shutdown cannot overwrite the close winner");
+  assert.deepEqual(adapterClosed, {closed: true});
+});
+
+test("destroyed or ended stdin removes native continuation proof without consuming a turn", async (t) => {
+  for (const state of ["destroyed", "writableEnded"]) {
+    await t.test(state, async (t) => {
+      const {provider, spawned, child} = await startCollaborative(t);
+      await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+      if (state === "destroyed") child.stdin.destroy();
+      else child.stdin.end();
+      await flush();
+
+      const boundary = await provider.poll({session_id: spawned.session_id});
+      assert.equal(boundary.continuable, false);
+      const error = await rejectsWith(
+        provider.send({session_id: spawned.session_id, message: "second"}),
+        "capability",
+        `send with ${state} stdin`
+      );
+      assert.equal(error.payload.provider_error_code, "continuation_unavailable");
+      assert.equal((await provider.poll({session_id: spawned.session_id})).turn.index, 1);
+    });
+  }
+});
+
+test("an asynchronous stdin transport error terminalizes the active turn", async (t) => {
+  const {provider, spawned, child} = await startCollaborative(t);
+  await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+  await provider.send({session_id: spawned.session_id, message: "second"});
+
+  child.stdin.emit("error", Object.assign(new Error("write EPIPE"), {code: "EPIPE"}));
+  await flush();
+
+  const failed = await provider.poll({session_id: spawned.session_id});
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.class, "protocol");
+  assert.equal(failed.error.provider_error_code, "stdin_transport_error");
+  assert.equal(failed.turn.state, "final");
+});
+
+test("duplicate result and output outside an open turn fail the protocol", async (t) => {
+  for (const [label, emit] of [
+    ["duplicate result", (child) => child.emitEvent(streamEvents.resultSuccess({result: "duplicate"}))],
+    ["assistant output", (child) => child.emitEvent(streamEvents.assistant({text: "late output"}))],
+    ["control request", (child) => child.emitEvent(streamEvents.permissionRequest())]
+  ]) {
+    await t.test(label, async (t) => {
+      const {provider, spawned, child} = await startCollaborative(t);
+      await child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+      await emit(child);
+      const failed = await provider.poll({session_id: spawned.session_id});
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.error.class, "protocol");
+      assert.equal(failed.error.provider_error_code, "event_outside_active_turn");
+      assert.equal(failed.turn.state, "final");
+    });
+  }
+});
+
+test("monotonic deadline ignores wall-clock jumps and has deterministic winner ordering", async (t) => {
+  const realDateNow = Date.now;
+  t.after(() => { Date.now = realDateNow; });
+
+  const wallJumpClock = createManualClock();
+  const first = await startCollaborative(t, {providerOptions: {clock: wallJumpClock}});
+  await first.child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+  Date.now = () => realDateNow() + 24 * 60 * 60 * 1000;
+  const unaffected = await first.provider.poll({session_id: first.spawned.session_id});
+  assert.equal(unaffected.status, "running", "wall-clock jumps do not expire a monotonic deadline");
+
+  const closing = first.provider.close({session_id: first.spawned.session_id});
+  wallJumpClock.advance(COLLABORATIVE.timeoutSeconds * 1000);
+  const closeFirst = await closing;
+  assert.equal(closeFirst.status, "completed", "close claimed before the deadline timer");
+
+  const deadlineFirstClock = createManualClock();
+  const second = await startCollaborative(t, {providerOptions: {clock: deadlineFirstClock}});
+  await second.child.emitEvent(streamEvents.resultSuccess({result: "answer one"}));
+  deadlineFirstClock.advance(COLLABORATIVE.timeoutSeconds * 1000);
+  const deadlineFirst = await second.provider.close({session_id: second.spawned.session_id});
+  assert.equal(deadlineFirst.status, "failed");
+  assert.equal(deadlineFirst.error.failure_reason, "budget_timeout");
 });

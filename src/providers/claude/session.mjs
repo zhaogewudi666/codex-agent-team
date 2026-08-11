@@ -102,8 +102,11 @@ export class ClaudeSession {
   #concluding = false;
   #nativeSessionId = null;
   #identityAttested = false;
+  #terminalWaiters = new Set();
+  #clock;
+  #released = false;
 
-  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, requiredMcpServerNames = [], killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024, turnPolicy = null }) {
+  constructor({ id, operation, attestation, allowedTools, child, timeoutSeconds, worktree, ownedPaths, requiredAgentName, requiredMcpServerNames = [], killGraceMs, observer = null, packetDigest = null, continuation = "poll", maxWaitSeconds = 30, responseLimitBytes = 64 * 1024, turnPolicy = null, clock }) {
     this.id = id;
     this.operation = operation;
     this.attestation = Object.freeze({ ...attestation });
@@ -143,10 +146,12 @@ export class ClaudeSession {
     this.#requiredAgentName = requiredAgentName;
     this.#requiredMcpServerNames = new Set(requiredMcpServerNames);
     this.#observer = observer;
+    this.#clock = clock;
     this.#core = createSessionCore({
       id,
       budgetMs: Math.max(0, Number(timeoutSeconds) || 0) * 1000,
-      maxWaitMs: Math.max(0, Number(maxWaitSeconds) || 0) * 1000
+      maxWaitMs: Math.max(0, Number(maxWaitSeconds) || 0) * 1000,
+      clock
     });
     this.#packetDigest = packetDigest;
     this.#continuation = continuation;
@@ -173,7 +178,7 @@ export class ClaudeSession {
    * is attested and the same child still owns an open stdin.
    */
   get nativeContinuationProven() {
-    return this.#identityAttested && !this.#exitHandled && !this.#stdinClosed;
+    return this.#identityAttested && !this.#exitHandled && this.#stdinReady();
   }
 
   /**
@@ -258,6 +263,10 @@ export class ClaudeSession {
    * callers can never both observe an idle boundary and both write.
    */
   beginTurn(text) {
+    if (!this.#stdinReady()) {
+      this.#failStdinTransport("stdin_unavailable");
+      return false;
+    }
     const message = String(text ?? "");
     this.#turnIndex += 1;
     this.#turnState = "open";
@@ -271,7 +280,7 @@ export class ClaudeSession {
         turns_remaining: this.#turnsRemaining()
       });
     }
-    this.#writeStdin(buildUserMessage(message));
+    return this.#writeStdin(buildUserMessage(message));
   }
 
   /**
@@ -282,10 +291,8 @@ export class ClaudeSession {
    */
   enforceDeadline() {
     if (this.terminal || this.#concluding) return false;
-    if (Date.now() < this.#deadlineAt) return false;
-    if (!this.#claimTerminalization("deadline")) return false;
-    this.#failBudgetTimeout();
-    return true;
+    if (this.#clock.now() < this.#deadlineAt) return false;
+    return this.#failBudgetTimeout();
   }
 
   /**
@@ -295,8 +302,9 @@ export class ClaudeSession {
    */
   async closeGracefully() {
     if (this.terminal || this.enforceDeadline() || !this.#claimTerminalization("close")) {
+      await this.#waitForTerminalization();
       await this.#settleObservation();
-      return;
+      return false;
     }
     this.#concluding = true;
     this.#core.bump("session_concluding", {index: this.#turnIndex});
@@ -312,19 +320,32 @@ export class ClaudeSession {
     this.#stop({ kill: false });
     this.#beginFinalObservation();
     await this.#settleObservation();
+    return true;
   }
 
   /** Idempotent terminal cancellation. */
-  async cancel() {
+  async cancel({owner = "cancel"} = {}) {
     if (this.terminal) {
       await this.#settleObservation();
-      return;
+      return false;
     }
+    if (!this.#claimTerminalization(owner)) {
+      await this.#waitForTerminalization();
+      await this.#settleObservation();
+      return false;
+    }
+    this.accepted = false;
     this.#turnState = "final";
     this.#setProviderStatus(STATUS.CANCELLED);
     this.#stop({ kill: true });
     this.#beginFinalObservation();
     await this.#settleObservation();
+    return true;
+  }
+
+  /** Adapter shutdown is cancellation with a distinct atomic owner. */
+  async shutdown() {
+    return this.cancel({owner: "shutdown"});
   }
 
   /**
@@ -333,7 +354,9 @@ export class ClaudeSession {
    * can never orphan a provider process.
    */
   release() {
+    if (this.#released) return;
     this.#stop({ kill: true });
+    this.#released = true;
     this.#core.release();
   }
 
@@ -346,7 +369,7 @@ export class ClaudeSession {
     child.stdout?.on?.("error", () => {});
     child.stderr?.on?.("data", (chunk) => this.#onDiagnostics(chunk));
     child.stderr?.on?.("error", () => {});
-    child.stdin?.on?.("error", () => {});
+    child.stdin?.on?.("error", (error) => this.#failStdinTransport("stdin_transport_error", error));
 
     child.on?.("error", (error) => this.#onLaunchError(error));
     child.on?.("exit", (code, signal) => this.#onExit(code, signal));
@@ -355,32 +378,32 @@ export class ClaudeSession {
 
   /**
    * The deadline is frozen at spawn. No turn, activity, permission, or
-   * boundary ever extends it, so it is stored as an absolute instant and the
-   * timer is only its wake-up.
+   * boundary ever extends it, so it is stored on the injected monotonic clock
+   * and the timer is only its wake-up.
    */
   #armBudget(timeoutSeconds) {
     if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
       return;
     }
-    this.#deadlineAt = Date.now() + timeoutSeconds * 1000;
-    this.#timer = setTimeout(() => this.enforceDeadline(), timeoutSeconds * 1000);
+    this.#deadlineAt = this.#clock.now() + timeoutSeconds * 1000;
+    this.#timer = this.#clock.setTimeout(() => this.enforceDeadline(), timeoutSeconds * 1000);
     this.#timer.unref?.();
   }
 
   #deadlineRemainingMs() {
-    return this.#deadlineAt === Infinity ? Infinity : this.#deadlineAt - Date.now();
+    return this.#deadlineAt === Infinity ? Infinity : this.#deadlineAt - this.#clock.now();
   }
 
   #clearBudgetTimer() {
     if (this.#timer !== null) {
-      clearTimeout(this.#timer);
+      this.#clock.clearTimeout(this.#timer);
       this.#timer = null;
     }
   }
 
   /**
-   * Close and the absolute deadline share one terminalization gate, so the
-   * loser can never overwrite the winner or rerun finalization.
+   * Every terminal cause shares one gate, so close, deadline, result, cancel,
+   * shutdown, and failure can never overwrite the winner or rerun finalization.
    */
   #claimTerminalization(owner) {
     if (this.#terminalizationOwner !== null) return false;
@@ -388,8 +411,20 @@ export class ClaudeSession {
     return true;
   }
 
+  async #waitForTerminalization() {
+    if (this.terminal) return;
+    await new Promise((resolveWaiter) => {
+      this.#terminalWaiters.add(resolveWaiter);
+      if (this.terminal) {
+        this.#terminalWaiters.delete(resolveWaiter);
+        resolveWaiter();
+      }
+    });
+  }
+
   #failBudgetTimeout() {
-    this.#fail({
+    return this.#fail({
+      terminalOwner: "deadline",
       errorClass: "timeout",
       providerErrorCode: "budget_timeout",
       safeParameterKeys: ["packet.budget.timeout_seconds"],
@@ -414,19 +449,46 @@ export class ClaudeSession {
     };
   }
 
+  #stdinReady() {
+    const stdin = this.#child.stdin;
+    return !this.#stdinClosed
+      && stdin !== null
+      && typeof stdin === "object"
+      && stdin.destroyed !== true
+      && stdin.writableEnded !== true
+      && stdin.writableFinished !== true
+      && stdin.writable !== false;
+  }
+
   #writeStdin(payload) {
-    if (this.#stdinClosed) {
-      return;
+    if (!this.#stdinReady()) {
+      this.#failStdinTransport("stdin_unavailable");
+      return false;
     }
     const stdin = this.#child.stdin;
-    if (!stdin || stdin.destroyed || stdin.writableEnded) {
-      return;
-    }
     try {
       stdin.write(`${JSON.stringify(payload)}\n`);
-    } catch {
-      // A closed pipe is reported through the exit path instead.
+    } catch (error) {
+      this.#failStdinTransport("stdin_transport_error", error);
+      return false;
     }
+    if (!this.#stdinReady()) {
+      this.#failStdinTransport("stdin_unavailable_after_write");
+      return false;
+    }
+    return true;
+  }
+
+  #failStdinTransport(providerErrorCode, error = null) {
+    this.#fail({
+      terminalOwner: "failure",
+      errorClass: "protocol",
+      providerErrorCode,
+      diagnosticText: safeToken(error?.code),
+      safeParameterKeys: ["packet.environment.provider"],
+      remediation: REMEDIATION.malformed_stream,
+      message: "The Claude Code stdin transport could not accept the active stream-json turn."
+    });
   }
 
   #endStdin() {
@@ -447,7 +509,7 @@ export class ClaudeSession {
 
   #stop({ kill }) {
     if (this.#timer !== null) {
-      clearTimeout(this.#timer);
+      this.#clock.clearTimeout(this.#timer);
       this.#timer = null;
     }
     this.#endStdin();
@@ -459,7 +521,7 @@ export class ClaudeSession {
         // The child is already gone.
       }
       if (this.#killTimer === null) {
-        this.#killTimer = setTimeout(() => {
+        this.#killTimer = this.#clock.setTimeout(() => {
           if (this.#exitHandled) return;
           try {
             this.#child.kill?.("SIGKILL");
@@ -487,15 +549,14 @@ export class ClaudeSession {
     return changed;
   }
 
-  #fail(options) {
-    if (this.terminal || this.#concluding) {
-      return;
-    }
+  #fail({terminalOwner = "failure", ...options}) {
+    if (this.terminal || !this.#claimTerminalization(terminalOwner)) return false;
     this.error = buildErrorPayload({ operation: this.operation, method: "spawn", ...options });
     this.#turnState = "final";
     this.#setProviderStatus(STATUS.FAILED);
     this.#stop({ kill: true });
     this.#beginFinalObservation();
+    return true;
   }
 
   /**
@@ -507,6 +568,8 @@ export class ClaudeSession {
     if (this.terminal || this.#concluding) {
       return;
     }
+    const remaining = this.#sendMode ? Math.max(0, this.#turnPolicy.turns_max - this.#turnIndex) : 0;
+    if (remaining === 0 && !this.#claimTerminalization("result")) return;
     this.response = redact(typeof text === "string" ? text : "");
     this.error = null;
     this.verificationEvidence.push({kind: "provider_result", method: "stream-json/result"});
@@ -514,7 +577,6 @@ export class ClaudeSession {
     this.#turnStopReason = stopReason;
     this.#core.bump("response", {available: true});
 
-    const remaining = this.#sendMode ? Math.max(0, this.#turnPolicy.turns_max - this.#turnIndex) : 0;
     if (this.#sendMode) {
       this.#turnState = remaining > 0 ? "awaiting_input" : "final";
       this.#core.bump("turn_completed", {
@@ -541,6 +603,10 @@ export class ClaudeSession {
     this.terminal = [STATUS.COMPLETED, STATUS.FAILED, STATUS.CANCELLED, STATUS.CLOSED].includes(status);
     if (this.terminal) this.#turnState = "final";
     this.#core.bump("status", {status});
+    if (this.terminal) {
+      for (const resolveWaiter of [...this.#terminalWaiters]) resolveWaiter();
+      this.#terminalWaiters.clear();
+    }
     if (this.operation !== "worker" && status === STATUS.COMPLETED) {
       this.accepted = true;
     }
@@ -553,12 +619,12 @@ export class ClaudeSession {
       const finish = (quiescent) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        this.#clock.clearTimeout(timer);
         this.#exitWaiters.delete(onExit);
         resolve(quiescent);
       };
       const onExit = () => finish(true);
-      const timer = setTimeout(() => finish(false), Math.min(60_000, Math.max(2, this.killGraceMs * 2)));
+      const timer = this.#clock.setTimeout(() => finish(false), Math.min(60_000, Math.max(2, this.killGraceMs * 2)));
       this.#exitWaiters.add(onExit);
       // JavaScript run-to-completion prevents an exit callback from
       // interleaving above, but keep the proof robust if registration later
@@ -774,6 +840,13 @@ export class ClaudeSession {
       this.#failProtocol("malformed_stream_json");
       return;
     }
+    if (this.#sendMode && this.#turnState !== "open") {
+      this.#failProtocol(
+        "event_outside_active_turn",
+        "The Claude Code CLI emitted control or output outside an active turn."
+      );
+      return;
+    }
 
     switch (event.type) {
       case "system":
@@ -800,8 +873,8 @@ export class ClaudeSession {
       return;
     }
 
-    const reportedModel = typeof event.model === "string" ? event.model : null;
-    if (reportedModel !== null && reportedModel !== this.attestation.model) {
+    const reportedModel = typeof event.model === "string" && event.model.length > 0 ? event.model : null;
+    if (reportedModel !== this.attestation.model) {
       this.#fail({
         errorClass: "protocol",
         providerErrorCode: "model_identity_mismatch",
@@ -812,15 +885,20 @@ export class ClaudeSession {
       return;
     }
 
-    const reportedServers = Array.isArray(event.mcp_servers) ? event.mcp_servers : [];
-    const reportedServerNames = reportedServers
+    const reportedServers = Array.isArray(event.mcp_servers) ? event.mcp_servers : null;
+    const reportedServerNames = reportedServers === null ? [] : reportedServers
       .map((server) => typeof server === "string" ? server : server?.name)
-      .filter(Boolean);
+      .filter((name) => typeof name === "string" && name.length > 0);
     const unexpectedServers = reportedServerNames.filter((name) => !this.#requiredMcpServerNames.has(name));
     const missingServers = [...this.#requiredMcpServerNames].filter((name) => !reportedServerNames.includes(name));
-    if (unexpectedServers.length > 0 || missingServers.length > 0) {
+    if (
+      reportedServers === null
+      || reportedServerNames.length !== this.#requiredMcpServerNames.size
+      || unexpectedServers.length > 0
+      || missingServers.length > 0
+    ) {
       this.#fail({
-        errorClass: "configuration",
+        errorClass: "protocol",
         providerErrorCode: unexpectedServers.length > 0 ? "inherited_mcp_servers" : "injected_mcp_server_missing",
         safeParameterKeys: ["packet.environment.provider"],
         remediation: REMEDIATION.inherited_mcp,
@@ -834,7 +912,7 @@ export class ClaudeSession {
       : [];
     if (!reportedAgents.includes(this.#requiredAgentName)) {
       this.#fail({
-        errorClass: "configuration",
+        errorClass: "protocol",
         providerErrorCode: "scoped_agent_missing",
         safeParameterKeys: ["packet.environment.operation"],
         remediation: "Use a Claude Code invocation that preserves the explicit packet-bound --agents definition.",
@@ -843,8 +921,8 @@ export class ClaudeSession {
       return;
     }
 
-    const reportedCwd = typeof event.cwd === "string" ? event.cwd : null;
-    if (reportedCwd !== null && resolve(reportedCwd) !== resolve(this.attestation.cwd)) {
+    const reportedCwd = typeof event.cwd === "string" && event.cwd.length > 0 ? event.cwd : null;
+    if (reportedCwd === null || resolve(reportedCwd) !== resolve(this.attestation.cwd)) {
       this.#fail({
         errorClass: "protocol",
         providerErrorCode: "cwd_identity_mismatch",
@@ -858,6 +936,16 @@ export class ClaudeSession {
     // Every repeated init is re-attested against the first native identity, so
     // a later turn can never be served by a silently rebound native session.
     const reportedSessionId = typeof event.session_id === "string" ? event.session_id : null;
+    if (reportedSessionId === null || reportedSessionId.trim().length === 0) {
+      this.#fail({
+        errorClass: "protocol",
+        providerErrorCode: "session_identity_missing",
+        safeParameterKeys: ["packet.environment.provider"],
+        remediation: REMEDIATION.identity_mismatch,
+        message: "The CLI init event did not report a non-empty native session identity."
+      });
+      return;
+    }
     if (this.#nativeSessionId === null) {
       this.#nativeSessionId = reportedSessionId;
     } else if (reportedSessionId !== null && reportedSessionId !== this.#nativeSessionId) {
@@ -867,6 +955,25 @@ export class ClaudeSession {
         safeParameterKeys: ["packet.environment.provider"],
         remediation: REMEDIATION.identity_mismatch,
         message: "The CLI reported a different native session identity after the session was established."
+      });
+      return;
+    }
+
+    const reportedTools = Array.isArray(event.tools)
+      ? event.tools.map((tool) => typeof tool === "string" ? baseToolName(tool) : "").filter(Boolean)
+      : [];
+    const toolSet = new Set(reportedTools);
+    const toolsMatch = Array.isArray(event.tools)
+      && reportedTools.length === this.#allowedTools.size
+      && toolSet.size === this.#allowedTools.size
+      && [...this.#allowedTools].every((tool) => toolSet.has(tool));
+    if (!toolsMatch) {
+      this.#fail({
+        errorClass: "protocol",
+        providerErrorCode: "allowed_tools_identity_mismatch",
+        safeParameterKeys: ["packet.environment.operation"],
+        remediation: REMEDIATION.identity_mismatch,
+        message: "The CLI init event did not report the exact packet-bound allowed tool set."
       });
       return;
     }
@@ -1033,13 +1140,14 @@ export class ClaudeSession {
     for (const waiter of [...this.#exitWaiters]) waiter();
 
     if (this.#killTimer !== null) {
-      clearTimeout(this.#killTimer);
+      this.#clock.clearTimeout(this.#killTimer);
       this.#killTimer = null;
     }
 
     this.#drain();
     this.#clearBudgetTimer();
 
+    if (this.#released) return;
     this.#core.touchActivity({revisionAlreadyAdvanced: false});
 
     // A conclusion in progress owns the terminal outcome; the expected exit it

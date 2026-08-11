@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FakeClaudeCli, flagValue, flush, hasFlag, streamEvents } from "./helpers/fake-claude-cli.mjs";
+import { FakeClaudeCli, flagValue, flush, hasFlag, streamEvents, toolNames } from "./helpers/fake-claude-cli.mjs";
 import {
   assertSnapshot,
   createProviderUnderTest,
@@ -32,6 +32,7 @@ test("spawn probes and attests the exact provider version before starting a sess
   await child.emitEvent(streamEvents.init({
     model: packet.environment.model,
     cwd: workspace.main,
+    tools: toolNames(cli.argsOf(), "--tools"),
     mcpServers: [{name: "repo", status: "connected"}],
     agents: ["bounded-reader"]
   }));
@@ -212,4 +213,56 @@ test("a CLI that drops the packet-bound native agent fails closed", async (t) =>
   const snapshot = await provider.poll({session_id: spawned.session_id});
   await assertSnapshot(snapshot, {status: "failed", terminal: true, continuable: false});
   assert.equal(snapshot.error.provider_error_code, "scoped_agent_missing");
+});
+
+test("every first and repeated init fully re-attests the native identity", async (t) => {
+  const firstInitCases = [
+    ["model", (event) => { delete event.model; }],
+    ["cwd", (event) => { delete event.cwd; }],
+    ["session", (event) => { delete event.session_id; }],
+    ["MCP set", (event) => { delete event.mcp_servers; }],
+    ["required agent", (event) => { delete event.agents; }],
+    ["allowed tools", (event) => { delete event.tools; }]
+  ];
+  for (const [label, mutate] of firstInitCases) {
+    await t.test(`first init missing ${label}`, async (t) => {
+      const {provider, spawned, child, packet, workspace, cli} = await startSession(t, {emitInit: false});
+      const event = streamEvents.init({
+        model: packet.environment.model,
+        cwd: workspace.main,
+        tools: toolNames(cli.argsOf(), "--tools"),
+        agents: ["bounded-reader"]
+      });
+      mutate(event);
+      await child.emitEvent(event);
+      const failed = await provider.poll({session_id: spawned.session_id});
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.error.class, "protocol");
+    });
+  }
+
+  const repeatedInitCases = [
+    ["model", (event) => { event.model = OTHER_MODEL; }],
+    ["cwd", (event) => { event.cwd = process.cwd(); }],
+    ["session", (event) => { event.session_id = "claude-session-drift"; }],
+    ["MCP set", (event) => { event.mcp_servers = [{name: "foreign", status: "connected"}]; }],
+    ["required agent", (event) => { event.agents = ["general-purpose"]; }],
+    ["allowed tools", (event) => { event.tools = [...event.tools, "Bash"]; }]
+  ];
+  for (const [label, mutate] of repeatedInitCases) {
+    await t.test(`repeated init drifts ${label}`, async (t) => {
+      const {provider, spawned, child, packet, workspace, cli} = await startSession(t);
+      const event = streamEvents.init({
+        model: packet.environment.model,
+        cwd: workspace.main,
+        tools: toolNames(cli.argsOf(), "--tools"),
+        agents: ["bounded-reader"]
+      });
+      mutate(event);
+      await child.emitEvent(event);
+      const failed = await provider.poll({session_id: spawned.session_id});
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.error.class, "protocol");
+    });
+  }
 });

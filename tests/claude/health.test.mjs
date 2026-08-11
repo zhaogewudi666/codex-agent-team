@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FakeClaudeCli, flagValue, hasFlag, streamEvents } from "./helpers/fake-claude-cli.mjs";
+import { FakeClaudeCli, flagValue, hasFlag, streamEvents, toolNames } from "./helpers/fake-claude-cli.mjs";
 import { assertSanitizedErrorPayload, createProviderUnderTest } from "./helpers/provider.mjs";
 import { CLAUDE_MODEL } from "./helpers/task-packet.mjs";
 
@@ -95,6 +95,7 @@ test("native health runs a bounded authenticated canary with the exact model and
     await child.emitEvent(streamEvents.init({
       model: flagValue(launch.args, "--model"),
       cwd: launch.cwd,
+      tools: toolNames(launch.args, "--tools"),
       mcpServers: [{name: "repo", status: "connected"}],
       agents: ["bounded-reader"]
     }));
@@ -132,6 +133,7 @@ test("native health accepts a per-call model without mutating provider defaults"
       await child.emitEvent(streamEvents.init({
         model: flagValue(launch.args, "--model"),
         cwd: launch.cwd,
+        tools: toolNames(launch.args, "--tools"),
         mcpServers: [{name: "repo", status: "connected"}],
         agents: ["bounded-reader"]
       }));
@@ -171,6 +173,7 @@ test("native health falls back to environment model when per-call model is absen
       await child.emitEvent(streamEvents.init({
         model: flagValue(launch.args, "--model"),
         cwd: launch.cwd,
+        tools: toolNames(launch.args, "--tools"),
         mcpServers: [{name: "repo", status: "connected"}],
         agents: ["bounded-reader"]
       }));

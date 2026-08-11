@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {FakeClaudeCli, flush, streamEvents} from "./helpers/fake-claude-cli.mjs";
+import {FakeClaudeCli, flush, streamEvents, toolNames} from "./helpers/fake-claude-cli.mjs";
 import {assertSnapshot, createProviderUnderTest, rejectsWith, startSession} from "./helpers/provider.mjs";
 import {buildTaskPacket} from "./helpers/task-packet.mjs";
 import {createRepositoryFixture} from "./helpers/workspace.mjs";
@@ -60,7 +60,7 @@ test("packet validation aggregates failures before launching Claude Code", async
 });
 
 test("revision poll waits for change and returns a compact not-modified result", async (t) => {
-  const {provider, spawned, child, packet, workspace} = await startSession(t, {emitInit: false});
+  const {provider, spawned, child, packet, workspace, cli} = await startSession(t, {emitInit: false});
   await assertSnapshot(spawned, {
     revision: 0,
     provider_status: "starting",
@@ -73,7 +73,12 @@ test("revision poll waits for change and returns a compact not-modified result",
     after_revision: spawned.revision,
     wait_seconds: 1
   });
-  await child.emitEvent(streamEvents.init({model: packet.environment.model, cwd: workspace.main, agents: ["bounded-reader"]}));
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    tools: toolNames(cli.argsOf(), "--tools"),
+    agents: ["bounded-reader"]
+  }));
   const changed = await waiting;
 
   assert.equal(changed.poll_outcome, "changed");
@@ -297,12 +302,15 @@ test("stream-json protocol activity advances last_activity_ms telemetry", async 
 });
 
 test("unknown stream-json activity wakes a long poll after the coalescing window", async (t) => {
-  const {provider, spawned, child} = await startSession(t);
+  let now = 0;
+  const clock = {
+    now: () => now,
+    setTimeout: (callback, delay) => setTimeout(callback, delay),
+    clearTimeout: (timer) => clearTimeout(timer)
+  };
+  const {provider, spawned, child} = await startSession(t, {providerOptions: {clock}});
   const initial = await provider.poll({session_id: spawned.session_id});
-  const realDateNow = Date.now;
-  let now = realDateNow() + 10_001;
-  Date.now = () => now;
-  t.after(() => { Date.now = realDateNow; });
+  now += 10_001;
 
   await child.emitEvent({type: "future_protocol_activity", payload: {phase: "working"}});
   await flush();
@@ -314,7 +322,6 @@ test("unknown stream-json activity wakes a long poll after the coalescing window
 
   assert.equal(changed.poll_outcome, "changed");
   assert.ok(changed.events.some((event) => event.kind === "activity"));
-  now += 1;
 });
 
 test("coalesced activity wakes at most once per 10 seconds without revision changes", async (t) => {

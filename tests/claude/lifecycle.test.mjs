@@ -21,14 +21,19 @@ const PUBLIC_STATUSES = [
 const TERMINAL_STATUSES = ["completed", "failed", "cancelled", "closed"];
 
 test("spawn reports starting before the CLI emits its first protocol event", async (t) => {
-  const { spawned, provider, child, packet, workspace } = await startSession(t, { emitInit: false });
+  const { spawned, provider, child, packet, workspace, cli } = await startSession(t, { emitInit: false });
 
   await assertSnapshot(spawned, { status: "starting", terminal: false, continuable: false });
   assert.ok(spawned.session_id.length > 0, "a provider-local opaque session id is required");
   assert.deepEqual(spawned.changed_paths, []);
   assert.deepEqual(spawned.verification_evidence, []);
 
-  await child.emitEvent(streamEvents.init({ model: packet.environment.model, cwd: workspace.main, agents: ["bounded-reader"] }));
+  await child.emitEvent(streamEvents.init({
+    model: packet.environment.model,
+    cwd: workspace.main,
+    tools: toolNames(cli.argsOf(), "--tools"),
+    agents: ["bounded-reader"]
+  }));
   const running = await provider.poll({ sessionId: spawned.session_id });
   await assertSnapshot(running, { status: "running", terminal: false });
 });

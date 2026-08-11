@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 
-import { FakeClaudeCli, flush, streamEvents } from "./fake-claude-cli.mjs";
+import { FakeClaudeCli, flush, streamEvents, toolNames } from "./fake-claude-cli.mjs";
 import { assertWorkerResult } from "./schema-validator.mjs";
 import { buildTaskPacket, CLAUDE_MODEL } from "./task-packet.mjs";
 import { createRepositoryFixture } from "./workspace.mjs";
@@ -215,6 +215,7 @@ export async function startSession(t, { operation = "readonly", packetOverrides 
       streamEvents.init({
         model: packet.environment.model ?? CLAUDE_MODEL,
         cwd: isWrite ? workspace.linked : workspace.main,
+        tools: toolNames(cli.argsOf(), "--tools"),
         agents: [isWrite ? "bounded-worker" : "bounded-reader"]
       })
     );
