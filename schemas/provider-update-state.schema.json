@@ -6,8 +6,8 @@
   "additionalProperties": false,
   "required": ["provider", "generation", "status", "current_version", "current_identity_digest", "stage", "failure_class"],
   "properties": {
-    "provider": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
-    "generation": {"type": "integer", "minimum": 1},
+    "provider": {"enum": ["claude-code", "grok-build"]},
+    "generation": {"type": "integer", "minimum": 0},
     "status": {
       "enum": ["current", "check_failed", "update_ready", "adapter_update_required", "validating", "active", "rolled_back"]
     },

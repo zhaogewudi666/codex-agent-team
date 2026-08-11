@@ -140,3 +140,10 @@ test("activation stores never return unbounded private fields", async () => {
   assert.equal("executable_path" in state, false);
   assert.equal("output" in state, false);
 });
+
+test("provider update schema accepts public generation zero and canonical provider keys only", async () => {
+  const schema = JSON.parse(await readFile(new URL("../../schemas/provider-update-state.schema.json", import.meta.url), "utf8"));
+  assert.deepEqual(schema.properties.provider.enum, ["claude-code", "grok-build"]);
+  assert.equal(schema.properties.generation.minimum, 0);
+  assert.equal("pattern" in schema.properties.provider, false);
+});

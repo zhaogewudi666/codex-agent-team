@@ -5,6 +5,7 @@ const CHECK_STATUSES = new Set(["current", "update_ready", "adapter_update_requi
 const FAILURE_CLASSES = new Set([
   "provider_check_failed",
   "provider_check_unconfigured",
+  "identity_unproven",
   "provider_busy",
   "external_process_unproven",
   "install_failed",
@@ -166,10 +167,24 @@ function createCore({
     };
   }
 
-  async function writeState(provider, next) {
+  async function writeState(provider, expected, next) {
     assertProviderKey(provider);
-    const current = await store.read(provider);
-    return store.compareAndSwap(provider, current?.generation ?? 0, next);
+    const expectedGeneration = expected?.generation ?? 0;
+    return store.compareAndSwap(provider, expectedGeneration, next);
+  }
+
+  function ephemeralFailure(provider, {stage, failureClass, previous = null}) {
+    return Object.freeze({
+      provider,
+      generation: previous?.generation ?? 0,
+      status: "check_failed",
+      current_version: previous?.current_version ?? null,
+      current_identity_digest: previous?.current_identity_digest ?? null,
+      candidate_version: previous?.candidate_version ?? null,
+      candidate_identity_digest: previous?.candidate_identity_digest ?? null,
+      stage,
+      failure_class: failureClass
+    });
   }
 
   async function recordCheck(provider) {
@@ -181,28 +196,37 @@ function createCore({
       if (error?.code !== "provider_busy") throw error;
       const previous = await store.read(provider);
       if (previous) {
-        return writeState(provider, {
+        return writeState(provider, previous, {
           ...previous,
           status: "check_failed",
           stage: "deferred",
           failure_class: "provider_busy"
         });
       }
-      return Object.freeze({
-        provider,
-        generation: 0,
-        status: "check_failed",
-        current_version: null,
-        current_identity_digest: null,
-        candidate_version: null,
-        candidate_identity_digest: null,
+      return ephemeralFailure(provider, {
         stage: "deferred",
-        failure_class: "provider_busy"
+        failureClass: "provider_busy"
       });
     }
     try {
-      const identity = identityView(await registry.inspect(provider), provider);
       const previous = await store.read(provider);
+      let identity;
+      try {
+        identity = identityView(await registry.inspect(provider), provider);
+      } catch {
+        if (previous) {
+          return writeState(provider, previous, {
+            ...previous,
+            status: "check_failed",
+            stage: "identity_unproven",
+            failure_class: "identity_unproven"
+          });
+        }
+        return ephemeralFailure(provider, {
+          stage: "identity_unproven",
+          failureClass: "identity_unproven"
+        });
+      }
       if (previous?.current_identity_digest
         && (previous.current_identity_digest !== identity.identity_digest
           || previous.current_version !== identity.version)) {
@@ -212,7 +236,7 @@ function createCore({
           identity_digest: previous.current_identity_digest
         };
         expectedIdentities.set(provider, lastProven);
-        return writeState(provider, stateForIdentity(lastProven, {
+        return writeState(provider, previous, stateForIdentity(lastProven, {
           status: "adapter_update_required",
           candidate_version: identity.version,
           candidate_identity_digest: identity.identity_digest,
@@ -226,14 +250,14 @@ function createCore({
         check = await runBoundedCheck({provider, identity: {...identity}, mode: "check_only"});
       } catch (error) {
         const unconfigured = error?.code === "provider_check_unconfigured";
-        return writeState(provider, stateForIdentity(identity, {
+        return writeState(provider, previous, stateForIdentity(identity, {
           status: "check_failed",
           stage: unconfigured ? "checker_unconfigured" : "check_failed",
           failure_class: unconfigured ? "provider_check_unconfigured" : "provider_check_failed"
         }));
       }
       if (!check || !CHECK_STATUSES.has(check.status)) {
-        return writeState(provider, stateForIdentity(identity, {
+        return writeState(provider, previous, stateForIdentity(identity, {
           status: "check_failed",
           stage: "check_failed",
           failure_class: "provider_check_failed"
@@ -246,13 +270,13 @@ function createCore({
         ? check.candidateIdentityDigest
         : null;
       if (check.status === "update_ready" && (candidateVersion === null || candidateDigest === null)) {
-        return writeState(provider, stateForIdentity(identity, {
+        return writeState(provider, previous, stateForIdentity(identity, {
           status: "check_failed",
           stage: "check_failed",
           failure_class: "provider_check_failed"
         }));
       }
-      return writeState(provider, stateForIdentity(identity, {
+      return writeState(provider, previous, stateForIdentity(identity, {
         status: check.status,
         candidate_version: candidateVersion,
         candidate_identity_digest: candidateDigest,
@@ -380,10 +404,11 @@ function createCore({
     let oldIdentity;
     let candidateInstalled = false;
     try {
+      const baseline = await store.read(provider);
       oldIdentity = identityView(await registry.inspect(provider), provider);
       const processState = await simulation.processState({provider});
       if (processState !== "idle") {
-        return writeState(provider, stateForIdentity(oldIdentity, {
+        return writeState(provider, baseline, stateForIdentity(oldIdentity, {
           status: "adapter_update_required",
           stage: "external_process_unproven",
           failure_class: "external_process_unproven"
@@ -393,13 +418,13 @@ function createCore({
       if (prepared?.status !== "update_ready"
         || prepared.candidate_version === null
         || prepared.candidate_identity_digest === null) {
-        return writeState(provider, stateForIdentity(oldIdentity, {
+        return writeState(provider, prepared, stateForIdentity(oldIdentity, {
           status: "adapter_update_required",
           stage: "candidate_unprepared",
           failure_class: "provider_check_failed"
         }));
       }
-      const validating = await writeState(provider, stateForIdentity(oldIdentity, {
+      const validating = await writeState(provider, prepared, stateForIdentity(oldIdentity, {
         status: "validating",
         candidate_version: prepared?.candidate_version ?? null,
         candidate_identity_digest: prepared?.candidate_identity_digest ?? null,
@@ -431,7 +456,7 @@ function createCore({
             failureClass: "activation_failed"
           });
         }
-        const active = await writeState(provider, stateForIdentity(activeIdentity, {
+        const active = await writeState(provider, validating, stateForIdentity(activeIdentity, {
           status: "active",
           stage: "activated",
           failure_class: null
@@ -447,7 +472,7 @@ function createCore({
           await simulation.rollback({provider, expectedIdentity: {...oldIdentity}});
           const restored = identityView(await simulation.inspectRollbackIdentity({provider}), provider);
           if (restored.version !== oldIdentity.version || restored.identity_digest !== oldIdentity.identity_digest) {
-            return writeState(provider, stateForIdentity(oldIdentity, {
+            return writeState(provider, validating, stateForIdentity(oldIdentity, {
               status: "adapter_update_required",
               stage: "rollback_identity_mismatch",
               failure_class: "rollback_identity_mismatch"
@@ -458,7 +483,7 @@ function createCore({
             restoredIdentity: {...restored},
             permit: CANDIDATE_VALIDATION_PERMIT
           });
-          const rolledBack = await writeState(provider, stateForIdentity(restored, {
+          const rolledBack = await writeState(provider, validating, stateForIdentity(restored, {
             status: "rolled_back",
             stage: "rolled_back",
             failure_class: failureClass
@@ -467,7 +492,7 @@ function createCore({
           return rolledBack;
         } catch (rollbackError) {
           if (rollbackError?.code === "generation_conflict") throw rollbackError;
-          return writeState(provider, stateForIdentity(oldIdentity, {
+          return writeState(provider, validating, stateForIdentity(oldIdentity, {
             status: "adapter_update_required",
             stage: "rollback_failed",
             failure_class: "rollback_failed"
@@ -517,6 +542,7 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
   }
   assertProviderKey(providerName);
   const sessionReleases = new Map();
+  const terminalStatuses = new Set(["completed", "failed", "cancelled", "closed"]);
 
   const requireMethod = (name) => {
     if (typeof provider[name] !== "function") {
@@ -534,6 +560,9 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
       if (typeof sessionId !== "string" || sessionId.length === 0) {
         throw coordinatorError("session_identity_unproven", "Provider spawn did not return a session identifier.");
       }
+      if (sessionReleases.has(sessionId)) {
+        throw coordinatorError("duplicate_session", "Provider spawn returned a retained session identifier.");
+      }
       sessionReleases.set(sessionId, release);
       return result;
     } catch (error) {
@@ -546,9 +575,24 @@ export function createProviderGate({providerName, provider, coordinator} = {}) {
     const result = await requireMethod("close")(request);
     const sessionId = request?.sessionId ?? request?.session_id;
     if (typeof sessionId === "string") {
+      const resultSessionId = result?.sessionId ?? result?.session_id;
+      const proven = resultSessionId === sessionId
+        && result?.terminal === true
+        && result?.continuable === false
+        && terminalStatuses.has(result?.status);
+      if (!proven) {
+        throw coordinatorError("session_close_unproven", "Provider close did not prove exact terminal session convergence.");
+      }
       sessionReleases.get(sessionId)?.();
       sessionReleases.delete(sessionId);
     } else {
+      if (result?.closed !== true) {
+        throw coordinatorError("provider_close_unproven", "Provider-wide close did not attest shutdown.");
+      }
+      const inventory = await requireMethod("list")();
+      if (!Array.isArray(inventory?.sessions) || inventory.sessions.length !== 0) {
+        throw coordinatorError("provider_close_unproven", "Provider-wide close retained unproven sessions.");
+      }
       for (const release of sessionReleases.values()) release();
       sessionReleases.clear();
     }
@@ -583,13 +627,16 @@ export function deriveUpdatePlan(states) {
   const providers = {};
   for (const provider of PROVIDER_KEYS) {
     const state = states[provider] ?? null;
-    let action = "none";
+    let action = "run_local_check";
     let reason = "identity_unproven";
     if (state) {
-      reason = state.status;
+      reason = state.failure_class ?? state.status;
       if (state.status === "update_ready") action = "review_update";
+      else if (state.status === "check_failed" && state.failure_class === "provider_check_unconfigured") action = "configure_checker";
+      else if (state.status === "check_failed" && state.failure_class === "identity_unproven") action = "run_local_check";
       else if (state.status === "check_failed") action = "retry_check";
       else if (state.status === "adapter_update_required") action = "block_new_session";
+      else action = "none";
     }
     providers[provider] = Object.freeze({action, reason});
   }

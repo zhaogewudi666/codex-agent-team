@@ -226,8 +226,14 @@ test("session, probe, and update leases are mutually exclusive and terminal sess
     poll: async () => ({sessionId: "s1", status: "completed"}),
     send: async () => ({sessionId: "s1"}),
     cancel: async () => ({sessionId: "s1", status: "cancelled"}),
-    close: async (request) => calls.push(["close", request ?? null]),
-    health: async () => ({healthy: true})
+    close: async (request) => {
+      calls.push(["close", request ?? null]);
+      return request
+        ? {sessionId: "s1", status: "completed", terminal: true, continuable: false}
+        : {closed: true};
+    },
+    health: async () => ({healthy: true}),
+    list: async () => ({sessions: []})
   };
   const gate = createProviderGate({providerName: "claude-code", provider, coordinator});
 
@@ -380,7 +386,7 @@ test("provider gate preserves seven methods and releases a session lease only af
     close: async () => {
       closeAttempts += 1;
       if (closeAttempts === 1) throw new Error("not quiescent");
-      return {closed: true};
+      return {session_id: "session-1", status: "completed", terminal: true, continuable: false};
     },
     health: async () => ({healthy: true}),
     list: async () => [{session_id: "session-1"}]
@@ -394,6 +400,70 @@ test("provider gate preserves seven methods and releases a session lease only af
   await assert.rejects(gate.close({session_id: "session-1"}), /not quiescent/);
   assert.equal(coordinator.activeLeaseCount("claude-code"), 1);
   await gate.close({session_id: "session-1"});
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
+});
+
+test("provider gate retains leases for contradictory close evidence and releases after exact terminal proof", async () => {
+  const coordinator = createUpdateCoordinator({
+    registry: {inspect: async () => ({provider: "claude-code", version: "1", identity_digest: "a".repeat(64)})},
+    store: createMemoryActivationStore(),
+    checkUpdate: async () => ({status: "current"})
+  });
+  let converged = false;
+  const provider = {
+    spawn: async () => ({session_id: "session-1"}),
+    close: async () => converged
+      ? {session_id: "session-1", status: "failed", terminal: true, continuable: false}
+      : {session_id: "session-1", status: "running", terminal: false, continuable: true}
+  };
+  const gate = createProviderGate({providerName: "claude-code", provider, coordinator});
+
+  await gate.spawn({});
+  await assert.rejects(gate.close({session_id: "session-1"}), {code: "session_close_unproven"});
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 1);
+  converged = true;
+  await gate.close({session_id: "session-1"});
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
+});
+
+test("provider-wide close requires an empty retained-session list before releasing leases", async () => {
+  const coordinator = createUpdateCoordinator({
+    registry: {inspect: async () => ({provider: "grok-build", version: "1", identity_digest: "b".repeat(64)})},
+    store: createMemoryActivationStore(),
+    checkUpdate: async () => ({status: "current"})
+  });
+  let listEmpty = false;
+  const provider = {
+    spawn: async () => ({session_id: "session-1"}),
+    close: async () => ({closed: true}),
+    list: async () => ({sessions: listEmpty ? [] : [{session_id: "session-1", status: "running"}]})
+  };
+  const gate = createProviderGate({providerName: "grok-build", provider, coordinator});
+
+  await gate.spawn({});
+  await assert.rejects(gate.close(), {code: "provider_close_unproven"});
+  assert.equal(coordinator.activeLeaseCount("grok-build"), 1);
+  listEmpty = true;
+  await gate.close();
+  assert.equal(coordinator.activeLeaseCount("grok-build"), 0);
+});
+
+test("duplicate provider session identifiers fail closed without replacing the original lease", async () => {
+  const coordinator = createUpdateCoordinator({
+    registry: {inspect: async () => ({provider: "claude-code", version: "1", identity_digest: "a".repeat(64)})},
+    store: createMemoryActivationStore(),
+    checkUpdate: async () => ({status: "current"})
+  });
+  const provider = {
+    spawn: async () => ({session_id: "duplicate"}),
+    close: async () => ({session_id: "duplicate", status: "cancelled", terminal: true, continuable: false})
+  };
+  const gate = createProviderGate({providerName: "claude-code", provider, coordinator});
+
+  await gate.spawn({});
+  await assert.rejects(gate.spawn({}), {code: "duplicate_session"});
+  assert.equal(coordinator.activeLeaseCount("claude-code"), 1);
+  await gate.close({session_id: "duplicate"});
   assert.equal(coordinator.activeLeaseCount("claude-code"), 0);
 });
 
@@ -482,6 +552,39 @@ test("unconfigured checker fails honestly while retaining the proven local ident
   assert.equal(state.current_identity_digest, "c".repeat(64));
 });
 
+test("stale check decisions cannot overwrite a newer update-ready generation", async () => {
+  const store = createMemoryActivationStore();
+  let releaseStaleCheck;
+  const staleCheck = new Promise((resolve) => { releaseStaleCheck = resolve; });
+  const identity = {provider: "claude-code", version: "1.0.0", identity_digest: "a".repeat(64)};
+  const stale = createUpdateCoordinator({
+    registry: {inspect: async () => identity},
+    store,
+    checkUpdate: async () => staleCheck
+  });
+  const fresh = createUpdateCoordinator({
+    registry: {inspect: async () => identity},
+    store,
+    checkUpdate: async () => ({
+      status: "update_ready",
+      candidateVersion: "2.0.0",
+      candidateIdentityDigest: "b".repeat(64)
+    })
+  });
+
+  const staleResult = stale.prepare({invocationId: "stale", providers: ["claude-code"]});
+  await new Promise((resolve) => setImmediate(resolve));
+  const freshState = (await fresh.prepare({invocationId: "fresh", providers: ["claude-code"]}))["claude-code"];
+  assert.equal(freshState.status, "update_ready");
+  releaseStaleCheck({status: "current"});
+  await staleResult;
+
+  const persisted = await store.read("claude-code");
+  assert.equal(persisted.status, "update_ready");
+  assert.equal(persisted.candidate_version, "2.0.0");
+  assert.equal(persisted.generation, freshState.generation);
+});
+
 test("status is read-only and plan is a pure activation-disabled derivation", async () => {
   const store = createMemoryActivationStore();
   await store.compareAndSwap("grok-build", 0, {
@@ -509,8 +612,18 @@ test("status is read-only and plan is a pure activation-disabled derivation", as
   assert.equal(inspections, 0);
   assert.equal(checks, 0);
   assert.equal(first.activation, "disabled");
-  assert.equal(first.providers["claude-code"].action, "none");
+  assert.equal(first.providers["claude-code"].action, "run_local_check");
   assert.equal(first.providers["grok-build"].action, "review_update");
+  const checkerPlan = coordinator.plan({states: {
+    ...states,
+    "claude-code": {
+      provider: "claude-code",
+      status: "check_failed",
+      stage: "checker_unconfigured",
+      failure_class: "provider_check_unconfigured"
+    }
+  }});
+  assert.equal(checkerPlan.providers["claude-code"].action, "configure_checker");
   assert.equal(JSON.stringify(first).includes("argv"), false);
   assert.equal("apply" in first, false);
 });

@@ -4,7 +4,7 @@ import {dirname} from "node:path";
 import process from "node:process";
 import {fileURLToPath, pathToFileURL} from "node:url";
 import {loadBuildInfo} from "../src/shared/build-info.mjs";
-import {createUnavailableUpdatesRuntime} from "../src/updates/cli-runtime.mjs";
+import {createProductionUpdatesRuntime} from "../src/updates/cli-runtime.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -106,7 +106,7 @@ export async function runAgentTeamCli({
   argv = process.argv.slice(2),
   stdout = process.stdout,
   stderr = process.stderr,
-  updatesRuntimeFactory = createUnavailableUpdatesRuntime
+  updatesRuntimeFactory = createProductionUpdatesRuntime
 } = {}) {
   const [command, ...args] = argv;
   if (!command || command === "--help" || command === "-h") {
