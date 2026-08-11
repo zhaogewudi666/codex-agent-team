@@ -1028,6 +1028,25 @@ export class ClaudeSession {
       return;
     }
 
+    const requestedSubagent = typeof request.input === "object" && request.input !== null
+      ? request.input.subagent_type
+      : null;
+    if (SUBAGENT_TOOL_ALIASES.includes(toolName) && requestedSubagent !== this.#requiredAgentName) {
+      this.#respondToPermission(requestId, {
+        behavior: "deny",
+        message: "This subagent is outside the packet-bound agent identity."
+      });
+      this.#fail({
+        errorClass: "permission",
+        providerErrorCode: "unexpected_subagent_identity",
+        safeParameterKeys: ["packet.environment.operation"],
+        remediation: REMEDIATION.permission,
+        message: "The CLI requested a subagent outside the packet-bound agent identity."
+      });
+      this.#core.touchActivity({revisionAlreadyAdvanced: this.#core.revision > revisionBefore});
+      return;
+    }
+
     if (!this.#writeRequestStaysOwned(toolName, request.input)) {
       this.#respondToPermission(requestId, {
         behavior: "deny",

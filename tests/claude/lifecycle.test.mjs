@@ -94,6 +94,36 @@ test("an unexpected permission request fails immediately and stays observable", 
   assert.equal(snapshot.error.class, "permission");
 });
 
+test("subagent permission requests stay bound to the packet agent identity", async (t) => {
+  for (const toolName of ["Task", "Agent"]) {
+    await t.test(`${toolName} rejects a foreign subagent`, async (t) => {
+      const {provider, spawned, child} = await startSession(t);
+
+      await child.emitEvent(streamEvents.permissionRequest({
+        toolName,
+        input: {subagent_type: "general-purpose", prompt: "inspect the repository"}
+      }));
+      await flush();
+
+      const snapshot = await provider.poll({session_id: spawned.session_id});
+      await assertSnapshot(snapshot, {status: "failed", terminal: true, continuable: false});
+      assert.equal(snapshot.error.class, "permission");
+      assert.equal(snapshot.error.provider_error_code, "unexpected_subagent_identity");
+    });
+  }
+
+  await t.test("the exact packet-bound subagent remains allowed", async (t) => {
+    const {provider, spawned, child} = await startSession(t);
+    await child.emitEvent(streamEvents.permissionRequest({
+      toolName: "Task",
+      input: {subagent_type: "bounded-reader", prompt: "inspect the repository"}
+    }));
+
+    const snapshot = await provider.poll({session_id: spawned.session_id});
+    await assertSnapshot(snapshot, {status: "waiting_permission", terminal: false});
+  });
+});
+
 test("a write permission request outside owned paths fails as a path boundary violation", async (t) => {
   const { provider, spawned, child, workspace } = await startSession(t, {operation: "worker"});
 
