@@ -248,29 +248,34 @@ export async function loadCatalogManifest({file, maximumBytes = MAX_CATALOG_BYTE
   }
 }
 
-function isRfc3339DateTime(value) {
-  if (typeof value !== "string") return false;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
-  if (match === null) return false;
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText, , zone] = match;
+function rfc3339Milliseconds(value) {
+  if (typeof value !== "string") return Number.NaN;
+  const match = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/.exec(value);
+  if (match === null) return Number.NaN;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, fraction = "", , zone] = match;
   const year = Number(yearText);
   const month = Number(monthText);
   const day = Number(dayText);
   const hour = Number(hourText);
   const minute = Number(minuteText);
   const second = Number(secondText);
-  if (year < 1 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60) {
+    return Number.NaN;
+  }
   const maximumDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  if (day > maximumDay) return false;
-  if (zone !== "Z") {
+  if (day > maximumDay) return Number.NaN;
+  if (!/[Zz]/.test(zone)) {
     const zoneHour = Number(zone.slice(1, 3));
     const zoneMinute = Number(zone.slice(4, 6));
-    if (zoneHour > 23 || zoneMinute > 59) return false;
+    if (zoneHour > 23 || zoneMinute > 59) return Number.NaN;
   }
-  return Number.isFinite(Date.parse(value));
+  const normalized = `${yearText}-${monthText}-${dayText}T${hourText}:${minuteText}:${second === 60 ? "59" : secondText}${fraction}${zone.toUpperCase()}`;
+  const milliseconds = Date.parse(normalized);
+  return Number.isFinite(milliseconds) ? milliseconds + (second === 60 ? 1_000 : 0) : Number.NaN;
 }
 
-const isoMilliseconds = (value) => isRfc3339DateTime(value) ? Date.parse(value) : Number.NaN;
+const isRfc3339DateTime = (value) => Number.isFinite(rfc3339Milliseconds(value));
+const isoMilliseconds = rfc3339Milliseconds;
 
 function validateCatalogCoverage(catalog, rawCandidates, now) {
   if (catalog === null || typeof catalog !== "object" || Array.isArray(catalog)
@@ -408,45 +413,117 @@ function attestationMatches(attestation, {detail, model, buildIdentity, provider
     && attestation.injected_mcp_servers[0] === "repo";
 }
 
-const PUBLIC_FAILURE_CLASSES = new Set([
-  "authentication", "budget", "protocol", "transport", "provider", "permission", "timeout",
-  "configuration", "capability", "path_boundary", "stale_activation", "cancelled"
-]);
-const PUBLIC_FAILURE_REASONS = new Set([
-  "authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout",
-  "transport", "protocol", "permission", "provider_unknown", "timeout", "configuration", "capability",
-  "path_boundary", "stale_activation", "cancelled"
-]);
-const PUBLIC_RETRYABILITY = new Set([
-  "after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"
+const PUBLIC_FAILURE_SCHEMA = EVIDENCE_SCHEMA.$defs.failure.oneOf
+  .find((entry) => entry?.type === "object");
+const PUBLIC_FAILURE_TAXONOMY = Object.freeze({
+  categories: Object.freeze([...PUBLIC_FAILURE_SCHEMA.properties.category.enum]),
+  failure_reasons: Object.freeze([...PUBLIC_FAILURE_SCHEMA.properties.failure_reason.enum]),
+  retryability: Object.freeze([...PUBLIC_FAILURE_SCHEMA.properties.retryability.enum])
+});
+const PUBLIC_FAILURE_CLASSES = new Set(PUBLIC_FAILURE_TAXONOMY.categories);
+const PUBLIC_FAILURE_REASONS = new Set(PUBLIC_FAILURE_TAXONOMY.failure_reasons);
+const PUBLIC_RETRYABILITY = new Set(PUBLIC_FAILURE_TAXONOMY.retryability);
+
+const FAILURE_REASON_RULES = Object.freeze([
+  Object.freeze({
+    reason: "authentication",
+    retryability: "after_external_resolution",
+    inferredCategory: "authentication",
+    defaultClasses: ["authentication"],
+    exactCodes: ["authentication_error", "invalid_api_key"],
+    diagnostic: /invalid api key|not logged in|please sign in|authentication failed|unauthenticated|unauthorized|oauth token (?:expired|revoked|invalid)|\b(?:401|403)\b/i
+  }),
+  Object.freeze({
+    reason: "balance_exhausted",
+    retryability: "after_external_resolution",
+    inferredCategory: "budget",
+    defaultClasses: [],
+    exactCodes: ["insufficient_balance", "insufficient_credits", "balance_exhausted"],
+    diagnostic: /(?:insufficient|low|empty|depleted|exhausted).{0,32}(?:balance|credits?)|(?:balance|credits?).{0,32}(?:insufficient|low|empty|depleted|exhausted)/i
+  }),
+  Object.freeze({
+    reason: "quota_exhausted",
+    retryability: "after_external_resolution",
+    inferredCategory: "budget",
+    defaultClasses: [],
+    exactCodes: ["quota_exceeded", "quota_exhausted", "usage_limit_reached"],
+    diagnostic: /(?:quota|usage limit).{0,32}(?:exceeded|exhausted|reached)|(?:exceeded|exhausted|reached).{0,32}(?:quota|usage limit)/i
+  }),
+  Object.freeze({
+    reason: "rate_limited",
+    retryability: "backoff",
+    inferredCategory: "budget",
+    defaultClasses: [],
+    exactCodes: ["rate_limit_error", "rate_limited", "too_many_requests"],
+    diagnostic: /rate[ -]?limit(?:ed| exceeded)?|too many requests|\b429\b/i
+  }),
+  Object.freeze({
+    reason: "budget_timeout",
+    retryability: "fresh_session",
+    inferredCategory: "timeout",
+    defaultClasses: ["timeout"],
+    exactCodes: ["budget_timeout"],
+    diagnostic: /immutable budget|budget.{0,32}(?:timeout|timed out)|(?:timeout|timed out).{0,32}budget/i
+  }),
+  Object.freeze({
+    reason: "transport",
+    retryability: "backoff",
+    inferredCategory: "transport",
+    defaultClasses: ["transport"],
+    exactCodes: ["econnreset", "etimedout", "transport_error"],
+    diagnostic: null
+  }),
+  Object.freeze({
+    reason: "protocol",
+    retryability: "not_retryable",
+    inferredCategory: "protocol",
+    defaultClasses: ["protocol"],
+    exactCodes: [],
+    diagnostic: null
+  }),
+  Object.freeze({
+    reason: "permission",
+    retryability: "fresh_session",
+    inferredCategory: "permission",
+    defaultClasses: ["permission", "path_boundary"],
+    exactCodes: [],
+    diagnostic: null
+  }),
+  Object.freeze({
+    reason: "provider_unknown",
+    retryability: "unknown",
+    inferredCategory: "provider",
+    defaultClasses: ["configuration", "capability", "stale_activation", "cancelled", "provider", "budget"],
+    exactCodes: [],
+    diagnostic: null
+  })
 ]);
 
-const publicToken = (value) => typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value)
+if (JSON.stringify(FAILURE_REASON_RULES.map(({reason}) => reason))
+  !== JSON.stringify(PUBLIC_FAILURE_TAXONOMY.failure_reasons)) {
+  throw new Error("native canary failure taxonomy does not match its checked-in schema");
+}
+
+const FAILURE_RULE_BY_REASON = new Map(FAILURE_REASON_RULES.map((rule) => [rule.reason, rule]));
+const FAILURE_REASON_BY_CODE = new Map(FAILURE_REASON_RULES.flatMap((rule) =>
+  rule.exactCodes.map((code) => [code, rule.reason])));
+const FAILURE_REASON_BY_CLASS = new Map(FAILURE_REASON_RULES.flatMap((rule) =>
+  rule.defaultClasses.map((category) => [category, rule.reason])));
+
+export function nativeTierPublicFailureTaxonomy() {
+  return {
+    categories: [...PUBLIC_FAILURE_TAXONOMY.categories],
+    failure_reasons: [...PUBLIC_FAILURE_TAXONOMY.failure_reasons],
+    retryability: [...PUBLIC_FAILURE_TAXONOMY.retryability]
+  };
+}
+
+const publicToken = (value) => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)
   ? value
   : null;
 
-function defaultRetryability(category) {
-  return ({
-    authentication: "after_external_resolution",
-    budget: "after_external_resolution",
-    permission: "fresh_session",
-    timeout: "fresh_session",
-    stale_activation: "fresh_session",
-    transport: "backoff",
-    protocol: "not_retryable",
-    configuration: "not_retryable",
-    capability: "not_retryable",
-    path_boundary: "not_retryable",
-    cancelled: "not_retryable",
-    provider: "unknown"
-  })[category] ?? "unknown";
-}
-
 function classFromReason(reason) {
-  if (["balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout"].includes(reason)) return "budget";
-  if (PUBLIC_FAILURE_CLASSES.has(reason)) return reason;
-  if (reason === "provider_unknown") return "provider";
-  return null;
+  return FAILURE_RULE_BY_REASON.get(reason)?.inferredCategory ?? null;
 }
 
 function classFromDiagnostic(value) {
@@ -459,14 +536,19 @@ function classFromDiagnostic(value) {
   if (/cancelled|canceled|abort/.test(diagnostic)) return "cancelled";
   if (/timeout|timed out|deadline/.test(diagnostic)) return "timeout";
   if (/auth|credential/.test(diagnostic)) return "authentication";
-  if (/quota|balance|budget|rate limit/.test(diagnostic)) return "budget";
   if (/protocol|schema|attest|identity/.test(diagnostic)) return "protocol";
   if (/transport|spawn|process|stdin|stdout|close|quiesc/.test(diagnostic)) return "transport";
   return null;
 }
 
 function classifyPublicFailure(value) {
-  const typedSources = [value, value?.payload, value?.error]
+  const typedSources = [
+    value,
+    value?.payload,
+    value?.error,
+    value?.payload?.error,
+    value?.error?.payload
+  ]
     .filter((entry) => entry !== null && typeof entry === "object");
   let category = null;
   let failureReason = null;
@@ -478,19 +560,26 @@ function classifyPublicFailure(value) {
     if (category === null && PUBLIC_FAILURE_CLASSES.has(exactClass)) category = exactClass;
     if (failureReason === null && PUBLIC_FAILURE_REASONS.has(exactReason)) failureReason = exactReason;
     if (retryability === null && PUBLIC_RETRYABILITY.has(exactRetryability)) retryability = exactRetryability;
+    if (failureReason === null) {
+      for (const code of [source.provider_error_code, source.code]) {
+        const normalizedCode = publicToken(code)?.toLowerCase() ?? null;
+        if (normalizedCode !== null && FAILURE_REASON_BY_CODE.has(normalizedCode)) {
+          failureReason = FAILURE_REASON_BY_CODE.get(normalizedCode);
+          break;
+        }
+      }
+    }
+  }
+  const diagnostic = [value?.error, value, value?.message, value?.error?.message, value?.payload?.message]
+    .find((entry) => typeof entry === "string") ?? null;
+  if (failureReason === null && diagnostic !== null) {
+    failureReason = FAILURE_REASON_RULES.find((rule) => rule.diagnostic?.test(diagnostic))?.reason ?? null;
   }
   category ??= classFromReason(failureReason);
-  const diagnostic = typeof value?.error === "string"
-    ? value.error
-    : typeof value === "string"
-      ? value
-      : typeof value?.message === "string"
-        ? value.message
-        : null;
   category ??= classFromDiagnostic(diagnostic);
   category ??= "provider";
-  failureReason ??= category === "provider" ? "provider_unknown" : category;
-  retryability ??= defaultRetryability(category);
+  failureReason ??= FAILURE_REASON_BY_CLASS.get(category) ?? "provider_unknown";
+  retryability ??= FAILURE_RULE_BY_REASON.get(failureReason)?.retryability ?? "unknown";
   return {category, failureReason, retryability};
 }
 

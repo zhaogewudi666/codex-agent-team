@@ -174,7 +174,7 @@
             },
             "stage": {"enum": ["health", "native_attestation", "native_canary", "continuation_canary", "close"]},
             "category": {"enum": ["authentication", "budget", "protocol", "transport", "provider", "permission", "timeout", "configuration", "capability", "path_boundary", "stale_activation", "cancelled"]},
-            "failure_reason": {"enum": ["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown", "timeout", "configuration", "capability", "path_boundary", "stale_activation", "cancelled"]},
+            "failure_reason": {"enum": ["authentication", "balance_exhausted", "quota_exhausted", "rate_limited", "budget_timeout", "transport", "protocol", "permission", "provider_unknown"]},
             "retryability": {"enum": ["after_external_resolution", "backoff", "fresh_session", "not_retryable", "unknown"]}
           },
           "allOf": [

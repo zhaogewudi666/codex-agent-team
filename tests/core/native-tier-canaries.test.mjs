@@ -934,7 +934,8 @@ test("catalog date-time fields require semantically valid RFC3339 timestamps", a
     freshCatalog({generated_at: "2026-08-12"}),
     freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, observed_at: "2026-08-12"} : entry)}),
     freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-08-12"} : entry)}),
-    freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-02-30T00:00:00Z"} : entry)})
+    freshCatalog({entries: freshCatalog().entries.map((entry, index) => index === 0 ? {...entry, released_at: "2026-02-30T00:00:00Z"} : entry)}),
+    freshCatalog({generated_at: "2026-08-12T00:00:00+24:00"})
   ];
   for (const catalogWithoutDigest of malformedCatalogs) {
     const body = {...catalogWithoutDigest};
@@ -989,21 +990,94 @@ test("typed and Grok string health errors preserve exact public class and retrya
     code: "provider_configuration",
     stage: "health",
     category: "configuration",
-    failure_reason: "configuration",
-    retryability: "not_retryable"
+    failure_reason: "provider_unknown",
+    retryability: "unknown"
   });
   assert.doesNotMatch(JSON.stringify(grokString), /must-not-print|token=/);
+});
+
+test("Grok diagnostic strings retain exact balance quota rate and budget failure reasons", async () => {
+  const runner = await importRunner();
+  const fixtures = [
+    ["Grok account balance is exhausted token=must-not-print", "balance_exhausted", "after_external_resolution"],
+    ["Grok usage quota has been exhausted token=must-not-print", "quota_exhausted", "after_external_resolution"],
+    ["Grok rate limit exceeded token=must-not-print", "rate_limited", "backoff"],
+    ["Grok immutable budget timeout token=must-not-print", "budget_timeout", "fresh_session"]
+  ];
+  for (const [diagnostic, failureReason, retryability] of fixtures) {
+    const report = await runWithHealthOverride((provider, _model, health) => provider === "grok"
+      ? {healthy: false, provider: "grok-build", error: diagnostic}
+      : health);
+    assert.equal(report.healthy, false);
+    assert.equal(report.coverage.task10_complete, false);
+    assert.deepEqual(report.cases.map(({provider, healthy}) => ({provider, healthy})), [
+      {provider: "claude-code", healthy: true},
+      {provider: "grok-build", healthy: false}
+    ]);
+    assert.deepEqual(report.cases[1].failure, {
+      code: failureReason === "budget_timeout" ? "provider_timeout" : "provider_budget",
+      stage: "health",
+      category: failureReason === "budget_timeout" ? "timeout" : "budget",
+      failure_reason: failureReason,
+      retryability
+    });
+    assert.deepEqual(report.failure_codes, []);
+    assert.deepEqual(runner.validateNativeTierEvidence(report), []);
+    assert.doesNotMatch(JSON.stringify(report), /must-not-print|token=/);
+  }
+});
+
+test("typed code fields map through the provider contract at every public nesting level", async () => {
+  const runner = await importRunner();
+  const fixtures = [
+    {code: "invalid_api_key"},
+    {provider_error_code: "invalid_api_key"},
+    {code: "INVALID_API_KEY"},
+    {payload: {provider_error_code: "invalid_api_key"}},
+    {payload: {error: {provider_error_code: "invalid_api_key"}}},
+    {error: {code: "invalid_api_key"}},
+    {error: {payload: {provider_error_code: "invalid_api_key"}}}
+  ];
+  for (const typed of fixtures) {
+    const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+      ? {healthy: false, provider: "claude-code", message: "token=must-not-print", ...typed}
+      : health);
+    assert.deepEqual(report.cases[0].failure, {
+      code: "provider_authentication",
+      stage: "health",
+      category: "authentication",
+      failure_reason: "authentication",
+      retryability: "after_external_resolution"
+    });
+    assert.deepEqual(runner.validateNativeTierEvidence(report), []);
+    assert.doesNotMatch(JSON.stringify(report), /must-not-print|token=/);
+  }
+
+  const separateClass = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {
+        healthy: false,
+        provider: "claude-code",
+        error: {class: "configuration", provider_error_code: "invalid_api_key"}
+      }
+    : health);
+  assert.deepEqual(separateClass.cases[0].failure, {
+    code: "provider_configuration",
+    stage: "health",
+    category: "configuration",
+    failure_reason: "authentication",
+    retryability: "after_external_resolution"
+  });
 });
 
 test("every public provider class remains exact instead of collapsing into another category", async () => {
   const fixtures = [
     ["permission", "provider_permission", "permission", "fresh_session"],
     ["timeout", "provider_timeout", "budget_timeout", "fresh_session"],
-    ["configuration", "provider_configuration", "configuration", "not_retryable"],
-    ["capability", "provider_capability", "capability", "not_retryable"],
-    ["path_boundary", "provider_path_boundary", "path_boundary", "not_retryable"],
-    ["stale_activation", "provider_stale_activation", "stale_activation", "fresh_session"],
-    ["cancelled", "provider_cancelled", "cancelled", "not_retryable"]
+    ["configuration", "provider_configuration", "provider_unknown", "unknown"],
+    ["capability", "provider_capability", "provider_unknown", "unknown"],
+    ["path_boundary", "provider_path_boundary", "permission", "fresh_session"],
+    ["stale_activation", "provider_stale_activation", "provider_unknown", "unknown"],
+    ["cancelled", "provider_cancelled", "provider_unknown", "unknown"]
   ];
   for (const [failureClass, code, failureReason, retryability] of fixtures) {
     const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
@@ -1026,6 +1100,109 @@ test("every public provider class remains exact instead of collapsing into anoth
       retryability
     });
     assert.doesNotMatch(JSON.stringify(report), /must-not-print|credential=/);
+  }
+});
+
+test("non-contract typed reasons normalize conservatively without changing the public class", async () => {
+  const fixtures = [
+    ["configuration", "provider_configuration", "provider_unknown", "unknown", "protocol configuration failed"],
+    ["capability", "provider_capability", "provider_unknown", "unknown", "permission capability unavailable"],
+    ["path_boundary", "provider_path_boundary", "permission", "fresh_session", "outside frozen path"],
+    ["stale_activation", "provider_stale_activation", "provider_unknown", "unknown", "identity version mismatch"],
+    ["cancelled", "provider_cancelled", "provider_unknown", "unknown", "transport aborted"]
+  ];
+  for (const [failureClass, code, failureReason, retryability, message] of fixtures) {
+    const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+      ? {
+          healthy: false,
+          provider: "claude-code",
+          error: {class: failureClass, failure_reason: failureClass, message}
+        }
+      : health);
+    assert.deepEqual(report.cases[0].failure, {
+      code,
+      stage: "health",
+      category: failureClass,
+      failure_reason: failureReason,
+      retryability
+    });
+    assert.doesNotMatch(JSON.stringify(report), new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+});
+
+test("runtime failure reasons are sourced from the checked-in nine-value provider contract", async () => {
+  const runner = await importRunner();
+  assert.deepEqual(runner.nativeTierPublicFailureTaxonomy().failure_reasons, [
+    "authentication",
+    "balance_exhausted",
+    "quota_exhausted",
+    "rate_limited",
+    "budget_timeout",
+    "transport",
+    "protocol",
+    "permission",
+    "provider_unknown"
+  ]);
+
+  const report = await runWithHealthOverride((provider, _model, health) => provider === "claude"
+    ? {healthy: false, provider: "claude-code", error: {class: "configuration"}}
+    : health);
+  assert.deepEqual(runner.validateNativeTierEvidence(report), []);
+  const forged = structuredClone(report);
+  forged.cases[0].failure.failure_reason = "configuration";
+  assert.ok(runner.validateNativeTierEvidence(forged).some((error) => /:enum$|:oneOf$/.test(error)));
+});
+
+test("catalog date-time accepts lowercase RFC3339 and leap seconds", async () => {
+  const {runNativeTierCanaries} = await importRunner();
+  const accepted = [
+    {
+      catalog: freshCatalog({
+        generated_at: "2026-08-12t00:00:00z",
+        entries: freshCatalog().entries.map((entry) => ({
+          ...entry,
+          released_at: "2026-08-01t00:00:00z",
+          observed_at: "2026-08-12t00:00:00z"
+        }))
+      }),
+      now: Date.parse("2026-08-12T00:05:00Z")
+    },
+    {
+      catalog: freshCatalog({
+        generated_at: "2016-12-31T23:59:60Z",
+        entries: freshCatalog().entries.map((entry) => ({
+          ...entry,
+          released_at: "2016-12-01T00:00:00Z",
+          observed_at: "2016-12-31T23:59:60Z"
+        }))
+      }),
+      now: Date.parse("2017-01-01T00:04:59Z")
+    }
+  ];
+  for (const fixture of accepted) {
+    const body = {...fixture.catalog};
+    delete body.digest;
+    const catalog = {...body, digest: catalogDigest(body)};
+    let inventoryIndex = 0;
+    let starts = 0;
+    const report = await runNativeTierCanaries({
+      argv: withCatalog(["--claude-model", "claude-opus-5", "--grok-model", "grok-4.5"]),
+      env: {},
+      clock: {now: () => fixture.now},
+      loadCatalogManifest: async () => catalog,
+      loadBuildIdentity: async () => build,
+      captureRepositoryInventory: async () => inventories[inventoryIndex++],
+      createProvider: async ({provider}) => {
+        starts += 1;
+        return {
+          health: async ({model}) => successfulHealth(provider, model),
+          close: async () => ({closed: true})
+        };
+      }
+    });
+    assert.equal(starts, 2);
+    assert.equal(report.healthy, true);
+    assert.equal(report.coverage.task10_complete, true);
   }
 });
 
